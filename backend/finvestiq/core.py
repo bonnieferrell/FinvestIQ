@@ -4980,3 +4980,220 @@ def multiple_testing_adjust(p_values: Sequence[float], method: str = "holm") -> 
     else:
         raise ValidationError(f"unknown adjustment method '{method}'")
     return adjusted.tolist()
+
+
+# =============================================================================
+# SECTION 22. CORRELATION AND COVARIANCE MODELLING
+# =============================================================================
+
+
+def sample_covariance(returns: Any, ddof: int = 1) -> np.ndarray:
+    """Sample covariance matrix of an (observations x assets) return matrix."""
+    x = as_matrix(returns, "returns", min_rows=2)
+    return np.cov(x, rowvar=False, ddof=ddof).reshape(x.shape[1], x.shape[1])
+
+
+def correlation_from_covariance(cov: np.ndarray) -> np.ndarray:
+    """Convert a covariance matrix to a correlation matrix."""
+    c = as_matrix(cov, "covariance", square=True)
+    sd = np.sqrt(np.diag(c))
+    require(bool(np.all(sd > 0)), "covariance has a zero-variance asset")
+    corr = c / np.outer(sd, sd)
+    np.fill_diagonal(corr, 1.0)
+    return np.clip(corr, -1.0, 1.0)
+
+
+def covariance_from_correlation(corr: np.ndarray, vols: ArrayLike) -> np.ndarray:
+    """Rebuild covariance from correlation and volatilities."""
+    c = as_matrix(corr, "correlation", square=True)
+    v = as_array(vols, "vols")
+    require(len(v) == c.shape[0], "vols must match correlation dimensions")
+    return c * np.outer(v, v)
+
+
+def ewma_covariance(returns: Any, lam: float = 0.94) -> np.ndarray:
+    """RiskMetrics exponentially weighted covariance (most recent row last)."""
+    x = as_matrix(returns, "returns", min_rows=2)
+    ensure_in_range(lam, 0.0, 0.9999, "lambda")
+    x = x - x.mean(axis=0)
+    n = x.shape[0]
+    weights = (1 - lam) * lam ** np.arange(n - 1, -1, -1)
+    weights /= weights.sum()
+    return (x * weights[:, None]).T @ x
+
+
+def ledoit_wolf_shrinkage(returns: Any) -> tuple[np.ndarray, float]:
+    """Ledoit-Wolf (2004) shrinkage towards a scaled identity.
+
+    Returns the shrunk covariance and the shrinkage intensity.
+    """
+    x = as_matrix(returns, "returns", min_rows=3)
+    n, p = x.shape
+    xc = x - x.mean(axis=0)
+    s = xc.T @ xc / n
+    mu = np.trace(s) / p
+    target = mu * np.eye(p)
+    d2 = np.sum((s - target) ** 2)
+    b_bar2 = sum(np.sum((np.outer(row, row) - s) ** 2) for row in xc) / n**2
+    b2 = min(b_bar2, d2)
+    delta = b2 / d2 if d2 > 0 else 0.0
+    return delta * target + (1 - delta) * s, float(delta)
+
+
+def constant_correlation_shrinkage(returns: Any) -> tuple[np.ndarray, float]:
+    """Ledoit-Wolf (2003) shrinkage towards the constant-correlation model."""
+    x = as_matrix(returns, "returns", min_rows=3)
+    n, p = x.shape
+    require(p >= 2, "need at least two assets")
+    xc = x - x.mean(axis=0)
+    s = xc.T @ xc / n
+    var = np.diag(s)
+    sd = np.sqrt(var)
+    corr = s / np.outer(sd, sd)
+    r_bar = (corr.sum() - p) / (p * (p - 1))
+    f = r_bar * np.outer(sd, sd)
+    np.fill_diagonal(f, var)
+    y2 = xc**2
+    pi_mat = (y2.T @ y2) / n - s**2
+    pi_hat = pi_mat.sum()
+    term1 = ((xc**3).T @ xc) / n - var[:, None] * s
+    theta_ii = term1
+    theta_jj = term1.T
+    rho_off = 0.0
+    for i in range(p):
+        for j in range(p):
+            if i != j:
+                rho_off += r_bar / 2 * (sd[j] / sd[i] * theta_ii[i, j] + sd[i] / sd[j] * theta_jj[i, j])
+    rho_hat = np.trace(pi_mat) + rho_off
+    gamma = np.sum((f - s) ** 2)
+    kappa = (pi_hat - rho_hat) / gamma if gamma > 0 else 0.0
+    delta = float(clamp(kappa / n, 0.0, 1.0))
+    return delta * f + (1 - delta) * s, delta
+
+
+def oracle_approximating_shrinkage(returns: Any) -> tuple[np.ndarray, float]:
+    """Chen et al. OAS shrinkage towards scaled identity."""
+    x = as_matrix(returns, "returns", min_rows=3)
+    n, p = x.shape
+    xc = x - x.mean(axis=0)
+    s = xc.T @ xc / n
+    mu = np.trace(s) / p
+    alpha = np.mean(s**2)
+    num = alpha + mu**2
+    den = (n + 1) * (alpha - mu**2 / p)
+    shrink = 1.0 if den == 0 else min(num / den, 1.0)
+    return (1 - shrink) * s + shrink * mu * np.eye(p), float(shrink)
+
+
+def rolling_correlation(x: ArrayLike, y: ArrayLike, window: int) -> np.ndarray:
+    """Rolling Pearson correlation between two series."""
+    a = pd.Series(as_array(x, "x", min_length=window))
+    b = pd.Series(as_array(y, "y", min_length=window))
+    require(len(a) == len(b), "series must have equal length")
+    return a.rolling(window).corr(b).to_numpy()
+
+
+def rank_correlation_matrix(returns: Any, method: str = "spearman") -> np.ndarray:
+    """Spearman or Kendall correlation matrix."""
+    frame = pd.DataFrame(as_matrix(returns, "returns", min_rows=3))
+    require(method in {"spearman", "kendall"}, "method must be spearman or kendall")
+    return frame.corr(method=method).to_numpy()
+
+
+def exceedance_correlation(x: ArrayLike, y: ArrayLike, quantile: float = 0.1) -> dict[str, float]:
+    """Correlation when both series are in their lower / upper tails."""
+    a = as_array(x, "x", min_length=50)
+    b = as_array(y, "y", min_length=50)
+    ensure_same_length(a, b, names=["x", "y"])
+    za, zb = zscore(a), zscore(b)
+    lo_a, lo_b = np.quantile(za, quantile), np.quantile(zb, quantile)
+    hi_a, hi_b = np.quantile(za, 1 - quantile), np.quantile(zb, 1 - quantile)
+    down = (za <= lo_a) | (zb <= lo_b)
+    up = (za >= hi_a) | (zb >= hi_b)
+
+    def corr(mask: np.ndarray) -> float:
+        return float(np.corrcoef(a[mask], b[mask])[0, 1]) if mask.sum() > 5 else float("nan")
+
+    return {"overall": float(np.corrcoef(a, b)[0, 1]), "downside": corr(down), "upside": corr(up)}
+
+
+def average_correlation(corr: np.ndarray) -> float:
+    """Average pairwise correlation (off-diagonal mean)."""
+    c = as_matrix(corr, "correlation", square=True)
+    p = c.shape[0]
+    require(p >= 2, "need at least two assets")
+    return float((c.sum() - np.trace(c)) / (p * (p - 1)))
+
+
+def correlation_clusters(corr: np.ndarray, labels: Sequence[str], threshold: float = 0.7) -> list[list[str]]:
+    """Group assets whose correlation exceeds a threshold (connected components)."""
+    c = as_matrix(corr, "correlation", square=True)
+    require(len(labels) == c.shape[0], "labels must match correlation size")
+    parent = list(range(len(labels)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(labels)):
+        for j in range(i + 1, len(labels)):
+            if c[i, j] >= threshold:
+                parent[find(i)] = find(j)
+    groups: dict[int, list[str]] = defaultdict(list)
+    for i, lab in enumerate(labels):
+        groups[find(i)].append(lab)
+    return sorted(groups.values(), key=len, reverse=True)
+
+
+def principal_components(returns: Any, n_components: Optional[int] = None) -> dict[str, Any]:
+    """PCA of a return matrix: eigenvalues, explained variance and loadings."""
+    x = as_matrix(returns, "returns", min_rows=3)
+    cov = np.cov(x, rowvar=False)
+    vals, vecs = np.linalg.eigh(cov)
+    order = np.argsort(vals)[::-1]
+    vals, vecs = vals[order], vecs[:, order]
+    k = n_components or x.shape[1]
+    explained = vals / vals.sum()
+    return {
+        "eigenvalues": vals[:k].tolist(),
+        "explained_variance": explained[:k].tolist(),
+        "cumulative_explained": np.cumsum(explained)[:k].tolist(),
+        "loadings": vecs[:, :k].tolist(),
+        "absorption_ratio": float(np.sum(vals[: max(1, x.shape[1] // 5)]) / vals.sum()),
+    }
+
+
+def random_matrix_denoise(corr: np.ndarray, n_obs: int) -> np.ndarray:
+    """Marchenko-Pastur eigenvalue clipping to denoise a correlation matrix."""
+    c = as_matrix(corr, "correlation", square=True)
+    p = c.shape[0]
+    q = n_obs / p
+    require(q > 1, "observations must exceed the number of assets")
+    lambda_max = (1 + math.sqrt(1 / q)) ** 2
+    vals, vecs = np.linalg.eigh(c)
+    noise = vals < lambda_max
+    if noise.any():
+        vals = vals.copy()
+        vals[noise] = vals[noise].mean()
+    out = vecs @ np.diag(vals) @ vecs.T
+    d = np.sqrt(np.diag(out))
+    out = out / np.outer(d, d)
+    np.fill_diagonal(out, 1.0)
+    return out
+
+
+def dcc_correlation_path(x: ArrayLike, y: ArrayLike, a: float = 0.05, b: float = 0.93) -> np.ndarray:
+    """Simplified DCC(1,1) conditional correlation path for two standardised series."""
+    za, zb = zscore(x), zscore(y)
+    require(len(za) == len(zb), "series must have equal length")
+    require(a >= 0 and b >= 0 and a + b < 1, "DCC parameters must satisfy a + b < 1")
+    qbar = np.corrcoef(za, zb)
+    q = qbar.copy()
+    out = np.empty(len(za))
+    for t in range(len(za)):
+        out[t] = q[0, 1] / math.sqrt(q[0, 0] * q[1, 1])
+        e = np.array([za[t], zb[t]])
+        q = (1 - a - b) * qbar + a * np.outer(e, e) + b * q
+    return out
