@@ -219,8 +219,13 @@ keeps the dependency graph acyclic and makes the file navigable:
     203. Microfinance portfolio metrics
     204. Rotating savings groups (chamas and roscas)
     205. Personal net worth and balance sheet
-    206. Operation registry
-    207. Platform facade
+    206. Bank reconciliation
+    207. Receivables finance and supply chain finance
+    208. Aggregate loss models
+    209. Fund fees and share class selection
+    210. Pension decisions and payroll
+    211. Operation registry
+    212. Platform facade
 
 All monetary quantities are plain floats in a single currency unless a
 function documents otherwise.  Rates are decimals (0.05 means 5%).
@@ -27063,7 +27068,400 @@ def financial_independence_number(annual_expenses: float, *, withdrawal_rate: fl
 
 
 # =============================================================================
-# SECTION 206. OPERATION REGISTRY
+# SECTION 206. BANK RECONCILIATION
+# =============================================================================
+
+
+def _token_similarity(a: str, b: str) -> float:
+    ta = set(re.findall(r"[a-z0-9]+", a.lower()))
+    tb = set(re.findall(r"[a-z0-9]+", b.lower()))
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
+
+
+def bank_reconciliation(bank_lines: Sequence[Mapping[str, Any]], ledger_lines: Sequence[Mapping[str, Any]], *,
+                        date_window_days: int = 5, amount_tolerance: float = 0.01, min_score: float = 0.5,
+                        allow_many_to_one: bool = True) -> dict[str, Any]:
+    """Match bank statement lines to ledger entries.
+
+    Pass 1 matches on exact reference; pass 2 scores candidates on amount, date distance and
+    description similarity and assigns greedily by score; pass 3 (optional) looks for a group of
+    ledger items on the same day that sum to one bank line (e.g. a batched deposit).
+    """
+    bank = [dict(b, _i=i) for i, b in enumerate(bank_lines)]
+    ledger = [dict(l, _i=i) for i, l in enumerate(ledger_lines)]
+    for row in bank + ledger:
+        require("date" in row and "amount" in row, "every line needs a date and an amount")
+        row["_d"] = pd.Timestamp(row["date"])
+        row["_a"] = float(row["amount"])
+    matched: list[dict[str, Any]] = []
+    used_b: set[int] = set()
+    used_l: set[int] = set()
+    # Pass 1: shared reference numbers.
+    by_ref = defaultdict(list)
+    for l in ledger:
+        if l.get("reference"):
+            by_ref[str(l["reference"]).strip().lower()].append(l)
+    for b in bank:
+        ref = str(b.get("reference", "")).strip().lower()
+        for l in by_ref.get(ref, []) if ref else []:
+            if l["_i"] not in used_l and abs(l["_a"] - b["_a"]) <= amount_tolerance:
+                matched.append({"bank": b["_i"], "ledger": [l["_i"]], "method": "reference", "score": 1.0})
+                used_b.add(b["_i"])
+                used_l.add(l["_i"])
+                break
+    # Pass 2: scored one-to-one candidates.
+    candidates = []
+    for b in bank:
+        if b["_i"] in used_b:
+            continue
+        for l in ledger:
+            if l["_i"] in used_l or abs(l["_a"] - b["_a"]) > amount_tolerance:
+                continue
+            gap = abs((b["_d"] - l["_d"]).days)
+            if gap > date_window_days:
+                continue
+            sim = _token_similarity(str(b.get("description", "")), str(l.get("description", "")))
+            score = 0.5 + 0.3 * (1 - gap / max(date_window_days, 1)) + 0.2 * sim
+            if score >= min_score:
+                candidates.append((score, b["_i"], l["_i"]))
+    for score, bi, li in sorted(candidates, reverse=True):
+        if bi in used_b or li in used_l:
+            continue
+        matched.append({"bank": bi, "ledger": [li], "method": "scored", "score": round(score, 4)})
+        used_b.add(bi)
+        used_l.add(li)
+    # Pass 3: one bank line equal to the sum of several same-day ledger lines.
+    if allow_many_to_one:
+        for b in bank:
+            if b["_i"] in used_b:
+                continue
+            pool = [l for l in ledger if l["_i"] not in used_l and abs((b["_d"] - l["_d"]).days) <= 1
+                    and np.sign(l["_a"]) == np.sign(b["_a"])]
+            if not 2 <= len(pool) <= 12:
+                continue
+            found = None
+            for size in range(2, min(len(pool), 6) + 1):
+                for combo in itertools.combinations(pool, size):
+                    if abs(sum(c["_a"] for c in combo) - b["_a"]) <= amount_tolerance:
+                        found = combo
+                        break
+                if found:
+                    break
+            if found:
+                matched.append({"bank": b["_i"], "ledger": [c["_i"] for c in found], "method": "many_to_one", "score": 0.8})
+                used_b.add(b["_i"])
+                used_l.update(c["_i"] for c in found)
+    unmatched_bank = [{k: v for k, v in b.items() if not k.startswith("_")} | {"index": b["_i"]} for b in bank if b["_i"] not in used_b]
+    unmatched_ledger = [{k: v for k, v in l.items() if not k.startswith("_")} | {"index": l["_i"]} for l in ledger if l["_i"] not in used_l]
+    return {"matches": matched, "match_rate_bank": safe_divide(len(used_b), len(bank), 1.0),
+            "unmatched_bank": unmatched_bank, "unmatched_ledger": unmatched_ledger}
+
+
+def reconciliation_statement(bank_balance: float, book_balance: float, recon: Mapping[str, Any]) -> dict[str, Any]:
+    """Classic two-sided reconciliation from unmatched items.
+
+    Unmatched ledger items are timing differences on the bank side (deposits in transit are positive,
+    outstanding cheques negative).  Unmatched bank items need booking (fees, interest, direct debits).
+    """
+    in_transit = sum(float(l["amount"]) for l in recon["unmatched_ledger"] if float(l["amount"]) > 0)
+    outstanding = sum(float(l["amount"]) for l in recon["unmatched_ledger"] if float(l["amount"]) < 0)
+    to_book = sum(float(b["amount"]) for b in recon["unmatched_bank"])
+    adjusted_bank = bank_balance + in_transit + outstanding
+    adjusted_book = book_balance + to_book
+    return {"bank_balance": bank_balance, "deposits_in_transit": in_transit, "outstanding_payments": outstanding,
+            "adjusted_bank_balance": adjusted_bank, "book_balance": book_balance, "unbooked_bank_items": to_book,
+            "adjusted_book_balance": adjusted_book, "difference": adjusted_bank - adjusted_book,
+            "reconciled": abs(adjusted_bank - adjusted_book) < 0.005}
+
+
+# =============================================================================
+# SECTION 207. RECEIVABLES FINANCE AND SUPPLY CHAIN FINANCE
+# =============================================================================
+
+
+def factoring_cost(invoice_amount: float, *, advance_rate: float, discount_fee_rate: float, days_outstanding: int,
+                   service_fee_rate: float = 0.0, recourse: bool = True) -> dict[str, Any]:
+    """Cash advanced and the annualised cost of factoring an invoice."""
+    ensure_positive(invoice_amount, "invoice_amount")
+    ensure_in_range(advance_rate, 0.0, 1.0, "advance_rate")
+    advance = invoice_amount * advance_rate
+    discount = advance * discount_fee_rate * days_outstanding / 365
+    service = invoice_amount * service_fee_rate
+    rebate = invoice_amount - advance - discount - service
+    total_cost = discount + service
+    apr = safe_divide(total_cost, advance) * 365 / max(days_outstanding, 1)
+    return {"advance": advance, "discount_fee": discount, "service_fee": service, "rebate_on_collection": rebate,
+            "total_cost": total_cost, "effective_annual_rate": apr, "credit_risk_retained": recourse}
+
+
+def reverse_factoring_benefits(invoice_amount: float, *, supplier_cost_of_funds: float, buyer_rating_rate: float,
+                               bank_margin: float, original_terms_days: int, extended_terms_days: int,
+                               buyer_cost_of_funds: float, days_paid_after_invoice: int = 10) -> dict[str, float]:
+    """Gains for buyer and supplier when a supplier finance programme lets the buyer extend terms.
+
+    The supplier is paid ``days_paid_after_invoice`` days after invoicing by the bank, at a discount priced
+    off the buyer's credit, instead of waiting for the extended terms and funding the gap itself.
+    """
+    require(extended_terms_days >= original_terms_days, "extended terms must be at least the original terms")
+    require(0 <= days_paid_after_invoice <= extended_terms_days, "early payment must fall within the extended terms")
+    per_day = invoice_amount / 365
+    programme_rate = buyer_rating_rate + bank_margin
+    financed_days = extended_terms_days - days_paid_after_invoice
+    with_programme = per_day * (programme_rate * financed_days + supplier_cost_of_funds * days_paid_after_invoice)
+    extended_without = per_day * supplier_cost_of_funds * extended_terms_days
+    original_cost = per_day * supplier_cost_of_funds * original_terms_days
+    buyer_gain = per_day * buyer_cost_of_funds * (extended_terms_days - original_terms_days)
+    return {"programme_rate": programme_rate, "supplier_cost_original_terms": original_cost,
+            "supplier_cost_extended_terms_without_programme": extended_without,
+            "supplier_cost_with_programme": with_programme,
+            "supplier_saving_vs_extended_terms": extended_without - with_programme,
+            "supplier_saving_vs_original_terms": original_cost - with_programme,
+            "buyer_working_capital_gain": buyer_gain, "days_payables_extended": float(extended_terms_days - original_terms_days),
+            "win_win": buyer_gain > 0 and original_cost - with_programme >= 0}
+
+
+def dynamic_discounting_offer(invoice_amount: float, days_early: int, *, target_apr: float) -> dict[str, float]:
+    """Sliding discount for paying early at a target annual return to the buyer."""
+    discount_rate = target_apr * days_early / 365
+    return {"discount": invoice_amount * discount_rate, "payment": invoice_amount * (1 - discount_rate),
+            "discount_rate": discount_rate, "supplier_effective_cost": (1 / (1 - discount_rate)) ** (365 / max(days_early, 1)) - 1}
+
+
+def borrowing_base(receivables: Mapping[str, float], inventory: float, *, eligible_buckets: Sequence[str] = ("current", "1-30", "31-60"),
+                   ar_advance_rate: float = 0.85, inventory_advance_rate: float = 0.5, concentration_limit: Optional[float] = None,
+                   customer_balances: Optional[Mapping[str, float]] = None, reserves: float = 0.0) -> dict[str, float]:
+    """Asset-based lending availability from eligible receivables and inventory."""
+    eligible_ar = sum(v for k, v in receivables.items() if k in eligible_buckets)
+    excess = 0.0
+    if concentration_limit and customer_balances:
+        total = sum(customer_balances.values())
+        excess = sum(max(v - concentration_limit * total, 0.0) for v in customer_balances.values())
+    eligible_ar = max(eligible_ar - excess, 0.0)
+    available = eligible_ar * ar_advance_rate + inventory * inventory_advance_rate - reserves
+    return {"eligible_receivables": eligible_ar, "concentration_excess": excess, "receivables_availability": eligible_ar * ar_advance_rate,
+            "inventory_availability": inventory * inventory_advance_rate, "reserves": reserves, "borrowing_base": max(available, 0.0)}
+
+
+# =============================================================================
+# SECTION 208. AGGREGATE LOSS MODELS
+# =============================================================================
+
+
+def panjer_recursion(frequency: str, frequency_params: Mapping[str, float], severity_pmf: ArrayLike, *, max_loss: int) -> np.ndarray:
+    """Compound distribution of aggregate losses on a discretised severity grid (Panjer 1981).
+
+    ``frequency`` is ``poisson`` (lam), ``negative_binomial`` (r, p) or ``binomial`` (n, p).
+    ``severity_pmf[k]`` is the probability of a loss of ``k`` grid units.
+    """
+    f = as_array(severity_pmf, "severity_pmf")
+    require(abs(f.sum() - 1) < 1e-6, "severity pmf must sum to 1")
+    max_loss = ensure_int(max_loss, "max_loss", minimum=1)
+    f = np.pad(f, (0, max(max_loss + 1 - len(f), 0)))[: max_loss + 1]
+    if frequency == "poisson":
+        lam = frequency_params["lam"]
+        a, b = 0.0, lam
+        g0 = math.exp(lam * (f[0] - 1))
+    elif frequency == "negative_binomial":
+        r, p = frequency_params["r"], frequency_params["p"]
+        a, b = 1 - p, (r - 1) * (1 - p)
+        g0 = (p / (1 - (1 - p) * f[0])) ** r
+    elif frequency == "binomial":
+        n, p = frequency_params["n"], frequency_params["p"]
+        a, b = -p / (1 - p), (n + 1) * p / (1 - p)
+        g0 = (1 - p + p * f[0]) ** n
+    else:
+        raise ValidationError("frequency must be poisson, negative_binomial or binomial")
+    g = np.zeros(max_loss + 1)
+    g[0] = g0
+    denom = 1 - a * f[0]
+    for s in range(1, max_loss + 1):
+        j = np.arange(1, s + 1)
+        g[s] = float(np.sum((a + b * j / s) * f[j] * g[s - j])) / denom
+    return g
+
+
+def discretise_severity(distribution: str, params: Mapping[str, float], *, unit: float, max_units: int) -> np.ndarray:
+    """Mass-dispersal (rounding) discretisation of a continuous severity onto multiples of ``unit``."""
+    dists = {"lognormal": lambda: sstats.lognorm(s=params["sigma"], scale=math.exp(params["mu"])),
+             "gamma": lambda: sstats.gamma(a=params["shape"], scale=params["scale"]),
+             "pareto": lambda: sstats.lomax(c=params["alpha"], scale=params["scale"]),
+             "exponential": lambda: sstats.expon(scale=params["scale"])}
+    require(distribution in dists, f"unsupported severity distribution '{distribution}'")
+    d = dists[distribution]()
+    edges = (np.arange(max_units + 1) + 0.5) * unit
+    cdf = d.cdf(edges)
+    pmf = np.diff(np.r_[0.0, cdf])
+    pmf[-1] += 1 - cdf[-1]
+    return pmf
+
+
+def aggregate_loss_summary(pmf: ArrayLike, unit: float, *, confidence_levels: Sequence[float] = (0.95, 0.99, 0.995),
+                           retention: Optional[float] = None, limit: Optional[float] = None) -> dict[str, Any]:
+    """Mean, VaR and TVaR of an aggregate loss pmf, plus stop-loss layer pricing."""
+    g = as_array(pmf, "pmf")
+    x = np.arange(len(g)) * unit
+    mean = float(np.sum(x * g))
+    cdf = np.cumsum(g)
+    out: dict[str, Any] = {"mean": mean, "std": float(math.sqrt(max(np.sum(x ** 2 * g) - mean ** 2, 0.0))),
+                           "truncation_mass": float(max(1 - cdf[-1], 0.0))}
+    for c in confidence_levels:
+        idx = int(np.searchsorted(cdf, c))
+        idx = min(idx, len(g) - 1)
+        var = float(x[idx])
+        tail = g[idx:]
+        tvar = float(np.sum(x[idx:] * tail) / tail.sum()) if tail.sum() > 0 else var
+        out[f"var_{c}"] = var
+        out[f"tvar_{c}"] = tvar
+    if retention is not None:
+        layer = np.clip(x - retention, 0.0, (limit if limit is not None else float("inf")))
+        out["stop_loss_premium"] = float(np.sum(layer * g))
+    return out
+
+
+def simulate_aggregate_losses(lam: float, severity: str, params: Mapping[str, float], *, years: int = 50_000,
+                              seed: Optional[int] = 1, deductible: float = 0.0, per_claim_limit: Optional[float] = None) -> dict[str, Any]:
+    """Monte Carlo compound Poisson losses with per-claim deductible and limit (checks Panjer and adds terms)."""
+    rng = np.random.default_rng(seed)
+    counts = rng.poisson(lam, size=years)
+    n = int(counts.sum())
+    if severity == "lognormal":
+        sev = rng.lognormal(params["mu"], params["sigma"], size=n)
+    elif severity == "gamma":
+        sev = rng.gamma(params["shape"], params["scale"], size=n)
+    elif severity == "pareto":
+        sev = (rng.pareto(params["alpha"], size=n)) * params["scale"]
+    elif severity == "exponential":
+        sev = rng.exponential(params["scale"], size=n)
+    else:
+        raise ValidationError(f"unsupported severity '{severity}'")
+    paid = np.maximum(sev - deductible, 0.0)
+    if per_claim_limit is not None:
+        paid = np.minimum(paid, per_claim_limit)
+    owners = np.repeat(np.arange(years), counts)
+    annual = np.bincount(owners, weights=paid, minlength=years)
+    return {"mean": float(annual.mean()), "std": float(annual.std(ddof=1)), "p95": float(np.percentile(annual, 95)),
+            "p99": float(np.percentile(annual, 99)), "p995": float(np.percentile(annual, 99.5)),
+            "probability_of_no_loss": float(np.mean(annual == 0)), "loss_elimination_ratio": 1 - safe_divide(float(paid.sum()), float(sev.sum()), 1.0)}
+
+
+# =============================================================================
+# SECTION 209. FUND FEES AND SHARE CLASS SELECTION
+# =============================================================================
+
+
+def fee_drag_projection(amount: float, years: int, gross_return: float, *, ongoing_charge: float, entry_load: float = 0.0,
+                        exit_load: float = 0.0, platform_fee: float = 0.0, annual_contribution: float = 0.0) -> dict[str, Any]:
+    """Ending value with and without fees and the cumulative cost of fees in money terms."""
+    years = ensure_int(years, "years", minimum=1)
+    net_r = (1 + gross_return) * (1 - ongoing_charge - platform_fee) - 1
+    no_fee = with_fee = amount
+    with_fee *= 1 - entry_load
+    rows = []
+    for y in range(1, years + 1):
+        no_fee = no_fee * (1 + gross_return) + annual_contribution
+        with_fee = with_fee * (1 + net_r) + annual_contribution * (1 - entry_load)
+        rows.append({"year": y, "without_fees": no_fee, "with_fees": with_fee, "fee_cost": no_fee - with_fee})
+    final = with_fee * (1 - exit_load)
+    return {"final_without_fees": no_fee, "final_with_fees": final, "total_fee_cost": no_fee - final,
+            "share_of_gains_lost": safe_divide(no_fee - final, no_fee - amount - annual_contribution * years),
+            "reduction_in_yield": (final / (amount + 0.0)) ** (1 / years) - (no_fee / amount) ** (1 / years) if annual_contribution == 0 else None,
+            "path": rows}
+
+
+def share_class_breakeven(class_a: Mapping[str, float], class_b: Mapping[str, float], *, amount: float, gross_return: float,
+                          max_years: int = 30) -> dict[str, Any]:
+    """Which share class is cheaper over each holding period (front load + lower OCF versus no load + higher OCF)."""
+    rows = []
+    switch = None
+    for y in range(1, max_years + 1):
+        va = fee_drag_projection(amount, y, gross_return, ongoing_charge=class_a.get("ongoing_charge", 0.0),
+                                 entry_load=class_a.get("entry_load", 0.0), exit_load=class_a.get("exit_load", 0.0))["final_with_fees"]
+        vb = fee_drag_projection(amount, y, gross_return, ongoing_charge=class_b.get("ongoing_charge", 0.0),
+                                 entry_load=class_b.get("entry_load", 0.0), exit_load=class_b.get("exit_load", 0.0))["final_with_fees"]
+        better = "A" if va > vb else "B"
+        if rows and rows[-1]["better"] != better and switch is None:
+            switch = y
+        rows.append({"years": y, "value_a": va, "value_b": vb, "better": better})
+    return {"by_holding_period": rows, "breakeven_years": switch}
+
+
+def total_cost_of_ownership(*, ongoing_charge: float, transaction_costs: float = 0.0, platform_fee: float = 0.0,
+                            advice_fee: float = 0.0, performance_fee: float = 0.0, expected_alpha: float = 0.0) -> dict[str, float]:
+    """All-in annual cost and the gross alpha a manager must earn to justify it."""
+    total = ongoing_charge + transaction_costs + platform_fee + advice_fee + performance_fee
+    return {"total_annual_cost": total, "net_expected_alpha": expected_alpha - total, "required_gross_alpha": total}
+
+
+# =============================================================================
+# SECTION 210. PENSION DECISIONS AND PAYROLL
+# =============================================================================
+
+
+def lump_sum_vs_annuity(lump_sum: float, annual_annuity: float, *, age: int, cola: float = 0.0, discount_rate: float = 0.05,
+                        qx_func: Optional[Callable[[int], float]] = None, guaranteed_years: int = 0) -> dict[str, Any]:
+    """Compare a pension lump-sum offer with the actuarial value of the lifetime annuity it replaces."""
+    table = life_table(start_age=age, qx_func=qx_func)
+    years = int(table.index.max() - age)
+    surv = survival_curve(table, age, years)
+    t = np.arange(1, years + 1)
+    payments = annual_annuity * (1 + cola) ** (t - 1)
+    probs = surv[1:].copy()
+    probs[: guaranteed_years] = 1.0
+    apv = float(np.sum(payments * probs / (1 + discount_rate) ** t))
+    # Implied discount rate at which the lump sum equals the annuity's APV.
+    def gap(r: float) -> float:
+        return float(np.sum(payments * probs / (1 + r) ** t)) - lump_sum
+    try:
+        implied = float(sopt.brentq(gap, -0.05, 0.5))
+    except ValueError:
+        implied = float("nan")
+    breakeven_age = None
+    cum = 0.0
+    for k, p in enumerate(payments, start=1):
+        cum += p
+        if cum >= lump_sum:
+            breakeven_age = age + k
+            break
+    return {"annuity_actuarial_value": apv, "lump_sum": lump_sum, "lump_sum_to_value": safe_divide(lump_sum, apv),
+            "implied_discount_rate": implied, "undiscounted_breakeven_age": breakeven_age,
+            "life_expectancy": float(table.loc[age, "ex"]) + age,
+            "favours": "lump sum" if lump_sum > apv else "annuity"}
+
+
+def payroll_calculation(gross_pay: float, schedule: TaxSchedule, *, periods_per_year: int = 12,
+                        pre_tax_deductions: float = 0.0, post_tax_deductions: float = 0.0,
+                        employer_contribution_rate: float = 0.0, employer_contribution_cap: Optional[float] = None) -> dict[str, float]:
+    """Per-period payslip using annualised withholding on the progressive schedule."""
+    annual = gross_pay * periods_per_year
+    annual_calc = income_tax_calculation(annual, schedule, pre_tax_contributions=pre_tax_deductions * periods_per_year)
+    income_tax = annual_calc["income_tax"] / periods_per_year
+    social = annual_calc["social_contributions"] / periods_per_year
+    employer_base = min(gross_pay, employer_contribution_cap) if employer_contribution_cap else gross_pay
+    employer = employer_base * employer_contribution_rate
+    net = gross_pay - pre_tax_deductions - income_tax - social - post_tax_deductions
+    return {"gross_pay": gross_pay, "pre_tax_deductions": pre_tax_deductions, "income_tax_withheld": income_tax,
+            "employee_social_contributions": social, "post_tax_deductions": post_tax_deductions, "net_pay": net,
+            "employer_contributions": employer, "total_employment_cost": gross_pay + employer}
+
+
+def remittance_cost_comparison(amount: float, providers: Sequence[Mapping[str, float]], *, mid_market_rate: float) -> list[dict[str, Any]]:
+    """Total cost of sending money abroad: fixed fee plus the FX margin against the mid-market rate."""
+    out = []
+    for p in providers:
+        rate = float(p["rate"])
+        fee = float(p.get("fee", 0.0)) + amount * float(p.get("fee_pct", 0.0))
+        received = (amount - fee) * rate
+        ideal = amount * mid_market_rate
+        fx_margin = safe_divide(mid_market_rate - rate, mid_market_rate)
+        out.append({"provider": p.get("name", "provider"), "recipient_gets": received, "fee": fee, "fx_margin": fx_margin,
+                    "total_cost_pct": safe_divide(ideal - received, ideal), "total_cost_in_send_currency": safe_divide(ideal - received, mid_market_rate)})
+    return sorted(out, key=lambda r: -r["recipient_gets"])
+
+
+# =============================================================================
+# SECTION 211. OPERATION REGISTRY
 # =============================================================================
 
 
@@ -28082,6 +28480,23 @@ def _op_rosca(p: Mapping[str, Any]) -> Any:
                           frequency_per_year=_p_int(p, "frequency_per_year", 12, 1, 52), member_rate=p.get("member_rate"))
 
 
+@operation("planning.pension_lump_sum", "planning", required=("lump_sum", "annual_annuity", "age"), optional=("cola", "discount_rate"),
+           description="Compare a pension lump-sum offer with the lifetime annuity")
+def _op_lump_sum(p: Mapping[str, Any]) -> Any:
+    return lump_sum_vs_annuity(_p_float(p, "lump_sum"), _p_float(p, "annual_annuity"), age=_p_int(p, "age", 65, 40, 90),
+                               cola=_p_float(p, "cola", 0.0), discount_rate=_p_float(p, "discount_rate", 0.05))
+
+
+@operation("planning.fee_impact", "planning", required=("amount", "years", "gross_return", "ongoing_charge"),
+           optional=("entry_load", "exit_load", "platform_fee", "annual_contribution"),
+           description="Long-run cost of fund fees")
+def _op_fee_impact(p: Mapping[str, Any]) -> Any:
+    return fee_drag_projection(_p_float(p, "amount"), _p_int(p, "years", 20, 1, 60), _p_float(p, "gross_return"),
+                               ongoing_charge=_p_float(p, "ongoing_charge"), entry_load=_p_float(p, "entry_load", 0.0),
+                               exit_load=_p_float(p, "exit_load", 0.0), platform_fee=_p_float(p, "platform_fee", 0.0),
+                               annual_contribution=_p_float(p, "annual_contribution", 0.0))
+
+
 @operation("corporate.receivables_aging", "corporate", required=("invoices", "as_of"), optional=("loss_rates", "forward_looking_adjustment"),
            description="Receivables aging, counterparty exposure and expected credit loss")
 def _op_aging(p: Mapping[str, Any]) -> Any:
@@ -28097,6 +28512,17 @@ def _op_aging(p: Mapping[str, Any]) -> Any:
 def _op_payables(p: Mapping[str, Any]) -> Any:
     return payables_schedule(_p_list(p, "bills"), str(p["as_of"]), cash_available=_p_float(p, "cash_available"),
                              discount_rate=_p_float(p, "hurdle_rate", 0.08))
+
+
+@operation("corporate.bank_reconciliation", "corporate", required=("bank_lines", "ledger_lines"),
+           optional=("bank_balance", "book_balance", "date_window_days"),
+           description="Match bank statement lines to the ledger and prepare a reconciliation")
+def _op_bank_rec(p: Mapping[str, Any]) -> Any:
+    rec = bank_reconciliation(_p_list(p, "bank_lines"), _p_list(p, "ledger_lines"),
+                              date_window_days=_p_int(p, "date_window_days", 5, 0, 60))
+    if p.get("bank_balance") is not None and p.get("book_balance") is not None:
+        rec["statement"] = reconciliation_statement(_p_float(p, "bank_balance"), _p_float(p, "book_balance"), rec)
+    return rec
 
 
 @operation("corporate.subscription_metrics", "corporate", required=("events",), optional=("retention_model", "forecast_new_mrr"),
@@ -28204,6 +28630,14 @@ def _op_abc(p: Mapping[str, Any]) -> Any:
     return res
 
 
+@operation("corporate.factoring", "corporate", required=("invoice_amount", "advance_rate", "discount_fee_rate", "days_outstanding"),
+           optional=("service_fee_rate", "recourse"), description="Cash advanced and effective cost of factoring an invoice")
+def _op_factoring(p: Mapping[str, Any]) -> Any:
+    return factoring_cost(_p_float(p, "invoice_amount"), advance_rate=_p_float(p, "advance_rate"),
+                          discount_fee_rate=_p_float(p, "discount_fee_rate"), days_outstanding=_p_int(p, "days_outstanding", 30, 1),
+                          service_fee_rate=_p_float(p, "service_fee_rate", 0.0), recourse=bool(p.get("recourse", True)))
+
+
 @operation("financial.journal_entry_testing", "financial", required=("entries",), optional=("approval_threshold", "top"),
            description="Forensic journal entry tests and risk-ranked audit sample")
 def _op_je(p: Mapping[str, Any]) -> Any:
@@ -28234,6 +28668,16 @@ def _op_scorecard(p: Mapping[str, Any]) -> Any:
            description="Population stability index between two samples")
 def _op_psi(p: Mapping[str, Any]) -> Any:
     return population_stability_index(p["expected"], p["actual"], bins=_p_int(p, "bins", 10, 2, 50))
+
+
+@operation("risk.aggregate_loss", "risk", permission=Permission.VIEW_RISK, required=("frequency", "frequency_params", "severity", "severity_params"),
+           optional=("unit", "max_units", "retention", "limit"), description="Compound frequency-severity loss distribution (Panjer)")
+def _op_aggregate_loss(p: Mapping[str, Any]) -> Any:
+    unit = _p_float(p, "unit", 100.0)
+    max_units = _p_int(p, "max_units", 2000, 10, 20_000)
+    sev = discretise_severity(str(p["severity"]), _p_mapping(p, "severity_params"), unit=unit, max_units=max_units)
+    pmf = panjer_recursion(str(p["frequency"]), _p_mapping(p, "frequency_params"), sev, max_loss=max_units)
+    return aggregate_loss_summary(pmf, unit, retention=p.get("retention"), limit=p.get("limit"))
 
 
 @operation("risk.microfinance_portfolio", "risk", permission=Permission.VIEW_RISK, required=("loans",),
@@ -28272,7 +28716,7 @@ def _op_list(p: Mapping[str, Any]) -> Any:
 
 
 # =============================================================================
-# SECTION 207. PLATFORM FACADE
+# SECTION 212. PLATFORM FACADE
 # =============================================================================
 
 
