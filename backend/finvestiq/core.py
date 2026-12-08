@@ -21507,3 +21507,299 @@ def contagion_simulation(exposures: Any, capital: ArrayLike, initial_defaults: S
             rounds.append([names[i] for i in np.where(nxt)[0]])
     return {"defaulted": [names[i] for i in np.where(defaulted)[0]], "rounds": rounds, "losses": dict(zip(names, losses.tolist())),
             "systemic_share_defaulted": float(defaulted.mean())}
+
+
+# =============================================================================
+# SECTION 142. DIGITAL ADVICE WORKFLOW
+# =============================================================================
+
+
+@dataclass
+class ClientProfile(ResultBase):
+    client_id: str
+    age: int
+    annual_income: float
+    liquid_net_worth: float
+    investable_assets: float
+    monthly_expenses: float
+    questionnaire: dict[str, int]
+    goals: list[FinancialGoal] = field(default_factory=list)
+    tax_bracket: float = 0.24
+    esg_preference: bool = False
+
+
+@dataclass
+class AdvicePlan(ResultBase):
+    client_id: str
+    risk_profile: str
+    model_id: str
+    allocation: dict[str, float]
+    emergency_fund: dict[str, float]
+    goal_plan: list[dict[str, Any]]
+    projected_success: Optional[float]
+    actions: list[str]
+    disclosures: list[str]
+
+
+def _profile_to_model(profile: str) -> str:
+    return {"conservative": "income_conservative", "moderate": "balanced_60_40", "balanced": "balanced_60_40",
+            "growth": "growth", "aggressive": "growth"}[profile]
+
+
+def build_advice_plan(client: ClientProfile, *, expected_returns: Optional[Mapping[str, float]] = None) -> AdvicePlan:
+    """End-to-end digital advice: risk profiling, model selection, cash buffer and goal funding."""
+    ensure_int(client.age, "age", minimum=18)
+    risk = risk_profile_score(client.questionnaire)
+    profile = risk["profile"]
+    # Capacity overrides willingness: shorter horizons and thin buffers cap the profile.
+    order = ["conservative", "moderate", "balanced", "growth", "aggressive"]
+    cap_idx = len(order) - 1
+    if client.age >= 65:
+        cap_idx = min(cap_idx, 2)
+    ef = emergency_fund_status(client.liquid_net_worth - client.investable_assets, client.monthly_expenses)
+    if ef["months_covered"] < 3:
+        cap_idx = min(cap_idx, 1)
+    profile = order[min(order.index(profile), cap_idx)]
+    model = MODEL_LIBRARY[_profile_to_model(profile)]
+    er = expected_returns or {"conservative": 0.045, "moderate": 0.055, "balanced": 0.06, "growth": 0.07, "aggressive": 0.075}
+    exp_ret = float(er.get(profile, 0.06)) if isinstance(er, Mapping) else 0.06
+    monthly_budget = max(client.annual_income / 12 - client.monthly_expenses, 0.0) * 0.8
+    goal_plan = prioritize_goals(client.goals, monthly_budget, exp_ret) if client.goals else []
+    success = None
+    if client.goals:
+        g = sorted(client.goals, key=lambda x: x.priority)[0]
+        alloc = next(p["allocated"] for p in goal_plan if p["goal"] == g.name)
+        success = goal_success_probability(g, alloc, exp_ret, 0.08 + 0.03 * order.index(profile), seed=0)["success_probability"]
+    actions = []
+    if ef["shortfall"] > 0:
+        actions.append(f"Build the emergency fund by {ef['shortfall']:,.0f} before investing additional savings.")
+    actions.append(f"Invest {client.investable_assets:,.0f} in the {model.name} model portfolio.")
+    for gp in goal_plan:
+        if gp["funded_share"] < 1:
+            actions.append(f"Goal '{gp['goal']}' is {gp['funded_share']:.0%} funded; consider extending the timeline or raising savings.")
+    if client.tax_bracket >= 0.32:
+        actions.append("Prioritise tax-advantaged accounts and place bonds in tax-deferred accounts.")
+    disclosures = ["Projections are hypothetical, based on assumed returns, and not guaranteed.",
+                   "Model portfolios are rebalanced when holdings drift outside tolerance bands."]
+    return AdvicePlan(client.client_id, profile, model.model_id, dict(model.targets), ef, goal_plan, success, actions, disclosures)
+
+
+# =============================================================================
+# SECTION 143. NOWCASTING
+# =============================================================================
+
+
+def dynamic_factor_nowcast(indicators: pd.DataFrame, target: pd.Series, n_factors: int = 2) -> dict[str, Any]:
+    """Extract principal-component factors from standardised indicators and regress the target on them.
+
+    Indicators are monthly with the latest row possibly ahead of the target
+    (ragged edge); the nowcast uses the latest available factor values.
+    """
+    x = indicators.ffill().dropna()
+    z = (x - x.mean()) / x.std(ddof=0).replace(0, 1)
+    vals, vecs = np.linalg.eigh(np.cov(z.to_numpy(), rowvar=False))
+    order = np.argsort(vals)[::-1][:n_factors]
+    factors = pd.DataFrame(z.to_numpy() @ vecs[:, order], index=z.index, columns=[f"f{i + 1}" for i in range(n_factors)])
+    joined = factors.join(target.rename("y"), how="inner").dropna()
+    require(len(joined) >= n_factors + 5, "not enough overlapping observations for the nowcast")
+    reg = ols(joined["y"].to_numpy(), joined[factors.columns].to_numpy(), names=list(factors.columns))
+    latest = factors.iloc[-1]
+    nowcast = reg.predict(latest.to_dict())
+    return {"nowcast": nowcast, "as_of": str(factors.index[-1]), "r_squared": reg.r_squared,
+            "explained_variance": (vals[order] / vals.sum()).tolist(), "coefficients": reg.coefficients,
+            "residual_std": reg.residual_std}
+
+
+def diffusion_index(indicators: pd.DataFrame, window: int = 3) -> pd.Series:
+    """Share of indicators rising versus ``window`` periods ago (0-100)."""
+    change = indicators.diff(window)
+    return (change.gt(0).sum(axis=1) / change.notna().sum(axis=1).replace(0, np.nan) * 100).dropna()
+
+
+# =============================================================================
+# SECTION 144. FUND LIQUIDITY STRESS TESTING
+# =============================================================================
+
+
+def redemption_stress(fund_nav: float, holdings_liquidity: Mapping[str, tuple[float, float]], redemption_pct: float,
+                      *, method: str = "pro_rata", horizon_days: int = 5) -> dict[str, Any]:
+    """Meet a redemption shock by selling assets; ``holdings_liquidity`` maps asset -> (value, days to liquidate all).
+
+    ``waterfall`` sells the most liquid assets first; ``pro_rata`` slices
+    every holding.  Reports any shortfall and the residual liquidity mix.
+    """
+    require(method in {"pro_rata", "waterfall"}, "method must be pro_rata or waterfall")
+    ensure_in_range(redemption_pct, 0.0, 1.0, "redemption_pct")
+    need = fund_nav * redemption_pct
+    capacity = {k: v * min(1.0, horizon_days / d) for k, (v, d) in holdings_liquidity.items()}
+    sold: dict[str, float] = {}
+    if method == "waterfall":
+        remaining = need
+        for k in sorted(holdings_liquidity, key=lambda x: holdings_liquidity[x][1]):
+            take = min(capacity[k], remaining)
+            sold[k] = take
+            remaining -= take
+            if remaining <= 0:
+                break
+        shortfall = max(remaining, 0.0)
+    else:
+        total = sum(v for v, _ in holdings_liquidity.values())
+        shortfall = 0.0
+        for k, (v, _) in holdings_liquidity.items():
+            target = need * v / total
+            sold[k] = min(target, capacity[k])
+            shortfall += target - sold[k]
+    residual = {k: holdings_liquidity[k][0] - sold.get(k, 0.0) for k in holdings_liquidity}
+    res_total = sum(residual.values())
+    liquid_share_after = sum(v for k, v in residual.items() if holdings_liquidity[k][1] <= horizon_days) / res_total if res_total else 0.0
+    return {"redemption": need, "sold": sold, "shortfall": shortfall, "met": shortfall <= 1e-6,
+            "liquid_share_after": liquid_share_after, "method": method}
+
+
+def liquidity_bucketing(holdings_liquidity: Mapping[str, tuple[float, float]],
+                        buckets: Sequence[int] = (1, 7, 30, 90, 365)) -> dict[str, float]:
+    """Share of NAV liquidatable within each horizon (SEC 22e-4 style bucketing)."""
+    total = sum(v for v, _ in holdings_liquidity.values())
+    require(total > 0, "fund has no assets")
+    return {f"{b}d": sum(v * min(1.0, b / d) for v, d in holdings_liquidity.values()) / total for b in buckets}
+
+
+def swing_pricing_factor(net_flow_pct: float, threshold: float = 0.02, transaction_cost: float = 0.003) -> float:
+    """Partial swing pricing: adjust NAV by trading costs when net flows exceed a threshold."""
+    if abs(net_flow_pct) <= threshold:
+        return 0.0
+    return math.copysign(transaction_cost, net_flow_pct)
+
+
+# =============================================================================
+# SECTION 145. BEHAVIOURAL DIAGNOSTICS
+# =============================================================================
+
+
+def disposition_effect(realized_events: Sequence[Mapping[str, Any]], paper_positions: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    """Odean's proportion of gains realised (PGR) versus losses realised (PLR)."""
+    rg = sum(1 for e in realized_events if e["gain"] > 0)
+    rl = sum(1 for e in realized_events if e["gain"] < 0)
+    pg = sum(1 for p in paper_positions if p["unrealized_pnl"] > 0)
+    pl = sum(1 for p in paper_positions if p["unrealized_pnl"] < 0)
+    pgr = safe_divide(rg, rg + pg, 0.0)
+    plr = safe_divide(rl, rl + pl, 0.0)
+    return {"pgr": pgr, "plr": plr, "disposition_spread": pgr - plr,
+            "assessment": "tends to sell winners and hold losers" if pgr - plr > 0.05 else "no strong disposition bias"}
+
+
+def overtrading_diagnostic(turnover_annual: float, net_return: float, buy_and_hold_return: float) -> dict[str, Any]:
+    """Compare active trading outcomes with a passive alternative."""
+    gap = net_return - buy_and_hold_return
+    flag = turnover_annual > 2.0 and gap < 0
+    return {"turnover": turnover_annual, "return_gap": gap,
+            "flag": flag, "message": "High turnover has cost performance versus buy and hold." if flag else "Trading activity is not obviously costly."}
+
+
+def home_bias(weights_by_country: Mapping[str, float], home: str, world_weights: Mapping[str, float]) -> dict[str, float]:
+    """Home bias = 1 - (foreign share held / foreign share in world portfolio)."""
+    held_foreign = 1 - weights_by_country.get(home, 0.0)
+    world_foreign = 1 - world_weights.get(home, 0.0)
+    return {"home_weight": weights_by_country.get(home, 0.0), "world_home_weight": world_weights.get(home, 0.0),
+            "home_bias": 1 - safe_divide(held_foreign, world_foreign, 1.0)}
+
+
+def recency_bias_check(allocation_changes: ArrayLike, trailing_returns: ArrayLike) -> dict[str, float]:
+    """Correlation between allocation changes and the prior period's returns (performance chasing)."""
+    a = as_array(allocation_changes, "allocation_changes", min_length=5)
+    r = as_array(trailing_returns, "trailing_returns", min_length=5)
+    ensure_same_length(a, r, names=["changes", "returns"])
+    rho = float(np.corrcoef(a, r)[0, 1])
+    return {"correlation": rho, "performance_chasing": rho > 0.3}
+
+
+# =============================================================================
+# SECTION 146. REPORT PACKS
+# =============================================================================
+
+
+def assemble_report_pack(title: str, reports: Sequence[ResearchReport], *, cover_note: str = "") -> ResearchReport:
+    """Combine several reports into one document with a table of contents section."""
+    require(bool(reports), "no reports to assemble")
+    toc = "\n".join(f"{i + 1}. {r.title}" for i, r in enumerate(reports))
+    sections = [ReportSection("Contents", toc)]
+    if cover_note:
+        sections.insert(0, ReportSection("Introduction", cover_note))
+    for r in reports:
+        sections.append(ReportSection(r.title, r.summary + (f" Rating: {r.rating}." if r.rating else "")))
+        for s in r.sections:
+            sections.append(ReportSection(f"{r.subject}: {s.title}", s.body, s.data))
+    return ResearchReport(title=title, subject=", ".join(r.subject for r in reports),
+                          generated_at=_dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"), rating=None,
+                          summary=f"Pack of {len(reports)} reports.", sections=sections)
+
+
+# =============================================================================
+# SECTION 147. PLATFORM USAGE ANALYTICS
+# =============================================================================
+
+
+def usage_analytics(events: Sequence[Mapping[str, Any]], now: Optional[_dt.datetime] = None) -> dict[str, Any]:
+    """Active users, feature adoption and engagement from audit-like events (actor_id, action, timestamp)."""
+    ts_now = now or _dt.datetime.now(_dt.timezone.utc)
+    parsed = []
+    for e in events:
+        t = _dt.datetime.fromisoformat(str(e["timestamp"]))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=_dt.timezone.utc)
+        parsed.append((t, e.get("actor_id"), str(e.get("action", ""))))
+    def active(days: int) -> int:
+        return len({a for t, a, _ in parsed if a and ts_now - t <= _dt.timedelta(days=days)})
+    features = Counter(act.split(".")[0] for _, _, act in parsed)
+    dau, mau = active(1), active(30)
+    return {"dau": dau, "wau": active(7), "mau": mau, "stickiness": safe_divide(dau, mau, 0.0),
+            "feature_usage": dict(features.most_common(15)), "events": len(parsed)}
+
+
+# =============================================================================
+# SECTION 148. COHORT AND RETENTION ANALYTICS
+# =============================================================================
+
+
+def kaplan_meier(durations: ArrayLike, observed: ArrayLike) -> dict[str, list[float]]:
+    """Kaplan-Meier survival curve (observed=1 for churn events, 0 for censored)."""
+    d = as_array(durations, "durations", min_length=2)
+    o = as_array(observed, "observed")
+    ensure_same_length(d, o, names=["durations", "observed"])
+    times = np.unique(d[o == 1])
+    surv = 1.0
+    out_t, out_s = [0.0], [1.0]
+    for t in times:
+        at_risk = np.sum(d >= t)
+        events = np.sum((d == t) & (o == 1))
+        surv *= 1 - events / at_risk
+        out_t.append(float(t))
+        out_s.append(float(surv))
+    median = next((t for t, s in zip(out_t, out_s) if s <= 0.5), None)
+    return {"time": out_t, "survival": out_s, "median_survival": median}
+
+
+def cohort_retention_table(signups: Mapping[str, str], activity: Sequence[tuple[str, str]]) -> pd.DataFrame:
+    """Monthly cohort retention: rows = signup month, columns = months since signup."""
+    signup_month = {u: str(parse_date(d))[:7] for u, d in signups.items()}
+    rows = defaultdict(set)
+    for user, date in activity:
+        if user not in signup_month:
+            continue
+        start = parse_date(signup_month[user] + "-01")
+        act = parse_date(date)
+        offset = (act.year - start.year) * 12 + act.month - start.month
+        if offset >= 0:
+            rows[(signup_month[user], offset)].add(user)
+    sizes = Counter(signup_month.values())
+    data = defaultdict(dict)
+    for (cohort, offset), users in rows.items():
+        data[cohort][offset] = len(users) / sizes[cohort]
+    return pd.DataFrame(data).T.sort_index().reindex(sorted(data)).sort_index(axis=1)
+
+
+def net_revenue_retention(starting_mrr: float, expansion: float, contraction: float, churned: float) -> dict[str, float]:
+    """NRR and GRR for a subscription cohort."""
+    ensure_positive(starting_mrr, "starting_mrr")
+    return {"net_revenue_retention": (starting_mrr + expansion - contraction - churned) / starting_mrr,
+            "gross_revenue_retention": (starting_mrr - contraction - churned) / starting_mrr}
