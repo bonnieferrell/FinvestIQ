@@ -1757,3 +1757,296 @@ def cash_flow_structure(cash_flow: CashFlowStatement) -> dict[str, float]:
         ),
         "fcf_conversion": safe_divide(cash_flow.free_cash_flow, cash_flow.net_income),
     }
+
+
+# =============================================================================
+# SECTION 6. FINANCIAL RATIO LIBRARY
+# =============================================================================
+
+
+class RatioCategory(str, enum.Enum):
+    LIQUIDITY = "liquidity"
+    SOLVENCY = "solvency"
+    EFFICIENCY = "efficiency"
+    PROFITABILITY = "profitability"
+    MARKET = "market"
+    CASH_FLOW = "cash_flow"
+
+
+@dataclass
+class RatioValue(ResultBase):
+    name: str
+    category: RatioCategory
+    value: float
+    formula: str
+    higher_is_better: Optional[bool] = True
+    benchmark: Optional[float] = None
+
+    @property
+    def assessment(self) -> str:
+        if self.benchmark is None or not math.isfinite(self.value) or self.higher_is_better is None:
+            return "neutral"
+        better = self.value >= self.benchmark if self.higher_is_better else self.value <= self.benchmark
+        return "favourable" if better else "unfavourable"
+
+    def to_dict(self) -> dict:
+        data = super().to_dict()
+        data["assessment"] = self.assessment
+        return data
+
+
+def _avg(current: float, previous: Optional[float]) -> float:
+    """Average of opening and closing balances when the opening is known."""
+    if previous is None:
+        return current
+    return (current + previous) / 2.0
+
+
+# Rule-of-thumb benchmarks used for qualitative assessments.  Sector specific
+# benchmarks can be passed to :func:`compute_ratios` to override them.
+DEFAULT_RATIO_BENCHMARKS: dict[str, float] = {
+    "current_ratio": 1.5,
+    "quick_ratio": 1.0,
+    "cash_ratio": 0.2,
+    "debt_to_equity": 1.0,
+    "debt_to_assets": 0.5,
+    "interest_coverage": 3.0,
+    "net_debt_to_ebitda": 3.0,
+    "gross_margin": 0.35,
+    "operating_margin": 0.10,
+    "net_margin": 0.07,
+    "roe": 0.12,
+    "roa": 0.05,
+    "roic": 0.10,
+    "asset_turnover": 0.8,
+    "ocf_to_net_income": 1.0,
+}
+
+
+def liquidity_ratios(balance: BalanceSheet, income: Optional[IncomeStatement] = None) -> dict[str, float]:
+    """Short-term solvency measures."""
+    cl = balance.current_liabilities
+    quick_assets = balance.cash + balance.short_term_investments + balance.receivables
+    out = {
+        "current_ratio": safe_divide(balance.current_assets, cl),
+        "quick_ratio": safe_divide(quick_assets, cl),
+        "cash_ratio": safe_divide(balance.cash + balance.short_term_investments, cl),
+        "working_capital": balance.working_capital,
+    }
+    if income is not None:
+        daily_opex = (income.cost_of_revenue + income.operating_expenses - income.depreciation_amortization) / 365.0
+        out["defensive_interval_days"] = safe_divide(quick_assets, daily_opex)
+    return out
+
+
+def solvency_ratios(balance: BalanceSheet, income: IncomeStatement, cash_flow: Optional[CashFlowStatement] = None) -> dict[str, float]:
+    """Leverage and coverage measures."""
+    out = {
+        "debt_to_equity": safe_divide(balance.total_debt, balance.total_equity),
+        "debt_to_assets": safe_divide(balance.total_debt, balance.total_assets),
+        "debt_to_capital": safe_divide(balance.total_debt, balance.total_debt + balance.total_equity),
+        "liabilities_to_assets": safe_divide(balance.total_liabilities, balance.total_assets),
+        "equity_multiplier": safe_divide(balance.total_assets, balance.total_equity),
+        "interest_coverage": safe_divide(income.operating_income, income.interest_expense),
+        "ebitda_coverage": safe_divide(income.ebitda, income.interest_expense),
+        "net_debt_to_ebitda": safe_divide(balance.net_debt, income.ebitda),
+        "long_term_debt_to_capital": safe_divide(
+            balance.long_term_debt, balance.long_term_debt + balance.total_equity
+        ),
+    }
+    if cash_flow is not None:
+        out["cash_flow_to_debt"] = safe_divide(cash_flow.operating_cash_flow, balance.total_debt)
+        out["debt_service_coverage"] = safe_divide(
+            cash_flow.operating_cash_flow, income.interest_expense + abs(cash_flow.debt_repaid)
+        )
+    return out
+
+
+def efficiency_ratios(
+    balance: BalanceSheet,
+    income: IncomeStatement,
+    previous_balance: Optional[BalanceSheet] = None,
+) -> dict[str, float]:
+    """Asset utilisation and the cash conversion cycle."""
+    prev = previous_balance
+    avg_assets = _avg(balance.total_assets, prev.total_assets if prev else None)
+    avg_receivables = _avg(balance.receivables, prev.receivables if prev else None)
+    avg_inventory = _avg(balance.inventory, prev.inventory if prev else None)
+    avg_payables = _avg(balance.accounts_payable, prev.accounts_payable if prev else None)
+    avg_ppe = _avg(balance.ppe_net, prev.ppe_net if prev else None)
+    avg_wc = _avg(balance.working_capital, prev.working_capital if prev else None)
+    receivable_turnover = safe_divide(income.revenue, avg_receivables)
+    inventory_turnover = safe_divide(income.cost_of_revenue, avg_inventory)
+    payable_turnover = safe_divide(income.cost_of_revenue, avg_payables)
+    dso = safe_divide(365.0, receivable_turnover)
+    dio = safe_divide(365.0, inventory_turnover)
+    dpo = safe_divide(365.0, payable_turnover)
+    ccc = (
+        (0.0 if math.isnan(dso) else dso)
+        + (0.0 if math.isnan(dio) else dio)
+        - (0.0 if math.isnan(dpo) else dpo)
+    )
+    return {
+        "asset_turnover": safe_divide(income.revenue, avg_assets),
+        "fixed_asset_turnover": safe_divide(income.revenue, avg_ppe),
+        "working_capital_turnover": safe_divide(income.revenue, avg_wc),
+        "receivable_turnover": receivable_turnover,
+        "inventory_turnover": inventory_turnover,
+        "payable_turnover": payable_turnover,
+        "days_sales_outstanding": dso,
+        "days_inventory_outstanding": dio,
+        "days_payables_outstanding": dpo,
+        "cash_conversion_cycle": ccc,
+    }
+
+
+def profitability_ratios(
+    balance: BalanceSheet,
+    income: IncomeStatement,
+    previous_balance: Optional[BalanceSheet] = None,
+) -> dict[str, float]:
+    """Margins and returns on capital."""
+    prev = previous_balance
+    avg_equity = _avg(balance.common_equity, prev.common_equity if prev else None)
+    avg_assets = _avg(balance.total_assets, prev.total_assets if prev else None)
+    avg_ic = _avg(balance.invested_capital, prev.invested_capital if prev else None)
+    tax_rate = clamp(income.effective_tax_rate, 0.0, 0.5)
+    nopat = income.operating_income * (1.0 - tax_rate)
+    return {
+        "gross_margin": safe_divide(income.gross_profit, income.revenue),
+        "ebitda_margin": safe_divide(income.ebitda, income.revenue),
+        "operating_margin": safe_divide(income.operating_income, income.revenue),
+        "pretax_margin": safe_divide(income.pretax_income, income.revenue),
+        "net_margin": safe_divide(income.net_income, income.revenue),
+        "roe": safe_divide(income.net_income_to_common, avg_equity),
+        "roa": safe_divide(income.net_income, avg_assets),
+        "roic": safe_divide(nopat, avg_ic),
+        "nopat": nopat,
+        "return_on_tangible_equity": safe_divide(income.net_income_to_common, balance.tangible_book_value),
+    }
+
+
+def market_ratios(
+    period: FinancialPeriod,
+) -> dict[str, float]:
+    """Valuation ratios using the period's share price."""
+    inc, bal, cf = period.income, period.balance, period.cash_flow
+    shares = inc.shares_diluted or inc.shares_basic
+    price = period.share_price
+    mcap = price * shares
+    ev = mcap + bal.total_debt + bal.preferred_equity + bal.minority_interest - bal.cash - bal.short_term_investments
+    eps = inc.eps_diluted
+    bvps = safe_divide(bal.common_equity, shares)
+    return {
+        "market_cap": mcap,
+        "enterprise_value": ev,
+        "pe_ratio": safe_divide(price, eps),
+        "earnings_yield": safe_divide(eps, price),
+        "pb_ratio": safe_divide(price, bvps),
+        "ps_ratio": safe_divide(mcap, inc.revenue),
+        "pcf_ratio": safe_divide(mcap, cf.operating_cash_flow),
+        "fcf_yield": safe_divide(cf.free_cash_flow, mcap),
+        "dividend_yield": safe_divide(inc.dividends_per_share, price),
+        "payout_ratio": safe_divide(inc.dividends_per_share * shares, inc.net_income_to_common),
+        "ev_to_ebitda": safe_divide(ev, inc.ebitda),
+        "ev_to_ebit": safe_divide(ev, inc.operating_income),
+        "ev_to_sales": safe_divide(ev, inc.revenue),
+        "book_value_per_share": bvps,
+    }
+
+
+def cash_flow_ratios(cash_flow: CashFlowStatement, income: IncomeStatement, balance: BalanceSheet) -> dict[str, float]:
+    """Cash-based performance ratios."""
+    return {
+        "ocf_to_net_income": safe_divide(cash_flow.operating_cash_flow, income.net_income),
+        "ocf_margin": safe_divide(cash_flow.operating_cash_flow, income.revenue),
+        "fcf_margin": safe_divide(cash_flow.free_cash_flow, income.revenue),
+        "capex_to_revenue": safe_divide(abs(cash_flow.capital_expenditure), income.revenue),
+        "capex_to_depreciation": safe_divide(abs(cash_flow.capital_expenditure), income.depreciation_amortization),
+        "ocf_to_current_liabilities": safe_divide(cash_flow.operating_cash_flow, balance.current_liabilities),
+        "cash_return_on_assets": safe_divide(cash_flow.operating_cash_flow, balance.total_assets),
+    }
+
+
+_RATIO_META: dict[str, tuple[RatioCategory, str, Optional[bool]]] = {
+    "current_ratio": (RatioCategory.LIQUIDITY, "current assets / current liabilities", True),
+    "quick_ratio": (RatioCategory.LIQUIDITY, "(cash + ST investments + receivables) / current liabilities", True),
+    "cash_ratio": (RatioCategory.LIQUIDITY, "(cash + ST investments) / current liabilities", True),
+    "defensive_interval_days": (RatioCategory.LIQUIDITY, "quick assets / daily cash opex", True),
+    "debt_to_equity": (RatioCategory.SOLVENCY, "total debt / total equity", False),
+    "debt_to_assets": (RatioCategory.SOLVENCY, "total debt / total assets", False),
+    "debt_to_capital": (RatioCategory.SOLVENCY, "debt / (debt + equity)", False),
+    "equity_multiplier": (RatioCategory.SOLVENCY, "total assets / total equity", None),
+    "interest_coverage": (RatioCategory.SOLVENCY, "EBIT / interest expense", True),
+    "net_debt_to_ebitda": (RatioCategory.SOLVENCY, "net debt / EBITDA", False),
+    "asset_turnover": (RatioCategory.EFFICIENCY, "revenue / average total assets", True),
+    "inventory_turnover": (RatioCategory.EFFICIENCY, "COGS / average inventory", True),
+    "days_sales_outstanding": (RatioCategory.EFFICIENCY, "365 / receivable turnover", False),
+    "cash_conversion_cycle": (RatioCategory.EFFICIENCY, "DSO + DIO - DPO", False),
+    "gross_margin": (RatioCategory.PROFITABILITY, "gross profit / revenue", True),
+    "operating_margin": (RatioCategory.PROFITABILITY, "EBIT / revenue", True),
+    "net_margin": (RatioCategory.PROFITABILITY, "net income / revenue", True),
+    "roe": (RatioCategory.PROFITABILITY, "net income to common / average common equity", True),
+    "roa": (RatioCategory.PROFITABILITY, "net income / average total assets", True),
+    "roic": (RatioCategory.PROFITABILITY, "NOPAT / average invested capital", True),
+    "pe_ratio": (RatioCategory.MARKET, "price / diluted EPS", None),
+    "pb_ratio": (RatioCategory.MARKET, "price / book value per share", None),
+    "ev_to_ebitda": (RatioCategory.MARKET, "enterprise value / EBITDA", None),
+    "dividend_yield": (RatioCategory.MARKET, "DPS / price", None),
+    "fcf_yield": (RatioCategory.MARKET, "free cash flow / market cap", True),
+    "ocf_to_net_income": (RatioCategory.CASH_FLOW, "operating cash flow / net income", True),
+    "fcf_margin": (RatioCategory.CASH_FLOW, "free cash flow / revenue", True),
+}
+
+
+def compute_ratios(
+    period: FinancialPeriod,
+    previous: Optional[FinancialPeriod] = None,
+    benchmarks: Optional[Mapping[str, float]] = None,
+) -> list[RatioValue]:
+    """Compute the full annotated ratio set for one period."""
+    marks = dict(DEFAULT_RATIO_BENCHMARKS)
+    if benchmarks:
+        marks.update(benchmarks)
+    prev_bal = previous.balance if previous else None
+    raw: dict[str, float] = {}
+    raw.update(liquidity_ratios(period.balance, period.income))
+    raw.update(solvency_ratios(period.balance, period.income, period.cash_flow))
+    raw.update(efficiency_ratios(period.balance, period.income, prev_bal))
+    raw.update(profitability_ratios(period.balance, period.income, prev_bal))
+    raw.update(cash_flow_ratios(period.cash_flow, period.income, period.balance))
+    if period.share_price > 0:
+        raw.update(market_ratios(period))
+    out: list[RatioValue] = []
+    for name, value in raw.items():
+        category, formula, hib = _RATIO_META.get(name, (RatioCategory.PROFITABILITY, name, None))
+        if name in {"working_capital", "nopat", "market_cap", "enterprise_value"}:
+            hib = None
+        out.append(
+            RatioValue(
+                name=name,
+                category=category,
+                value=value,
+                formula=formula,
+                higher_is_better=hib,
+                benchmark=marks.get(name),
+            )
+        )
+    return out
+
+
+def ratios_by_category(ratios: Iterable[RatioValue]) -> dict[str, dict[str, float]]:
+    """Group a ratio list into ``{category: {name: value}}``."""
+    grouped: dict[str, dict[str, float]] = defaultdict(dict)
+    for r in ratios:
+        grouped[r.category.value][r.name] = r.value
+    return dict(grouped)
+
+
+def ratio_time_series(company: CompanyFinancials) -> pd.DataFrame:
+    """Ratios for every period of a company (rows = ratios, columns = periods)."""
+    table: dict[str, dict[str, float]] = {}
+    for idx, period in enumerate(company.periods):
+        prev = company.periods[idx - 1] if idx > 0 else None
+        table[period.period] = {r.name: r.value for r in compute_ratios(period, prev)}
+    return pd.DataFrame(table)
