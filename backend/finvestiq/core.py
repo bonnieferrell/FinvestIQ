@@ -1444,6 +1444,17 @@ _STATEMENT_ALIASES: dict[str, str] = {
 }
 
 
+# Line items that are always expenses or outflows: reported as "(600)" or
+# "600" they mean the same thing, so their magnitude is stored.
+_MAGNITUDE_FIELDS: frozenset[str] = frozenset({
+    "cost_of_revenue", "selling_general_admin", "research_development",
+    "depreciation_amortization", "other_operating_expense", "interest_expense",
+    "minority_interest", "preferred_dividends", "capital_expenditure",
+    "acquisitions", "investment_purchases", "debt_repaid", "share_buybacks",
+    "dividends_paid",
+})
+
+
 def _normalise_key(key: str) -> str:
     cleaned = re.sub(r"[^a-z0-9&]+", "_", key.strip().lower()).strip("_")
     return _STATEMENT_ALIASES.get(cleaned, cleaned)
@@ -1458,7 +1469,10 @@ def _build_statement(cls: type, data: Mapping[str, Any], *, strict: bool = False
         if key == "period":
             kwargs["period"] = str(raw_value)
         elif key in names:
-            kwargs[key] = _coerce_amount(raw_value)
+            amount = _coerce_amount(raw_value)
+            if key in _MAGNITUDE_FIELDS and not (cls is CashFlowStatement and key == "depreciation_amortization"):
+                amount = abs(amount)
+            kwargs[key] = amount
         else:
             unknown.append(str(raw_key))
     if strict and unknown:
