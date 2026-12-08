@@ -235,8 +235,9 @@ keeps the dependency graph acyclic and makes the file navigable:
     219. Mobile money agent float management
     220. Energy investment appraisal
     221. Subscriber survival analysis
-    222. Operation registry
-    223. Platform facade
+    222. Extended reference checks
+    223. Operation registry
+    224. Platform facade
 
 All monetary quantities are plain floats in a single currency unless a
 function documents otherwise.  Rates are decimals (0.05 means 5%).
@@ -28406,7 +28407,70 @@ def compare_survival_groups(durations: ArrayLike, churned: ArrayLike, groups: Se
 
 
 # =============================================================================
-# SECTION 222. OPERATION REGISTRY
+# SECTION 222. EXTENDED REFERENCE CHECKS
+# =============================================================================
+
+
+def run_extended_reference_checks() -> dict[str, Any]:
+    """Reference checks for the planning, corporate and actuarial sections.
+
+    Expected values are closed forms, statutory tables or hand-worked textbook
+    examples, independent of the code under test.
+    """
+    us_2025 = TaxSchedule.from_pairs("US single 2025", [(0, 0.10), (11_925, 0.12), (48_475, 0.22), (103_350, 0.24),
+                                                         (197_300, 0.32), (250_525, 0.35), (626_350, 0.37)])
+    exponential_sev = discretise_severity("exponential", {"scale": 1000.0}, unit=50.0, max_units=4000)
+    poisson_pmf = panjer_recursion("poisson", {"lam": 2.0}, exponential_sev, max_loss=4000)
+    waterfall = liquidation_waterfall(30e6, [ShareClass("common", 8e6, is_preferred=False),
+                                             ShareClass("series_a", 2e6, invested=5e6),
+                                             ShareClass("series_b", 1e6, invested=10e6, seniority=1, participating=True)])
+    payouts = {d["class"]: d["payout"] for d in waterfall["distributions"]}
+    km = subscriber_survival_curve([1, 2, 2, 3, 4, 5], [1, 1, 0, 1, 0, 1])
+    grat = grat_remainder(1_000_000, 2, 0.05, 0.12)
+    checks = [
+        _check("US 2025 single tax on 85,000 taxable", schedule_tax(85_000, us_2025)["tax"], 13_614.0, 1e-6,
+               "IRS 2025 rate schedule, worked by hand"),
+        _check("Social Security factor claiming at 62 (FRA 67)", social_security_claiming_factor(62, 67), 0.70, 1e-12,
+               "SSA early retirement reduction: 5/9% x 36 + 5/12% x 24"),
+        _check("Social Security factor claiming at 70 (FRA 67)", social_security_claiming_factor(70, 67), 1.24, 1e-12,
+               "SSA delayed retirement credit of 8% a year"),
+        _check("EOQ D=1200, S=100, H=6", order_quantity_plan(1200, 100, 6)["eoq"], 200.0, 1e-9, "sqrt(2DS/H)"),
+        _check("Break-even units P=50, V=30, F=100k", cvp_analysis(50, 30, 100_000)["breakeven_units"], 5000.0, 1e-9, "F/(P-V)"),
+        _check("Zeroed-out GRAT annuity, 1m, 2y, 5%", grat["first_annuity_payment"], 1_000_000 / (1 / 1.05 + 1 / 1.05 ** 2), 1e-6,
+               "annuity whose PV equals the principal"),
+        _check("Compound Poisson mean, lam=2, mean severity 1000", aggregate_loss_summary(poisson_pmf, 50.0)["mean"], 2000.0, 5.0,
+               "E[S] = E[N] E[X] (discretisation tolerance)"),
+        _check("Waterfall at 30m: participating series B payout", payouts["series_b"], 10e6 + 15e6 / 9, 1e-3,
+               "preference 10m plus 1/9 of the 15m residual"),
+        _check("Kaplan-Meier S(3) for a six-subscriber sample", float(km.loc[km["tenure"] == 3, "survival"].iloc[0]),
+               (5 / 6) * (4 / 5) * (2 / 3), 1e-12, "product-limit estimator by hand"),
+        _check("Group repayment, 5 members at 90%, cover 1 default",
+               group_lending_repayment_probability([0.9] * 5)["probability_group_repays"], 0.9 ** 5 + 5 * 0.1 * 0.9 ** 4, 1e-12,
+               "binomial probability of at most one default"),
+        _check("Murabaha total profit, 10,000 at 10% flat over 12 months",
+               murabaha_schedule(10_000, 0.10, 12)["total_profit"], 1000.0, 1e-9, "cost x rate x term"),
+        _check("Ijara sukuk priced at its distribution rate", sukuk_ijara_pricing(100, 0.06, 7, 0.06)["price"], 100.0, 1e-9,
+               "a bond priced at its coupon yield trades at par"),
+        _check("Flat-rate loan instalment, 10,000 at 20% flat over 12 months",
+               flat_to_effective_rate(10_000, 0.20, 12)["instalment"], 1_000.0, 1e-9, "(P + P r n) / n"),
+    ]
+    passed = sum(c.passed for c in checks)
+    return {"passed": passed, "total": len(checks), "all_passed": passed == len(checks), "checks": checks}
+
+
+def run_all_reference_checks() -> dict[str, Any]:
+    """Core and extended reference checks combined."""
+    core = run_reference_checks()
+    extended = run_extended_reference_checks()
+    checks = list(core["checks"]) + list(extended["checks"])
+    passed = sum(c.passed for c in checks)
+    return {"passed": passed, "total": len(checks), "all_passed": passed == len(checks), "checks": checks,
+            "core": {"passed": core["passed"], "total": core["total"]},
+            "extended": {"passed": extended["passed"], "total": extended["total"]}}
+
+
+# =============================================================================
+# SECTION 223. OPERATION REGISTRY
 # =============================================================================
 
 
@@ -29743,7 +29807,7 @@ def _op_survival(p: Mapping[str, Any]) -> Any:
 @operation("system.reference_checks", "system", permission=Permission.VIEW_MARKET_DATA, cacheable=True,
            description="Validate core algorithms against textbook reference values")
 def _op_refcheck(p: Mapping[str, Any]) -> Any:
-    return run_reference_checks()
+    return run_all_reference_checks()
 
 
 @operation("system.operations", "system", permission=Permission.VIEW_MARKET_DATA, optional=("category",),
@@ -29753,7 +29817,7 @@ def _op_list(p: Mapping[str, Any]) -> Any:
 
 
 # =============================================================================
-# SECTION 223. PLATFORM FACADE
+# SECTION 224. PLATFORM FACADE
 # =============================================================================
 
 
@@ -29907,7 +29971,7 @@ class FinvestIQPlatform:
                                "cache_entries": len(self.cache), "audit_events": len(self.audit),
                                "audit_chain_valid": self.audit.verify()["valid"]}
         if deep:
-            checks = run_reference_checks()
+            checks = run_all_reference_checks()
             out["reference_checks"] = {"passed": checks["passed"], "total": checks["total"]}
             out["status"] = "ok" if checks["all_passed"] and out["audit_chain_valid"] else "degraded"
         return out
