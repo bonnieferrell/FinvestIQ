@@ -22384,3 +22384,419 @@ def mbs_effective_duration(balance: float, wac: float, pass_through_rate: float,
     p_down = mbs_price(mbs_cash_flows(balance, wac, pass_through_rate, psa_speed=psa_down)["cash_flows"], annual_yield - dy)
     return {"price": p0, "effective_duration": (p_down - p_up) / (2 * p0 * dy),
             "effective_convexity": (p_down + p_up - 2 * p0) / (p0 * dy**2)}
+
+
+# =============================================================================
+# SECTION 154. CONVERTIBLE AND INFLATION-LINKED BONDS
+# =============================================================================
+
+
+def convertible_bond_binomial(
+    spot: float,
+    conversion_ratio: float,
+    face: float,
+    coupon_rate: float,
+    t: float,
+    rate: float,
+    vol: float,
+    credit_spread: float,
+    *,
+    steps: int = 200,
+    call_price: Optional[float] = None,
+    put_price: Optional[float] = None,
+    dividend: float = 0.0,
+) -> dict[str, float]:
+    """Tsiveriotis-Fernandes convertible bond on a CRR tree.
+
+    The value is split into an equity component (discounted at the risk-free
+    rate) and a cash component (discounted at the risky rate).  Optional
+    issuer call and holder put prices are honoured at every node.
+    """
+    ensure_int(steps, "steps", minimum=10)
+    dt = t / steps
+    u = math.exp(vol * math.sqrt(dt))
+    d = 1 / u
+    p = (math.exp((rate - dividend) * dt) - d) / (u - d)
+    require(0 < p < 1, "risk-neutral probability outside (0, 1)")
+    disc_rf = math.exp(-rate * dt)
+    disc_risky = math.exp(-(rate + credit_spread) * dt)
+    coupon = face * coupon_rate * dt
+    j = np.arange(steps + 1)
+    s = spot * u ** (steps - j) * d**j
+    conv = conversion_ratio * s
+    redeem = face + coupon
+    equity = np.where(conv >= redeem, conv, 0.0)
+    cash = np.where(conv >= redeem, 0.0, redeem)
+    for i in range(steps - 1, -1, -1):
+        s = spot * u ** (i - np.arange(i + 1)) * d ** np.arange(i + 1)
+        equity = disc_rf * (p * equity[:-1] + (1 - p) * equity[1:])
+        cash = disc_risky * (p * cash[:-1] + (1 - p) * cash[1:]) + coupon
+        total = equity + cash
+        conv = conversion_ratio * s
+        if put_price is not None:
+            put_mask = total < put_price
+            cash = np.where(put_mask, put_price, cash)
+            equity = np.where(put_mask, 0.0, equity)
+            total = equity + cash
+        if call_price is not None:
+            call_mask = total > call_price
+            forced = np.maximum(call_price, conv)
+            equity = np.where(call_mask & (conv >= call_price), forced, equity)
+            cash = np.where(call_mask & (conv >= call_price), 0.0, cash)
+            cash = np.where(call_mask & (conv < call_price), call_price, cash)
+            equity = np.where(call_mask & (conv < call_price), 0.0, equity)
+            total = equity + cash
+        convert_mask = conv > total
+        equity = np.where(convert_mask, conv, equity)
+        cash = np.where(convert_mask, 0.0, cash)
+    value = float(equity[0] + cash[0])
+    straight = bond_price(face, coupon_rate, rate + credit_spread, t, 1)
+    parity = conversion_ratio * spot
+    return {"value": value, "equity_component": float(equity[0]), "debt_component": float(cash[0]),
+            "parity": parity, "investment_value": straight, "conversion_premium": value / parity - 1,
+            "option_value": value - straight}
+
+
+def inflation_linked_bond_cash_flows(face: float, real_coupon: float, years: int, inflation_path: Sequence[float],
+                                     *, deflation_floor: bool = True, frequency: int = 1) -> dict[str, Any]:
+    """Nominal cash flows of an inflation-indexed bond (TIPS style principal accretion)."""
+    require(len(inflation_path) >= years * frequency, "inflation path is shorter than the bond")
+    index = 1.0
+    rows = []
+    for k in range(1, years * frequency + 1):
+        index *= (1 + inflation_path[k - 1]) ** (1 / frequency)
+        principal = face * index
+        coupon = principal * real_coupon / frequency
+        final = k == years * frequency
+        redemption = max(principal, face) if (final and deflation_floor) else (principal if final else 0.0)
+        rows.append({"period": k, "index_ratio": index, "adjusted_principal": principal, "coupon": coupon,
+                     "redemption": redemption, "cash_flow": coupon + redemption})
+    return {"cash_flows": rows, "final_index_ratio": index}
+
+
+def real_yield_from_price(price: float, real_coupon: float, years: float, frequency: int = 2) -> float:
+    """Real yield of an inflation-linked bond quoted on a real (index-adjusted) price basis."""
+    return bond_ytm(price, 100.0, real_coupon, years, frequency)
+
+
+# =============================================================================
+# SECTION 155. BUSINESS DAY CALENDARS
+# =============================================================================
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> _dt.date:
+    """n-th (1-based) given weekday of a month; n = -1 for the last."""
+    if n > 0:
+        d = _dt.date(year, month, 1)
+        offset = (weekday - d.weekday()) % 7
+        return d + _dt.timedelta(days=offset + 7 * (n - 1))
+    last = _dt.date(year, month, calendar.monthrange(year, month)[1])
+    return last - _dt.timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def easter_sunday(year: int) -> _dt.date:
+    """Gregorian Easter (anonymous algorithm)."""
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return _dt.date(year, month, day)
+
+
+def _observed(d: _dt.date) -> _dt.date:
+    if d.weekday() == 5:
+        return d - _dt.timedelta(days=1)
+    if d.weekday() == 6:
+        return d + _dt.timedelta(days=1)
+    return d
+
+
+def nyse_holidays(year: int) -> set[_dt.date]:
+    """NYSE full-day holidays for a year (standard rules, no ad-hoc closures)."""
+    hols = {
+        _observed(_dt.date(year, 1, 1)),
+        _nth_weekday(year, 1, 0, 3),   # Martin Luther King Jr. Day
+        _nth_weekday(year, 2, 0, 3),   # Presidents' Day
+        easter_sunday(year) - _dt.timedelta(days=2),  # Good Friday
+        _nth_weekday(year, 5, 0, -1),  # Memorial Day
+        _observed(_dt.date(year, 7, 4)),
+        _nth_weekday(year, 9, 0, 1),   # Labor Day
+        _nth_weekday(year, 11, 3, 4),  # Thanksgiving
+        _observed(_dt.date(year, 12, 25)),
+    }
+    if year >= 2022:
+        hols.add(_observed(_dt.date(year, 6, 19)))  # Juneteenth
+    return {h for h in hols if h.year == year}
+
+
+def us_federal_holidays(year: int) -> set[_dt.date]:
+    """US federal (SIFMA bond market style) holidays."""
+    hols = nyse_holidays(year) - {easter_sunday(year) - _dt.timedelta(days=2)}
+    hols |= {_nth_weekday(year, 10, 0, 2), _observed(_dt.date(year, 11, 11))}
+    return hols
+
+
+class BusinessCalendar:
+    """Business day arithmetic with a holiday set and roll conventions."""
+
+    def __init__(self, name: str = "NYSE", holiday_func: Callable[[int], set[_dt.date]] = nyse_holidays) -> None:
+        self.name = name
+        self._holiday_func = holiday_func
+        self._cache: dict[int, set[_dt.date]] = {}
+
+    def holidays(self, year: int) -> set[_dt.date]:
+        if year not in self._cache:
+            self._cache[year] = self._holiday_func(year)
+        return self._cache[year]
+
+    def is_business_day(self, d: Union[str, _dt.date]) -> bool:
+        day = parse_date(d)
+        return day.weekday() < 5 and day not in self.holidays(day.year)
+
+    def adjust(self, d: Union[str, _dt.date], convention: str = "following") -> _dt.date:
+        """Roll a date: following, preceding, modified_following or unadjusted."""
+        day = parse_date(d)
+        if convention == "unadjusted" or self.is_business_day(day):
+            return day
+        step = -1 if convention == "preceding" else 1
+        out = day
+        while not self.is_business_day(out):
+            out += _dt.timedelta(days=step)
+        if convention == "modified_following" and out.month != day.month:
+            out = day
+            while not self.is_business_day(out):
+                out -= _dt.timedelta(days=1)
+        return out
+
+    def add_business_days(self, d: Union[str, _dt.date], n: int) -> _dt.date:
+        day = parse_date(d)
+        step = 1 if n >= 0 else -1
+        remaining = abs(n)
+        while remaining:
+            day += _dt.timedelta(days=step)
+            if self.is_business_day(day):
+                remaining -= 1
+        return day
+
+    def business_days_between(self, start: Union[str, _dt.date], end: Union[str, _dt.date]) -> int:
+        a, b = parse_date(start), parse_date(end)
+        count = 0
+        while a < b:
+            if self.is_business_day(a):
+                count += 1
+            a += _dt.timedelta(days=1)
+        return count
+
+    def settlement_date(self, trade_date: Union[str, _dt.date], lag: int = 1) -> _dt.date:
+        """T+lag settlement (US equities settle T+1 since May 2024)."""
+        return self.add_business_days(self.adjust(trade_date), lag)
+
+
+# =============================================================================
+# SECTION 156. FUND RATINGS
+# =============================================================================
+
+
+def morningstar_risk_adjusted_return(monthly_returns: ArrayLike, monthly_rf: ArrayLike, gamma: float = 2.0) -> float:
+    """Annualised MRAR(gamma): certainty-equivalent geometric excess return."""
+    r = as_array(monthly_returns, "monthly_returns", min_length=12)
+    rf = as_array(monthly_rf, "monthly_rf")
+    ensure_same_length(r, rf, names=["returns", "rf"])
+    er = (1 + r) / (1 + rf)
+    return float(np.mean(er ** (-gamma)) ** (-12 / gamma) - 1)
+
+
+def star_ratings(category_scores: Mapping[str, float]) -> dict[str, int]:
+    """Bell-curve star ratings: top 10% 5 stars, next 22.5% 4, middle 35% 3, next 22.5% 2, bottom 10% 1."""
+    require(len(category_scores) >= 5, "a category needs at least five funds")
+    ranked = sorted(category_scores, key=lambda k: -category_scores[k])
+    n = len(ranked)
+    cuts = [0.10, 0.325, 0.675, 0.90]
+    out = {}
+    for i, fund in enumerate(ranked):
+        pct = (i + 0.5) / n
+        out[fund] = 5 - sum(pct > c for c in cuts)
+    return out
+
+
+def category_percentile_ranks(category_returns: Mapping[str, float]) -> dict[str, int]:
+    """1 (best) to 100 (worst) percentile rank of trailing returns within a category."""
+    ordered = sorted(category_returns, key=lambda k: -category_returns[k])
+    n = len(ordered)
+    return {f: max(1, int(math.ceil((i + 1) / n * 100))) for i, f in enumerate(ordered)}
+
+
+# =============================================================================
+# SECTION 157. TAX-AWARE ASSET LOCATION
+# =============================================================================
+
+
+ASSET_TAX_EFFICIENCY: dict[str, float] = {
+    # Approximate annual tax drag per unit of return in a taxable account (higher = less efficient).
+    "taxable_bonds": 0.85, "high_yield": 0.90, "reits": 0.80, "tips": 0.85, "commodities": 0.6,
+    "active_equity": 0.35, "small_value": 0.30, "international_equity": 0.20, "us_equity_index": 0.15,
+    "municipal_bonds": 0.0, "cash": 0.9,
+}
+
+
+def asset_location(holdings: Mapping[str, float], expected_returns: Mapping[str, float],
+                   account_capacity: Mapping[str, float]) -> dict[str, Any]:
+    """Greedy asset location: least tax-efficient, highest-yield assets go to tax-advantaged accounts first.
+
+    ``account_capacity`` keys: ``roth``, ``tax_deferred`` and ``taxable``.
+    """
+    require(abs(sum(holdings.values()) - sum(account_capacity.values())) < 1e-6 * max(1.0, sum(holdings.values())),
+            "holdings must equal total account capacity")
+    priority = sorted(holdings, key=lambda a: -ASSET_TAX_EFFICIENCY.get(a, 0.5) * expected_returns.get(a, 0.05))
+    growth_first = sorted(holdings, key=lambda a: -expected_returns.get(a, 0.05))
+    remaining = dict(account_capacity)
+    left = dict(holdings)
+    placement: dict[str, dict[str, float]] = defaultdict(dict)
+    # Roth gets the highest expected growth assets (tax-free growth).
+    for asset in growth_first:
+        amt = min(left[asset], remaining.get("roth", 0.0))
+        if amt > 0:
+            placement["roth"][asset] = amt
+            left[asset] -= amt
+            remaining["roth"] -= amt
+    for asset in priority:
+        amt = min(left[asset], remaining.get("tax_deferred", 0.0))
+        if amt > 0:
+            placement["tax_deferred"][asset] = amt
+            left[asset] -= amt
+            remaining["tax_deferred"] -= amt
+    for asset, amt in left.items():
+        if amt > 1e-9:
+            placement["taxable"][asset] = amt
+    drag = sum(amt * ASSET_TAX_EFFICIENCY.get(a, 0.5) * expected_returns.get(a, 0.05) * 0.25
+               for a, amt in placement.get("taxable", {}).items())
+    return {"placement": {k: dict(v) for k, v in placement.items()}, "estimated_annual_tax_drag": drag}
+
+
+# =============================================================================
+# SECTION 158. SIMULATION-BASED RISK ATTRIBUTION
+# =============================================================================
+
+
+def component_expected_shortfall(scenario_returns: Any, weights: ArrayLike, confidence: float = 0.975,
+                                 names: Optional[Sequence[str]] = None) -> dict[str, Any]:
+    """Euler allocation of expected shortfall to positions from scenarios (sums to total ES)."""
+    r = as_matrix(scenario_returns, "scenario_returns", min_rows=50)
+    w = as_array(weights, "weights")
+    require(len(w) == r.shape[1], "weights must match scenario columns")
+    port = r @ w
+    q = np.quantile(port, 1 - confidence)
+    tail = port <= q
+    es = -float(port[tail].mean())
+    contrib = -(r[tail] * w).mean(axis=0)
+    labels = list(names) if names else [f"asset_{i + 1}" for i in range(len(w))]
+    return {"expected_shortfall": es, "component_es": dict(zip(labels, contrib.tolist())),
+            "component_share": dict(zip(labels, (contrib / es).tolist())), "tail_scenarios": int(tail.sum())}
+
+
+def marginal_var_simulation(scenario_returns: Any, weights: ArrayLike, confidence: float = 0.99, bump: float = 0.01,
+                            names: Optional[Sequence[str]] = None) -> dict[str, float]:
+    """Finite-difference marginal VaR per position from scenario returns."""
+    r = as_matrix(scenario_returns, "scenario_returns", min_rows=50)
+    w = as_array(weights, "weights")
+    base = -float(np.quantile(r @ w, 1 - confidence))
+    labels = list(names) if names else [f"asset_{i + 1}" for i in range(len(w))]
+    out = {}
+    for i, lab in enumerate(labels):
+        wb = w.copy()
+        wb[i] += bump
+        out[lab] = (-float(np.quantile(r @ wb, 1 - confidence)) - base) / bump
+    return out
+
+
+def risk_factor_shock_propagation(exposures: Mapping[str, Mapping[str, float]], factor_shocks: Mapping[str, float],
+                                  weights: Mapping[str, float]) -> dict[str, Any]:
+    """Portfolio return from factor shocks through each asset's factor betas."""
+    asset_moves = {a: sum(betas.get(f, 0.0) * s for f, s in factor_shocks.items()) for a, betas in exposures.items()}
+    contrib = {a: weights.get(a, 0.0) * m for a, m in asset_moves.items()}
+    return {"asset_moves": asset_moves, "contributions": contrib, "portfolio_return": float(sum(contrib.values()))}
+
+
+# =============================================================================
+# SECTION 159. OPTION-IMPLIED DISTRIBUTIONS
+# =============================================================================
+
+
+def risk_neutral_density(strikes: ArrayLike, call_prices: ArrayLike, rate: float, t: float) -> dict[str, Any]:
+    """Breeden-Litzenberger density f(K) = e^{rT} d2C/dK2 via smoothed finite differences."""
+    k = as_array(strikes, "strikes", min_length=7)
+    c = as_array(call_prices, "call_prices", min_length=7)
+    ensure_same_length(k, c, names=["strikes", "call_prices"])
+    order = np.argsort(k)
+    k, c = k[order], c[order]
+    spline = natural_cubic_spline(k, c)
+    grid = np.linspace(k[0], k[-1], 200)
+    h = grid[1] - grid[0]
+    vals = spline(grid)
+    second = np.gradient(np.gradient(vals, h), h)
+    density = np.maximum(math.exp(rate * t) * second, 0.0)
+    area = np.trapezoid(density, grid)
+    density = density / area if area > 0 else density
+    mean = float(np.trapezoid(grid * density, grid))
+    var = float(np.trapezoid((grid - mean) ** 2 * density, grid))
+    skew = float(np.trapezoid((grid - mean) ** 3 * density, grid) / var**1.5) if var > 0 else 0.0
+    return {"strikes": grid.tolist(), "density": density.tolist(), "mean": mean, "std": math.sqrt(var), "skewness": skew}
+
+
+def implied_move(straddle_price: float, spot: float) -> dict[str, float]:
+    """Market-implied expected absolute move from an ATM straddle (~0.8 x straddle / spot)."""
+    ensure_positive(spot, "spot")
+    expected_abs = straddle_price / spot
+    return {"expected_move_pct": expected_abs * math.sqrt(math.pi / 2) * math.sqrt(2 / math.pi),
+            "one_sd_move_pct": expected_abs * math.sqrt(math.pi / 2), "breakeven_up": spot + straddle_price,
+            "breakeven_down": spot - straddle_price}
+
+
+# =============================================================================
+# SECTION 160. DEFAULT PROBABILITY TERM STRUCTURE
+# =============================================================================
+
+
+def bootstrap_hazard_rates(cds_spreads: Mapping[float, float], recovery: float = 0.4, risk_free: float = 0.03,
+                           payments_per_year: int = 4) -> dict[str, Any]:
+    """Piecewise-constant hazard rates matching a CDS curve (by tenor)."""
+    tenors = sorted(cds_spreads)
+    hazards: list[float] = []
+
+    def survival(t: float) -> float:
+        total, prev = 0.0, 0.0
+        for tenor, lam in zip(tenors, hazards):
+            seg = min(t, tenor) - prev
+            if seg <= 0:
+                break
+            total += lam * seg
+            prev = tenor
+        return math.exp(-total)
+
+    for idx, tenor in enumerate(tenors):
+        target = cds_spreads[tenor]
+
+        def mispricing(lam: float) -> float:
+            hazards.append(lam)
+            dt = 1 / payments_per_year
+            times = np.arange(dt, tenor + 1e-9, dt)
+            surv = np.array([survival(x) for x in times])
+            prev_s = np.concatenate([[1.0], surv[:-1]])
+            df = np.exp(-risk_free * times)
+            premium = np.sum(df * dt * (surv + prev_s) / 2)
+            protection = (1 - recovery) * np.sum(df * (prev_s - surv))
+            hazards.pop()
+            return protection / premium - target
+
+        lam = float(sopt.brentq(mispricing, 1e-8, 5.0))
+        hazards.append(lam)
+    return {"tenors": tenors, "hazard_rates": hazards,
+            "survival": {t: survival(t) for t in tenors},
+            "cumulative_pd": {t: 1 - survival(t) for t in tenors}}
