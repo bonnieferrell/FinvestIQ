@@ -8141,3 +8141,262 @@ def portfolio_efficiency_gap(weights: ArrayLike, frontier: EfficientFrontier) ->
     frontier_ret = linear_interpolate(vol_upper_bound, [p.volatility for p in pts], [p.expected_return for p in pts])
     return {"portfolio_return": ret, "frontier_return_at_vol_bound": frontier_ret,
             "return_gap": frontier_ret - ret}
+
+
+# =============================================================================
+# SECTION 37. ALTERNATIVE PORTFOLIO CONSTRUCTION
+# =============================================================================
+
+
+def equal_weight_portfolio(n_assets: int) -> np.ndarray:
+    """1/N allocation."""
+    ensure_int(n_assets, "n_assets", minimum=1)
+    return np.full(n_assets, 1.0 / n_assets)
+
+
+def inverse_volatility_portfolio(cov: Any) -> np.ndarray:
+    """Weights proportional to 1 / sigma_i."""
+    c = as_matrix(cov, "cov", square=True)
+    inv = 1.0 / np.sqrt(np.diag(c))
+    return inv / inv.sum()
+
+
+def inverse_variance_portfolio(cov: Any) -> np.ndarray:
+    """Weights proportional to 1 / sigma_i^2."""
+    c = as_matrix(cov, "cov", square=True)
+    inv = 1.0 / np.diag(c)
+    return inv / inv.sum()
+
+
+def risk_parity_portfolio(
+    cov: Any,
+    *,
+    risk_budget: Optional[ArrayLike] = None,
+    names: Optional[Sequence[str]] = None,
+    expected_returns: Optional[ArrayLike] = None,
+    risk_free: float = DEFAULT_RISK_FREE_RATE,
+    tol: float = 1e-12,
+) -> OptimizationResult:
+    """Equal risk contribution (or risk budgeting) long-only portfolio.
+
+    Solves the Spinu (2013) convex formulation
+    ``min 0.5 x'Sigma x - sum(b_i log x_i)`` and normalises x to sum to one,
+    which yields risk contributions proportional to the budget ``b``.
+    """
+    c = as_matrix(cov, "cov", square=True)
+    n = c.shape[0]
+    b = np.full(n, 1.0 / n) if risk_budget is None else as_array(risk_budget, "risk_budget")
+    require(len(b) == n and bool(np.all(b > 0)), "risk budget must be positive with one entry per asset")
+    b = b / b.sum()
+    mu, c, labels = _validate_inputs(expected_returns if expected_returns is not None else np.zeros(n), c, names)
+
+    def obj(x: np.ndarray) -> float:
+        return 0.5 * x @ c @ x - b @ np.log(x)
+
+    def grad(x: np.ndarray) -> np.ndarray:
+        return c @ x - b / x
+
+    x0 = inverse_volatility_portfolio(c)
+    res = sopt.minimize(obj, x0, jac=grad, method="L-BFGS-B", bounds=[(1e-10, None)] * n,
+                        options={"ftol": tol, "gtol": 1e-12, "maxiter": 5000})
+    w = res.x / res.x.sum()
+    rc = risk_contributions(w, c)["percent"]
+    return _finalise("risk_parity", labels, w, mu, c, risk_free, bool(res.success), str(res.message),
+                     max_budget_error=float(np.max(np.abs(rc - b))))
+
+
+def maximum_diversification_portfolio(
+    cov: Any,
+    *,
+    names: Optional[Sequence[str]] = None,
+    constraints: Optional[OptimizationConstraints] = None,
+    expected_returns: Optional[ArrayLike] = None,
+    risk_free: float = DEFAULT_RISK_FREE_RATE,
+) -> OptimizationResult:
+    """Choueifaty maximum diversification ratio portfolio."""
+    c0 = as_matrix(cov, "cov", square=True)
+    n = c0.shape[0]
+    mu, c, labels = _validate_inputs(expected_returns if expected_returns is not None else np.zeros(n), c0, names)
+    cons = constraints or OptimizationConstraints()
+    vols = np.sqrt(np.diag(c))
+    res = sopt.minimize(lambda w: -(w @ vols) / math.sqrt(max(w @ c @ w, 1e-16)), np.full(n, 1.0 / n),
+                        method="SLSQP", bounds=cons.bounds(n),
+                        constraints=_scipy_constraints(cons, n, labels, mu, c), options={"ftol": 1e-12})
+    return _finalise("maximum_diversification", labels, res.x, mu, c, risk_free, bool(res.success),
+                     str(res.message), diversification_ratio=float(-res.fun))
+
+
+def _correlation_distance(corr: np.ndarray) -> np.ndarray:
+    return np.sqrt(np.clip(0.5 * (1 - corr), 0.0, 1.0))
+
+
+def _quasi_diagonal_order(link: np.ndarray, n: int) -> list[int]:
+    from scipy.cluster.hierarchy import leaves_list
+
+    return [int(i) for i in leaves_list(link) if i < n]
+
+
+def hierarchical_risk_parity(
+    cov: Any,
+    *,
+    names: Optional[Sequence[str]] = None,
+    expected_returns: Optional[ArrayLike] = None,
+    linkage_method: str = "single",
+    risk_free: float = DEFAULT_RISK_FREE_RATE,
+) -> OptimizationResult:
+    """Lopez de Prado (2016) Hierarchical Risk Parity."""
+    from scipy.cluster.hierarchy import linkage
+    from scipy.spatial.distance import squareform
+
+    c0 = as_matrix(cov, "cov", square=True)
+    n = c0.shape[0]
+    mu, c, labels = _validate_inputs(expected_returns if expected_returns is not None else np.zeros(n), c0, names)
+    if n == 1:
+        return _finalise("hrp", labels, np.array([1.0]), mu, c, risk_free, True, "single asset")
+    corr = correlation_from_covariance(c)
+    dist = _correlation_distance(corr)
+    np.fill_diagonal(dist, 0.0)
+    link = linkage(squareform(dist, checks=False), method=linkage_method)
+    order = _quasi_diagonal_order(link, n)
+    weights = np.ones(n)
+    clusters = [order]
+
+    def cluster_var(idx: list[int]) -> float:
+        sub = c[np.ix_(idx, idx)]
+        ivp = 1.0 / np.diag(sub)
+        ivp /= ivp.sum()
+        return float(ivp @ sub @ ivp)
+
+    while clusters:
+        nxt = []
+        for cl in clusters:
+            if len(cl) <= 1:
+                continue
+            half = len(cl) // 2
+            left, right = cl[:half], cl[half:]
+            v_left, v_right = cluster_var(left), cluster_var(right)
+            alpha = 1 - v_left / (v_left + v_right)
+            weights[left] *= alpha
+            weights[right] *= 1 - alpha
+            nxt.extend([left, right])
+        clusters = nxt
+    return _finalise("hrp", labels, weights / weights.sum(), mu, c, risk_free, True, "ok",
+                     order=[labels[i] for i in order])
+
+
+def minimum_cvar_portfolio(
+    scenario_returns: Any,
+    *,
+    confidence: float = 0.95,
+    names: Optional[Sequence[str]] = None,
+    max_weight: float = 1.0,
+    target_return: Optional[float] = None,
+) -> dict[str, Any]:
+    """Rockafellar-Uryasev CVaR minimisation as a linear programme.
+
+    ``scenario_returns`` is a (scenarios x assets) matrix of returns.
+    """
+    r = as_matrix(scenario_returns, "scenario_returns", min_rows=20)
+    s, n = r.shape
+    ensure_probability(confidence, "confidence")
+    labels = list(names) if names else [f"asset_{i + 1}" for i in range(n)]
+    # Variables: w (n), alpha (1), u (s).
+    cost = np.concatenate([np.zeros(n), [1.0], np.full(s, 1.0 / ((1 - confidence) * s))])
+    # u_k >= -r_k'w - alpha  ->  -r_k'w - alpha - u_k <= 0
+    a_ub = np.hstack([-r, -np.ones((s, 1)), -np.eye(s)])
+    b_ub = np.zeros(s)
+    if target_return is not None:
+        mean = r.mean(axis=0)
+        a_ub = np.vstack([a_ub, np.concatenate([-mean, [0.0], np.zeros(s)])])
+        b_ub = np.append(b_ub, -target_return)
+    a_eq = np.concatenate([np.ones(n), [0.0], np.zeros(s)]).reshape(1, -1)
+    bounds = [(0.0, max_weight)] * n + [(None, None)] + [(0.0, None)] * s
+    res = sopt.linprog(cost, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=[1.0], bounds=bounds, method="highs")
+    if not res.success:
+        raise OptimizationError(f"CVaR optimisation failed: {res.message}")
+    w = res.x[:n]
+    port = r @ w
+    return {"weights": dict(zip(labels, w.tolist())), "cvar": float(res.fun), "var": float(res.x[n]),
+            "expected_return": float(port.mean()), "success": True}
+
+
+def robust_mean_variance(
+    expected_returns: ArrayLike,
+    cov: Any,
+    n_observations: int,
+    *,
+    confidence: float = 0.95,
+    risk_aversion: float = 3.0,
+    names: Optional[Sequence[str]] = None,
+    risk_free: float = DEFAULT_RISK_FREE_RATE,
+) -> OptimizationResult:
+    """Robust MVO with an ellipsoidal uncertainty set on expected returns.
+
+    Penalises ``kappa * sqrt(w' (Sigma / T) w)`` where kappa is the chi
+    quantile for the given confidence.
+    """
+    mu, c, labels = _validate_inputs(expected_returns, cov, names)
+    n = len(mu)
+    kappa = math.sqrt(sstats.chi2.ppf(confidence, n))
+    omega = c / n_observations
+
+    def obj(w: np.ndarray) -> float:
+        return -(w @ mu - kappa * math.sqrt(max(w @ omega @ w, 1e-16)) - 0.5 * risk_aversion * w @ c @ w)
+
+    res = sopt.minimize(obj, np.full(n, 1.0 / n), method="SLSQP", bounds=[(0.0, 1.0)] * n,
+                        constraints=[{"type": "eq", "fun": lambda w: w.sum() - 1}], options={"ftol": 1e-12})
+    return _finalise("robust_mean_variance", labels, res.x, mu, c, risk_free, bool(res.success), str(res.message),
+                     kappa=kappa)
+
+
+def kelly_weights(expected_excess_returns: ArrayLike, cov: Any, fraction: float = 0.5) -> np.ndarray:
+    """(Fractional) Kelly growth-optimal leverage Sigma^-1 mu."""
+    ensure_in_range(fraction, 0.0, 1.0, "fraction")
+    return fraction * np.linalg.solve(as_matrix(cov, "cov", square=True), as_array(expected_excess_returns, "mu"))
+
+
+def construct_portfolio(method: str, expected_returns: ArrayLike, cov: Any, *, names: Optional[Sequence[str]] = None,
+                        risk_free: float = DEFAULT_RISK_FREE_RATE, **kwargs: Any) -> OptimizationResult:
+    """Dispatch to a portfolio construction method by name."""
+    mu = as_array(expected_returns, "expected_returns")
+    c = as_matrix(cov, "cov", square=True)
+    if method == "equal_weight":
+        return _finalise("equal_weight", names or [f"asset_{i + 1}" for i in range(len(mu))],
+                         equal_weight_portfolio(len(mu)), mu, c, risk_free, True, "ok")
+    if method == "inverse_volatility":
+        return _finalise("inverse_volatility", names or [f"asset_{i + 1}" for i in range(len(mu))],
+                         inverse_volatility_portfolio(c), mu, c, risk_free, True, "ok")
+    if method == "minimum_variance":
+        return minimum_variance_portfolio(c, expected_returns=mu, names=names, risk_free=risk_free, **kwargs)
+    if method == "maximum_sharpe":
+        return maximum_sharpe_portfolio(mu, c, names=names, risk_free=risk_free, **kwargs)
+    if method == "mean_variance":
+        return mean_variance_optimize(mu, c, names=names, risk_free=risk_free, **kwargs)
+    if method == "risk_parity":
+        return risk_parity_portfolio(c, names=names, expected_returns=mu, risk_free=risk_free, **kwargs)
+    if method == "maximum_diversification":
+        return maximum_diversification_portfolio(c, names=names, expected_returns=mu, risk_free=risk_free, **kwargs)
+    if method == "hrp":
+        return hierarchical_risk_parity(c, names=names, expected_returns=mu, risk_free=risk_free, **kwargs)
+    raise ValidationError(f"unknown construction method '{method}'",
+                          details={"allowed": ["equal_weight", "inverse_volatility", "minimum_variance",
+                                               "maximum_sharpe", "mean_variance", "risk_parity",
+                                               "maximum_diversification", "hrp"]})
+
+
+def compare_construction_methods(expected_returns: ArrayLike, cov: Any, *, names: Optional[Sequence[str]] = None,
+                                 risk_free: float = DEFAULT_RISK_FREE_RATE) -> list[dict[str, Any]]:
+    """Run every construction method and tabulate return, risk and concentration."""
+    rows = []
+    for method in ("equal_weight", "inverse_volatility", "minimum_variance", "maximum_sharpe", "risk_parity",
+                   "maximum_diversification", "hrp"):
+        try:
+            r = construct_portfolio(method, expected_returns, cov, names=names, risk_free=risk_free)
+        except (ValidationError, OptimizationError) as exc:
+            rows.append({"method": method, "error": str(exc)})
+            continue
+        w = np.array(list(r.weights.values()))
+        rows.append({"method": method, "expected_return": r.expected_return, "volatility": r.volatility,
+                     "sharpe_ratio": r.sharpe_ratio, "max_weight": float(w.max()),
+                     "effective_n": float(1 / np.sum(w**2)), "weights": r.weights})
+    return rows
