@@ -9243,3 +9243,219 @@ def custom_benchmark_returns(component_returns: pd.DataFrame, weights: Mapping[s
         current = current * (1 + row) / (1 + port)
         last_month = date.month
     return pd.Series(out, index=rets.index)
+
+
+# =============================================================================
+# SECTION 43. VALUE AT RISK AND EXPECTED SHORTFALL
+# =============================================================================
+
+
+@dataclass
+class VaRResult(ResultBase):
+    method: str
+    confidence: float
+    horizon_days: int
+    var: float
+    expected_shortfall: float
+    var_amount: Optional[float] = None
+    es_amount: Optional[float] = None
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+def _scale(value: float, horizon: int) -> float:
+    return value * math.sqrt(horizon)
+
+
+def historical_var(returns: ArrayLike, confidence: float = DEFAULT_CONFIDENCE, horizon_days: int = 1,
+                   portfolio_value: Optional[float] = None) -> VaRResult:
+    """Historical simulation VaR and ES (losses reported as positive numbers).
+
+    Multi-day figures use overlapping h-day compounded returns when enough
+    data exists, otherwise square-root-of-time scaling.
+    """
+    ensure_probability(confidence, "confidence")
+    r = as_array(returns, "returns", min_length=20)
+    ensure_int(horizon_days, "horizon_days", minimum=1)
+    scaled = False
+    if horizon_days > 1 and len(r) >= horizon_days * 50:
+        wealth = np.cumprod(1 + r)
+        wealth = np.concatenate([[1.0], wealth])
+        r_h = wealth[horizon_days:] / wealth[:-horizon_days] - 1
+    else:
+        r_h = r
+        scaled = horizon_days > 1
+    q = float(np.quantile(r_h, 1 - confidence, method="lower"))
+    tail = r_h[r_h <= q]
+    var = -q
+    es = -float(tail.mean())
+    if scaled:
+        var, es = _scale(var, horizon_days), _scale(es, horizon_days)
+    return VaRResult("historical", confidence, horizon_days, var, es,
+                     var * portfolio_value if portfolio_value else None,
+                     es * portfolio_value if portfolio_value else None,
+                     {"observations": int(len(r_h)), "sqrt_time_scaled": scaled})
+
+
+def parametric_var(returns: Optional[ArrayLike] = None, confidence: float = DEFAULT_CONFIDENCE,
+                   horizon_days: int = 1, portfolio_value: Optional[float] = None, *, mean: Optional[float] = None,
+                   std: Optional[float] = None, distribution: str = "normal", dof: Optional[float] = None) -> VaRResult:
+    """Variance-covariance VaR under a normal, Student-t or Cornish-Fisher model."""
+    ensure_probability(confidence, "confidence")
+    if returns is not None:
+        r = as_array(returns, "returns", min_length=10)
+        mu = float(r.mean()) if mean is None else mean
+        sd = float(r.std(ddof=1)) if std is None else std
+    else:
+        require(mean is not None and std is not None, "provide returns or both mean and std")
+        r = None
+        mu, sd = float(mean), float(std)
+    alpha = 1 - confidence
+    h = horizon_days
+    mu_h, sd_h = mu * h, sd * math.sqrt(h)
+    details: dict[str, Any] = {"mean": mu, "std": sd}
+    if distribution == "normal":
+        z = float(sstats.norm.ppf(alpha))
+        es_z = float(sstats.norm.pdf(z) / alpha)
+        var = -(mu_h + z * sd_h)
+        es = -(mu_h - es_z * sd_h)
+    elif distribution == "t":
+        if dof is None:
+            require(r is not None, "dof is required without return data")
+            dof = float(sstats.t.fit(r)[0])
+        require(dof > 2, "degrees of freedom must exceed 2")
+        scale = math.sqrt((dof - 2) / dof)
+        tq = float(sstats.t.ppf(alpha, dof))
+        var = -(mu_h + tq * scale * sd_h)
+        es_t = sstats.t.pdf(tq, dof) / alpha * (dof + tq**2) / (dof - 1)
+        es = -(mu_h - es_t * scale * sd_h)
+        details["dof"] = dof
+    elif distribution == "cornish_fisher":
+        require(r is not None, "Cornish-Fisher VaR needs return data")
+        s, k = float(sstats.skew(r)), float(sstats.kurtosis(r))
+        zcf = cornish_fisher_quantile(alpha, s, k)
+        var = -(mu_h + zcf * sd_h)
+        # ES by numerically averaging CF quantiles across the tail.
+        grid = np.linspace(alpha / 200, alpha, 200)
+        es = -float(np.mean([mu_h + cornish_fisher_quantile(a, s, k) * sd_h for a in grid]))
+        details.update({"skewness": s, "excess_kurtosis": k, "cf_quantile": zcf})
+    else:
+        raise ValidationError(f"unknown distribution '{distribution}'")
+    return VaRResult(f"parametric_{distribution}", confidence, h, float(var), float(es),
+                     var * portfolio_value if portfolio_value else None,
+                     es * portfolio_value if portfolio_value else None, details)
+
+
+def monte_carlo_var(weights: ArrayLike, expected_returns: ArrayLike, cov: Any, *,
+                    confidence: float = DEFAULT_CONFIDENCE, horizon_days: int = 1,
+                    portfolio_value: Optional[float] = None, simulations: int = 100_000,
+                    distribution: str = "normal", dof: float = 5.0, seed: Optional[int] = None) -> VaRResult:
+    """Monte Carlo VaR from daily expected returns and covariance (normal or multivariate t)."""
+    w = as_array(weights, "weights")
+    mu = as_array(expected_returns, "expected_returns")
+    c = nearest_psd(as_matrix(cov, "cov", square=True))
+    require(len(w) == len(mu) == c.shape[0], "dimension mismatch")
+    rng = np.random.default_rng(seed)
+    chol = np.linalg.cholesky(c + 1e-14 * np.eye(len(w)))
+    z = rng.standard_normal((simulations, len(w)))
+    if distribution == "t":
+        require(dof > 2, "dof must exceed 2")
+        chi = rng.chisquare(dof, simulations) / dof
+        z = z / np.sqrt(chi)[:, None] * math.sqrt((dof - 2) / dof)
+    sims = mu * horizon_days + (z @ chol.T) * math.sqrt(horizon_days)
+    port = sims @ w
+    q = float(np.quantile(port, 1 - confidence))
+    var = -q
+    es = -float(port[port <= q].mean())
+    se = math.sqrt(confidence * (1 - confidence) / simulations) / max(
+        float(sstats.gaussian_kde(port)(q)[0]), EPSILON)
+    return VaRResult("monte_carlo", confidence, horizon_days, var, es,
+                     var * portfolio_value if portfolio_value else None,
+                     es * portfolio_value if portfolio_value else None,
+                     {"simulations": simulations, "distribution": distribution, "var_standard_error": se})
+
+
+def filtered_historical_var(returns: ArrayLike, confidence: float = DEFAULT_CONFIDENCE, lam: float = 0.94,
+                            portfolio_value: Optional[float] = None) -> VaRResult:
+    """Filtered historical simulation: devolatilise with EWMA, rescale by current vol."""
+    r = as_array(returns, "returns", min_length=50)
+    var_path = np.empty(len(r) + 1)
+    var_path[0] = r[:30].var(ddof=1)
+    for t in range(len(r)):
+        var_path[t + 1] = lam * var_path[t] + (1 - lam) * r[t] ** 2
+    std_resid = r / np.sqrt(var_path[:-1])
+    scaled = std_resid * math.sqrt(var_path[-1])
+    res = historical_var(scaled, confidence, 1, portfolio_value)
+    res.method = "filtered_historical"
+    res.details["current_volatility"] = float(math.sqrt(var_path[-1]))
+    return res
+
+
+def portfolio_var_components(weights: ArrayLike, cov: Any, confidence: float = DEFAULT_CONFIDENCE,
+                             portfolio_value: float = 1.0, names: Optional[Sequence[str]] = None) -> dict[str, Any]:
+    """Parametric marginal, component and incremental VaR (Euler decomposition)."""
+    w = as_array(weights, "weights")
+    c = as_matrix(cov, "cov", square=True)
+    z = float(sstats.norm.ppf(confidence))
+    vol = portfolio_volatility(w, c)
+    require(vol > 0, "portfolio volatility is zero")
+    total_var = z * vol * portfolio_value
+    marginal = z * (c @ w) / vol
+    component = w * marginal * portfolio_value
+    labels = list(names) if names else [f"asset_{i + 1}" for i in range(len(w))]
+    incremental = {}
+    for i, lab in enumerate(labels):
+        w_ex = w.copy()
+        w_ex[i] = 0.0
+        vol_ex = portfolio_volatility(w_ex, c) if np.any(w_ex) else 0.0
+        incremental[lab] = total_var - z * vol_ex * portfolio_value
+    return {
+        "portfolio_var": total_var,
+        "marginal_var": dict(zip(labels, marginal.tolist())),
+        "component_var": dict(zip(labels, component.tolist())),
+        "component_var_pct": dict(zip(labels, (component / total_var).tolist())),
+        "incremental_var": incremental,
+        "diversification_benefit": float(z * np.abs(w) @ np.sqrt(np.diag(c)) * portfolio_value - total_var),
+    }
+
+
+def conditional_var(returns: ArrayLike, confidence: float = DEFAULT_CONFIDENCE) -> float:
+    """Expected shortfall (CVaR) from historical returns, as a positive loss."""
+    return historical_var(returns, confidence).expected_shortfall
+
+
+def var_comparison(returns: ArrayLike, confidence: float = DEFAULT_CONFIDENCE,
+                   portfolio_value: Optional[float] = None) -> list[VaRResult]:
+    """Compute VaR under every univariate method for side-by-side comparison."""
+    r = as_array(returns, "returns", min_length=50)
+    results = [
+        historical_var(r, confidence, 1, portfolio_value),
+        parametric_var(r, confidence, 1, portfolio_value),
+        parametric_var(r, confidence, 1, portfolio_value, distribution="t"),
+        parametric_var(r, confidence, 1, portfolio_value, distribution="cornish_fisher"),
+        filtered_historical_var(r, confidence, portfolio_value=portfolio_value),
+    ]
+    try:
+        evt = evt_var(r, confidence)
+        results.append(VaRResult("extreme_value", confidence, 1, evt["var"], evt["expected_shortfall"],
+                                 evt["var"] * portfolio_value if portfolio_value else None,
+                                 evt["expected_shortfall"] * portfolio_value if portfolio_value else None,
+                                 {"gpd_shape": evt["shape"]}))
+    except (ValidationError, InsufficientDataError):
+        pass
+    return results
+
+
+def rolling_var(returns: ArrayLike, window: int = 250, confidence: float = DEFAULT_CONFIDENCE,
+                method: str = "historical") -> np.ndarray:
+    """One-day-ahead VaR forecasts on a rolling window (NaN during warm-up)."""
+    r = as_array(returns, "returns", min_length=window + 1)
+    out = np.full(len(r), np.nan)
+    for t in range(window, len(r)):
+        sample = r[t - window : t]
+        if method == "historical":
+            out[t] = historical_var(sample, confidence).var
+        elif method == "parametric":
+            out[t] = parametric_var(sample, confidence).var
+        else:
+            raise ValidationError(f"unknown rolling VaR method '{method}'")
+    return out
