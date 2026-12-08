@@ -18975,3 +18975,410 @@ def income_portfolio_plan(target_income: float, candidates: Sequence[Mapping[str
             "portfolio_yield": float(w @ y), "annual_income": income, "meets_target": income >= target_income,
             "required_budget_for_target": target_income / float(w @ y) if w @ y > 0 else float("inf"),
             "average_safety": float(w @ safety)}
+
+
+# =============================================================================
+# SECTION 110. MODEL PORTFOLIO MANAGEMENT
+# =============================================================================
+
+
+@dataclass
+class ModelPortfolio(ResultBase):
+    model_id: str
+    name: str
+    targets: dict[str, float]
+    tolerance_bands: dict[str, float] = field(default_factory=dict)
+    default_band: float = 0.03
+    description: str = ""
+    version: int = 1
+
+    def validate(self) -> None:
+        total = sum(self.targets.values())
+        require(abs(total - 1.0) <= 1e-6, "model targets must sum to 1", total=total)
+        require(all(v >= 0 for v in self.targets.values()), "model targets must be non-negative")
+
+    def band(self, symbol: str) -> float:
+        return self.tolerance_bands.get(symbol, self.default_band)
+
+
+MODEL_LIBRARY: dict[str, ModelPortfolio] = {
+    "income_conservative": ModelPortfolio("income_conservative", "Conservative Income",
+                                          {"IEF": 0.35, "LQD": 0.25, "SPY": 0.20, "GLD": 0.05, "TLT": 0.15},
+                                          description="Capital preservation with modest equity exposure."),
+    "balanced_60_40": ModelPortfolio("balanced_60_40", "Balanced 60/40", {"SPY": 0.45, "QQQ": 0.15, "IEF": 0.25, "LQD": 0.15},
+                                     description="Classic balanced allocation."),
+    "growth": ModelPortfolio("growth", "Growth", {"SPY": 0.45, "QQQ": 0.30, "LQD": 0.10, "GLD": 0.05, "IEF": 0.10},
+                             description="Equity-heavy long-horizon allocation."),
+    "all_weather": ModelPortfolio("all_weather", "All Weather Style", {"SPY": 0.30, "TLT": 0.40, "IEF": 0.15, "GLD": 0.075,
+                                                                       "USO": 0.075},
+                                  description="Risk-balanced across growth and inflation regimes."),
+}
+
+
+def drift_report(portfolio: Portfolio, model: ModelPortfolio) -> dict[str, Any]:
+    """Current versus model weights with band breaches."""
+    model.validate()
+    weights = portfolio.weights(include_cash=True)
+    rows = []
+    for sym in sorted(set(weights) | set(model.targets)):
+        if sym == "CASH" and sym not in model.targets:
+            continue
+        cur, tgt = weights.get(sym, 0.0), model.targets.get(sym, 0.0)
+        rows.append({"symbol": sym, "current": cur, "target": tgt, "drift": cur - tgt,
+                     "breach": abs(cur - tgt) > model.band(sym)})
+    return {"model": model.name, "rows": rows, "breaches": sum(r["breach"] for r in rows),
+            "tracking_distance": float(math.sqrt(sum(r["drift"] ** 2 for r in rows))),
+            "cash_drag": weights.get("CASH", 0.0) - model.targets.get("CASH", 0.0)}
+
+
+def model_backtest(model: ModelPortfolio, provider: Optional[MarketDataProvider] = None,
+                   rebalance: str = "threshold") -> dict[str, Any]:
+    """Historical simulation of a model portfolio with a rebalancing policy."""
+    model.validate()
+    prov = provider or get_market_data_provider()
+    closes = prov.get_closes(list(model.targets))
+    rets = closes.pct_change().dropna()
+    w = np.array([model.targets[c] for c in closes.columns])
+    sim = simulate_rebalancing_policy(rets, w, policy="threshold" if rebalance == "threshold" else "calendar",
+                                      band=model.default_band)
+    daily = np.diff(sim["path"]) / np.array(sim["path"][:-1])
+    return {"model": model.name, "performance": performance_report(daily), "rebalances": sim["rebalances"],
+            "turnover": sim["turnover"]}
+
+
+def bulk_rebalance(accounts: Sequence[Portfolio], model: ModelPortfolio, *, min_trade_value: float = 50.0) -> dict[str, Any]:
+    """Generate rebalancing orders for many accounts following one model."""
+    model.validate()
+    orders = {}
+    summary = Counter()
+    for acct in accounts:
+        rep = drift_report(acct, model)
+        if not rep["breaches"]:
+            summary["within_band"] += 1
+            continue
+        missing = [s for s in model.targets if s not in acct.symbols]
+        if missing:
+            summary["needs_new_positions"] += 1
+        targets = {s: model.targets[s] for s in model.targets if s in acct.symbols}
+        orders[acct.name] = rebalance_orders(acct, targets, min_trade_value=min_trade_value)
+        summary["rebalanced"] += 1
+    return {"orders": orders, "summary": dict(summary)}
+
+
+# =============================================================================
+# SECTION 111. CALCULATION LINEAGE
+# =============================================================================
+
+
+@dataclass
+class CalculationRecord(ResultBase):
+    record_id: str
+    function: str
+    inputs_hash: str
+    output_hash: str
+    started_at: str
+    duration_ms: float
+    engine_version: str
+    inputs_preview: dict[str, Any]
+    parent_id: Optional[str] = None
+
+
+class LineageTracker:
+    """Records which function produced which result from which inputs.
+
+    Hashes make every stored analysis reproducible: re-running the function
+    with the same inputs must produce the same output hash.
+    """
+
+    ENGINE_VERSION = "1.0.0"
+
+    def __init__(self, max_records: int = 10_000) -> None:
+        self.records: deque[CalculationRecord] = deque(maxlen=max_records)
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _hash(obj: Any) -> str:
+        try:
+            payload = json.dumps(to_jsonable(obj), sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            payload = repr(obj)
+        return hashlib.sha256(payload.encode()).hexdigest()[:24]
+
+    @staticmethod
+    def _preview(kwargs: Mapping[str, Any]) -> dict[str, Any]:
+        out = {}
+        for k, v in list(kwargs.items())[:12]:
+            if isinstance(v, (int, float, str, bool)) or v is None:
+                out[k] = v
+            elif isinstance(v, (list, tuple, np.ndarray, pd.Series)):
+                out[k] = f"<{type(v).__name__} len={len(v)}>"
+            else:
+                out[k] = f"<{type(v).__name__}>"
+        return out
+
+    def track(self, func: Callable[..., Any], *args: Any, parent_id: Optional[str] = None, **kwargs: Any) -> tuple[Any, CalculationRecord]:
+        started = _dt.datetime.now(_dt.timezone.utc).isoformat()
+        t0 = time.perf_counter()
+        result = func(*args, **kwargs)
+        rec = CalculationRecord(str(uuid.uuid4()), getattr(func, "__qualname__", str(func)),
+                                self._hash({"args": args, "kwargs": kwargs}), self._hash(result), started,
+                                (time.perf_counter() - t0) * 1000, self.ENGINE_VERSION,
+                                self._preview({**{f"arg{i}": a for i, a in enumerate(args)}, **kwargs}), parent_id)
+        with self._lock:
+            self.records.append(rec)
+        return result, rec
+
+    def verify(self, record: CalculationRecord, func: Callable[..., Any], *args: Any, **kwargs: Any) -> bool:
+        """Re-run a calculation and confirm it reproduces the recorded output."""
+        if self._hash({"args": args, "kwargs": kwargs}) != record.inputs_hash:
+            return False
+        return self._hash(func(*args, **kwargs)) == record.output_hash
+
+    def history(self, function: Optional[str] = None, limit: int = 100) -> list[CalculationRecord]:
+        items = [r for r in reversed(self.records) if function is None or r.function == function]
+        return items[:limit]
+
+    def statistics(self) -> dict[str, Any]:
+        by_fn: dict[str, list[float]] = defaultdict(list)
+        for r in self.records:
+            by_fn[r.function].append(r.duration_ms)
+        return {fn: {"calls": len(v), "mean_ms": float(np.mean(v)), "p95_ms": float(np.percentile(v, 95))}
+                for fn, v in by_fn.items()}
+
+
+# =============================================================================
+# SECTION 112. LOCALISATION AND FORMATTING
+# =============================================================================
+
+
+CURRENCY_FORMATS: dict[str, dict[str, Any]] = {
+    "USD": {"symbol": "$", "decimals": 2, "prefix": True},
+    "EUR": {"symbol": "€", "decimals": 2, "prefix": False},
+    "GBP": {"symbol": "£", "decimals": 2, "prefix": True},
+    "JPY": {"symbol": "¥", "decimals": 0, "prefix": True},
+    "CHF": {"symbol": "CHF", "decimals": 2, "prefix": True},
+    "KES": {"symbol": "KSh", "decimals": 2, "prefix": True},
+    "INR": {"symbol": "₹", "decimals": 2, "prefix": True},
+    "BTC": {"symbol": "₿", "decimals": 8, "prefix": True},
+}
+
+LOCALE_SEPARATORS: dict[str, tuple[str, str]] = {
+    "en": (",", "."), "en-US": (",", "."), "en-GB": (",", "."), "de": (".", ","), "fr": (" ", ","),
+    "es": (".", ","), "it": (".", ","), "ja": (",", "."), "sw": (",", "."), "en-IN": (",", "."),
+}
+
+
+def format_number(value: float, decimals: int = 2, locale: str = "en") -> str:
+    """Format a number with locale thousands and decimal separators (Indian grouping for en-IN)."""
+    if value is None or not math.isfinite(value):
+        return "n/a"
+    thousands, decimal = LOCALE_SEPARATORS.get(locale, LOCALE_SEPARATORS["en"])
+    sign = "-" if value < 0 else ""
+    text = f"{abs(value):.{decimals}f}"
+    whole, _, frac = text.partition(".")
+    if locale == "en-IN" and len(whole) > 3:
+        head, tail = whole[:-3], whole[-3:]
+        groups = []
+        while len(head) > 2:
+            groups.insert(0, head[-2:])
+            head = head[:-2]
+        if head:
+            groups.insert(0, head)
+        whole = thousands.join(groups + [tail])
+    else:
+        whole = f"{int(whole):,}".replace(",", thousands)
+    return sign + whole + (decimal + frac if frac else "")
+
+
+def format_currency(value: float, currency: str = "USD", locale: str = "en", *, compact: bool = False) -> str:
+    """Locale-aware currency formatting with optional compact (K/M/B) notation."""
+    spec = CURRENCY_FORMATS.get(currency.upper(), {"symbol": currency.upper() + " ", "decimals": 2, "prefix": True})
+    if value is None or not math.isfinite(value):
+        return "n/a"
+    if compact and abs(value) >= 1_000:
+        for threshold, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+            if abs(value) >= threshold:
+                body = format_number(value / threshold, 2, locale) + suffix
+                break
+    else:
+        body = format_number(value, spec["decimals"], locale)
+    neg = body.startswith("-")
+    body = body.lstrip("-")
+    out = f"{spec['symbol']}{body}" if spec["prefix"] else f"{body} {spec['symbol']}"
+    return ("-" if neg else "") + out
+
+
+def format_percent(value: float, decimals: int = 2, locale: str = "en", *, signed: bool = False) -> str:
+    if value is None or not math.isfinite(value):
+        return "n/a"
+    text = format_number(value * 100, decimals, locale)
+    if signed and value > 0:
+        text = "+" + text
+    return text + (" %" if locale in {"fr", "de"} else "%")
+
+
+def format_basis_points(value: float) -> str:
+    return f"{value * 1e4:+.1f} bp"
+
+
+def parse_localized_number(text: str, locale: str = "en") -> float:
+    """Parse '1.234,56' (de) or '1,234.56' (en) style numbers."""
+    thousands, decimal = LOCALE_SEPARATORS.get(locale, LOCALE_SEPARATORS["en"])
+    cleaned = re.sub(r"[^\d\-" + re.escape(thousands + decimal) + "]", "", text.strip())
+    cleaned = cleaned.replace(thousands, "").replace(decimal, ".")
+    try:
+        return float(cleaned)
+    except ValueError as exc:
+        raise ValidationError(f"cannot parse number '{text}'") from exc
+
+
+def humanize_duration(seconds: float) -> str:
+    """'3d 4h', '12m 5s' style durations."""
+    s = int(abs(seconds))
+    parts = []
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+        if s >= size or (unit == "s" and not parts):
+            parts.append(f"{s // size}{unit}")
+            s %= size
+        if len(parts) == 2:
+            break
+    return " ".join(parts)
+
+
+# =============================================================================
+# SECTION 113. REPORT SCHEDULING
+# =============================================================================
+
+
+def _parse_cron_field(field_text: str, low: int, high: int) -> set[int]:
+    values: set[int] = set()
+    for part in field_text.split(","):
+        step = 1
+        if "/" in part:
+            part, step_text = part.split("/")
+            step = int(step_text)
+            require(step > 0, "cron step must be positive")
+        if part in ("*", ""):
+            start, end = low, high
+        elif "-" in part:
+            a, b = part.split("-")
+            start, end = int(a), int(b)
+        else:
+            start = end = int(part)
+        require(low <= start <= end <= high, f"cron value out of range [{low}, {high}]")
+        values.update(range(start, end + 1, step))
+    return values
+
+
+@dataclass
+class CronSchedule:
+    """Five-field cron expression (minute hour day-of-month month day-of-week)."""
+
+    expression: str
+
+    def __post_init__(self) -> None:
+        parts = self.expression.split()
+        require(len(parts) == 5, "cron expressions need five fields")
+        self.minutes = _parse_cron_field(parts[0], 0, 59)
+        self.hours = _parse_cron_field(parts[1], 0, 23)
+        self.days = _parse_cron_field(parts[2], 1, 31)
+        self.months = _parse_cron_field(parts[3], 1, 12)
+        self.weekdays = {d % 7 for d in _parse_cron_field(parts[4], 0, 7)}
+        self._dom_any = parts[2] == "*"
+        self._dow_any = parts[4] == "*"
+
+    def matches(self, t: _dt.datetime) -> bool:
+        cron_dow = (t.weekday() + 1) % 7  # cron: 0 = Sunday
+        if self._dom_any and self._dow_any:
+            day_ok = True
+        elif self._dom_any:
+            day_ok = cron_dow in self.weekdays
+        elif self._dow_any:
+            day_ok = t.day in self.days
+        else:
+            day_ok = t.day in self.days or cron_dow in self.weekdays
+        return t.minute in self.minutes and t.hour in self.hours and t.month in self.months and day_ok
+
+    def next_run(self, after: _dt.datetime, max_minutes: int = 366 * 24 * 60) -> _dt.datetime:
+        t = (after + _dt.timedelta(minutes=1)).replace(second=0, microsecond=0)
+        for _ in range(max_minutes):
+            if t.month not in self.months:
+                t = (t.replace(day=1, hour=0, minute=0) + _dt.timedelta(days=32)).replace(day=1)
+                continue
+            if self.matches(t):
+                return t
+            if t.hour not in self.hours:
+                t = t.replace(minute=0) + _dt.timedelta(hours=1)
+                continue
+            t += _dt.timedelta(minutes=1)
+        raise ValidationError("no run time found within a year")
+
+    def upcoming(self, after: _dt.datetime, count: int = 5) -> list[_dt.datetime]:
+        out, t = [], after
+        for _ in range(count):
+            t = self.next_run(t)
+            out.append(t)
+        return out
+
+
+SCHEDULE_PRESETS: dict[str, str] = {
+    "daily_close": "15 21 * * 1-5",
+    "weekly_monday": "0 7 * * 1",
+    "month_end": "0 22 28-31 * *",
+    "quarterly": "0 6 1 1,4,7,10 *",
+    "hourly_market": "0 14-21 * * 1-5",
+}
+
+
+@dataclass
+class ScheduledReport(ResultBase):
+    schedule_id: str
+    owner_id: str
+    report_type: str
+    cron: str
+    parameters: dict[str, Any]
+    recipients: list[str]
+    format: ReportFormat = ReportFormat.MARKDOWN
+    active: bool = True
+    last_run: Optional[str] = None
+
+
+class ReportScheduler:
+    """Determines which scheduled reports are due and runs them through callbacks."""
+
+    def __init__(self) -> None:
+        self.schedules: dict[str, ScheduledReport] = {}
+
+    def add(self, owner_id: str, report_type: str, cron: str, parameters: Mapping[str, Any], recipients: Sequence[str],
+            fmt: Union[ReportFormat, str] = ReportFormat.MARKDOWN) -> ScheduledReport:
+        expr = SCHEDULE_PRESETS.get(cron, cron)
+        CronSchedule(expr)
+        for r in recipients:
+            validate_email(r)
+        item = ScheduledReport(str(uuid.uuid4()), owner_id, report_type, expr, dict(parameters), list(recipients),
+                               ReportFormat(fmt))
+        self.schedules[item.schedule_id] = item
+        return item
+
+    def due(self, now: _dt.datetime) -> list[ScheduledReport]:
+        out = []
+        for s in self.schedules.values():
+            if not s.active:
+                continue
+            cron = CronSchedule(s.cron)
+            last = _dt.datetime.fromisoformat(s.last_run) if s.last_run else now - _dt.timedelta(days=1)
+            if cron.next_run(last) <= now:
+                out.append(s)
+        return out
+
+    def run_due(self, now: _dt.datetime, runner: Callable[[ScheduledReport], Any]) -> list[dict[str, Any]]:
+        results = []
+        for s in self.due(now):
+            try:
+                output = runner(s)
+                status = "ok"
+            except Exception as exc:  # noqa: BLE001 - recorded per schedule
+                output, status = str(exc), "error"
+            s.last_run = now.isoformat()
+            results.append({"schedule_id": s.schedule_id, "status": status, "output": output})
+        return results
