@@ -84,7 +84,7 @@ def test_platform_run_caches_audits_and_denies():
 def test_every_operation_is_documented():
     for spec in c.OPERATIONS.values():
         assert spec.description, spec.name
-        assert spec.category in {"financial", "valuation", "quant", "portfolio", "risk", "market", "ai", "planning", "system"}
+        assert spec.category in c.OPERATION_CATEGORIES
 
 
 def test_cron_and_ledger():
