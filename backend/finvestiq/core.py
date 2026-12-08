@@ -12187,3 +12187,246 @@ def set_market_data_provider(provider: MarketDataProvider) -> None:
     """Replace the default provider (e.g. with a CSV or vendor implementation)."""
     global _DEFAULT_PROVIDER
     _DEFAULT_PROVIDER = provider
+
+
+# =============================================================================
+# SECTION 61. FINANCIAL NATURAL LANGUAGE PROCESSING
+# =============================================================================
+
+# Compact finance-domain sentiment lexicons in the spirit of the
+# Loughran-McDonald categories (curated for this project, not copied).
+POSITIVE_TERMS: frozenset[str] = frozenset("""
+accelerate accelerated accelerating achieve achieved achievement advance advanced advantage beat beats benefit
+benefited boost boosted breakthrough strong stronger strongest strength strengthen strengthened exceed exceeded
+exceeding exceeds excellent expand expanded expansion favorable gain gained gains grew grow growing growth
+improve improved improvement improving increase increased innovative leadership momentum outperform
+outperformed profitable profitability progress record resilient robust solid success successful surge surpass
+surpassed upgrade upgraded upside win won tailwind tailwinds optimistic confident confidence efficient
+efficiency rebound recovered recovery healthy raise raised raising accretive
+""".split())
+
+NEGATIVE_TERMS: frozenset[str] = frozenset("""
+adverse adversely challenge challenged challenging concern concerns decline declined declining decrease
+decreased deficit deteriorate deteriorated deterioration difficult difficulty disappoint disappointed
+disappointing downgrade downgraded downturn drop dropped fail failed failure fall fell headwind headwinds
+impair impaired impairment lawsuit litigation lose loss losses lower miss missed negative penalty pressure
+pressured recall restructuring risk risks shortfall slow slowdown slowed slowing soft softer softness
+uncertain uncertainty unfavorable volatile volatility weak weaker weakness writedown write-down layoff
+layoffs default delinquent delinquencies dilution dilutive bankruptcy investigation subpoena warning
+""".split())
+
+UNCERTAINTY_TERMS: frozenset[str] = frozenset("""
+approximately believe could depend depends depending estimate estimated expect may might possible
+possibly predict probable risk uncertain uncertainty unclear unknown unpredictable variable fluctuate
+fluctuation assume assumption anticipate appear appears roughly tentative
+""".split())
+
+LITIGIOUS_TERMS: frozenset[str] = frozenset("""
+allegation allegations allege alleged arbitration claim claims class-action complaint court defendant
+indictment injunction lawsuit lawsuits litigation plaintiff regulatory settlement subpoena tribunal verdict
+""".split())
+
+NEGATORS: frozenset[str] = frozenset({"not", "no", "never", "neither", "nor", "without", "hardly", "barely", "didn't",
+                                      "doesn't", "isn't", "wasn't", "weren't", "won't", "cannot", "can't"})
+
+INTENSIFIERS: dict[str, float] = {"very": 1.5, "significantly": 1.6, "substantially": 1.6, "sharply": 1.7,
+                                  "strongly": 1.5, "slightly": 0.6, "modestly": 0.7, "marginally": 0.5,
+                                  "materially": 1.4, "dramatically": 1.8, "meaningfully": 1.4}
+
+STOPWORDS: frozenset[str] = frozenset("""
+a an and are as at be been being but by for from has have had he her his i if in into is it its itself me
+more most my of on or our ours over she so such than that the their them then there these they this those
+to too under up was we were what when where which while who whom why will with would you your also
+""".split())
+
+_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z\-']*|\$?\d[\d,]*\.?\d*%?")
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
+
+
+def tokenize(text: str, *, lower: bool = True, remove_stopwords: bool = False) -> list[str]:
+    """Word and number tokens (keeps hyphenated words and percentages)."""
+    tokens = _TOKEN_RE.findall(text or "")
+    if lower:
+        tokens = [t.lower() for t in tokens]
+    if remove_stopwords:
+        tokens = [t for t in tokens if t.lower() not in STOPWORDS]
+    return tokens
+
+
+def split_sentences(text: str) -> list[str]:
+    """Split text into sentences while protecting common abbreviations and decimals."""
+    if not text:
+        return []
+    protected = re.sub(r"\b(Inc|Corp|Co|Ltd|Mr|Mrs|Ms|Dr|vs|U\.S|e\.g|i\.e|approx|est)\.", lambda m: m.group(0).replace(".", "<DOT>"), text)
+    parts = _SENTENCE_RE.split(protected.strip())
+    return [p.replace("<DOT>", ".").strip() for p in parts if p.strip()]
+
+
+def stem(word: str) -> str:
+    """Very small suffix-stripping stemmer adequate for keyword matching."""
+    w = word.lower()
+    for suffix in ("ational", "ization", "fulness", "ousness", "iveness", "ations", "ments", "ingly",
+                   "ation", "ment", "ness", "ings", "edly", "ies", "ing", "ers", "ed", "ly", "es", "s"):
+        if w.endswith(suffix) and len(w) - len(suffix) >= 3:
+            return w[: -len(suffix)]
+    return w
+
+
+@dataclass
+class SentimentResult(ResultBase):
+    score: float
+    label: str
+    positive_hits: int
+    negative_hits: int
+    uncertainty_hits: int
+    litigious_hits: int
+    word_count: int
+    tone: float
+    top_positive: list[str]
+    top_negative: list[str]
+
+
+def lexicon_sentiment(text: str) -> SentimentResult:
+    """Finance lexicon sentiment with negation handling and intensifiers.
+
+    ``score`` lies in [-1, 1]; ``tone`` is (pos - neg) / words * 100.
+    """
+    tokens = tokenize(text)
+    pos = neg = 0.0
+    pos_words: Counter = Counter()
+    neg_words: Counter = Counter()
+    unc = lit = 0
+    for i, tok in enumerate(tokens):
+        window = tokens[max(0, i - 3) : i]
+        negated = any(w in NEGATORS for w in window)
+        weight = 1.0
+        if i > 0 and tokens[i - 1] in INTENSIFIERS:
+            weight = INTENSIFIERS[tokens[i - 1]]
+        if tok in POSITIVE_TERMS:
+            if negated:
+                neg += weight
+                neg_words[f"not {tok}"] += 1
+            else:
+                pos += weight
+                pos_words[tok] += 1
+        elif tok in NEGATIVE_TERMS:
+            if negated:
+                pos += weight * 0.5
+                pos_words[f"not {tok}"] += 1
+            else:
+                neg += weight
+                neg_words[tok] += 1
+        if tok in UNCERTAINTY_TERMS:
+            unc += 1
+        if tok in LITIGIOUS_TERMS:
+            lit += 1
+    total = pos + neg
+    score = (pos - neg) / total if total else 0.0
+    words = max(len(tokens), 1)
+    label = "positive" if score > 0.2 else "negative" if score < -0.2 else "neutral"
+    return SentimentResult(score=float(score), label=label, positive_hits=int(round(pos)), negative_hits=int(round(neg)),
+                           uncertainty_hits=unc, litigious_hits=lit, word_count=len(tokens),
+                           tone=float((pos - neg) / words * 100),
+                           top_positive=[w for w, _ in pos_words.most_common(5)],
+                           top_negative=[w for w, _ in neg_words.most_common(5)])
+
+
+def sentence_sentiments(text: str) -> list[dict[str, Any]]:
+    """Sentiment for each sentence (useful for highlighting)."""
+    return [{"sentence": s, "score": lexicon_sentiment(s).score, "label": lexicon_sentiment(s).label}
+            for s in split_sentences(text)]
+
+
+def readability(text: str) -> dict[str, float]:
+    """Flesch reading ease, Flesch-Kincaid grade and Gunning fog index."""
+    sentences = max(len(split_sentences(text)), 1)
+    words = [t for t in tokenize(text) if t[0].isalpha()]
+    n_words = max(len(words), 1)
+
+    def syllables(word: str) -> int:
+        w = word.lower().strip("'")
+        groups = re.findall(r"[aeiouy]+", w)
+        count = len(groups)
+        if w.endswith("e") and count > 1 and not w.endswith(("le", "ee")):
+            count -= 1
+        return max(count, 1)
+
+    syl = [syllables(w) for w in words]
+    complex_words = sum(1 for s in syl if s >= 3)
+    wps = n_words / sentences
+    spw = sum(syl) / n_words
+    return {"flesch_reading_ease": 206.835 - 1.015 * wps - 84.6 * spw,
+            "flesch_kincaid_grade": 0.39 * wps + 11.8 * spw - 15.59,
+            "gunning_fog": 0.4 * (wps + 100 * complex_words / n_words),
+            "words": float(n_words), "sentences": float(sentences)}
+
+
+def keyword_frequencies(text: str, top_n: int = 20, *, min_length: int = 3) -> list[tuple[str, int]]:
+    """Most frequent content words (stopwords and numbers removed)."""
+    tokens = [t for t in tokenize(text, remove_stopwords=True) if t[0].isalpha() and len(t) >= min_length]
+    return Counter(tokens).most_common(top_n)
+
+
+def ngrams(tokens: Sequence[str], n: int = 2) -> list[tuple[str, ...]]:
+    return [tuple(tokens[i : i + n]) for i in range(len(tokens) - n + 1)]
+
+
+def key_phrases(text: str, top_n: int = 10) -> list[tuple[str, int]]:
+    """Frequent bigrams/trigrams of content words (RAKE-like)."""
+    sentences = split_sentences(text)
+    counts: Counter = Counter()
+    for s in sentences:
+        toks = tokenize(s)
+        phrase: list[str] = []
+        for t in toks + ["."]:
+            if t in STOPWORDS or not t[0].isalpha():
+                if 2 <= len(phrase) <= 4:
+                    counts[" ".join(phrase)] += 1
+                phrase = []
+            else:
+                phrase.append(t)
+    return counts.most_common(top_n)
+
+
+def tfidf_vectors(documents: Sequence[str]) -> tuple[list[str], np.ndarray]:
+    """TF-IDF matrix (documents x vocabulary) with L2-normalised rows."""
+    require(len(documents) >= 1, "at least one document is required")
+    docs = [[stem(t) for t in tokenize(d, remove_stopwords=True) if t[0].isalpha()] for d in documents]
+    vocab = sorted({t for d in docs for t in d})
+    index = {t: i for i, t in enumerate(vocab)}
+    mat = np.zeros((len(docs), len(vocab)))
+    for r, d in enumerate(docs):
+        for t, cnt in Counter(d).items():
+            mat[r, index[t]] = cnt / max(len(d), 1)
+    df = (mat > 0).sum(axis=0)
+    idf = np.log((1 + len(docs)) / (1 + df)) + 1
+    mat *= idf
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    return vocab, np.divide(mat, norms, out=np.zeros_like(mat), where=norms > 0)
+
+
+def document_similarity(doc_a: str, doc_b: str) -> float:
+    """Cosine similarity of TF-IDF vectors of two documents."""
+    _, mat = tfidf_vectors([doc_a, doc_b])
+    return float(mat[0] @ mat[1])
+
+
+def detect_forward_looking(text: str) -> list[str]:
+    """Sentences that contain guidance or forward-looking language."""
+    markers = re.compile(r"\b(expect|expects|anticipate|guidance|outlook|forecast|plan|plans|intend|target|"
+                         r"will|next (quarter|year)|fiscal (20\d\d|year)|going forward|project(ed|s)?)\b", re.I)
+    return [s for s in split_sentences(text) if markers.search(s)]
+
+
+def named_entities(text: str) -> dict[str, list[str]]:
+    """Lightweight pattern-based entity extraction for financial text."""
+    tickers = sorted(set(re.findall(r"(?:\$|\b(?:NYSE|NASDAQ|ticker)[:\s]+)([A-Z]{1,5})\b", text)))
+    companies = sorted(set(m.strip() for m in re.findall(
+        r"\b((?:[A-Z][a-zA-Z&]+\s){0,3}[A-Z][a-zA-Z&]+(?:,)?\s(?:Inc|Corp|Corporation|Ltd|LLC|plc|Group|Holdings|Co)\.?)",
+        text)))
+    money = re.findall(r"(?:US)?\$\s?\d[\d,]*(?:\.\d+)?\s?(?:billion|million|thousand|bn|mn|m|b|k)?", text, re.I)
+    percents = re.findall(r"-?\d+(?:\.\d+)?\s?(?:%|percent|per cent|basis points|bps)", text, re.I)
+    quarters = sorted(set(re.findall(r"\b(?:Q[1-4]|first|second|third|fourth)[\s-]*(?:quarter)?\s*(?:of\s*)?(?:fiscal\s*)?(?:20\d\d|FY\d\d)\b", text, re.I)))
+    dates = re.findall(r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+\d{4}\b", text)
+    return {"tickers": tickers, "companies": companies, "money": [m.strip() for m in money],
+            "percentages": [p.strip() for p in percents], "periods": quarters, "dates": dates}
