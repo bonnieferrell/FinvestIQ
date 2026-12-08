@@ -11658,3 +11658,236 @@ def analyze_crypto(symbol: str, prices: ArrayLike, *, equity_prices: Optional[Ar
     if market_cap is not None and realized_cap is not None:
         out["mvrv"] = mvrv_ratio(market_cap, realized_cap)
     return out
+
+
+# =============================================================================
+# SECTION 58. COMMODITY ANALYSIS
+# =============================================================================
+
+
+@dataclass
+class FuturesContract(ResultBase):
+    symbol: str
+    expiry_months: float
+    price: float
+    open_interest: Optional[float] = None
+
+
+def term_structure_analysis(contracts: Sequence[FuturesContract], spot: Optional[float] = None) -> dict[str, Any]:
+    """Shape, slope and roll yield of a futures curve."""
+    curve = sorted(contracts, key=lambda c: c.expiry_months)
+    require(len(curve) >= 2, "need at least two contracts")
+    front, back = curve[0], curve[-1]
+    slope = (back.price / front.price - 1) / ((back.expiry_months - front.expiry_months) / 12)
+    roll = (front.price / curve[1].price - 1) * 12 / (curve[1].expiry_months - front.expiry_months)
+    diffs = np.diff([c.price for c in curve])
+    if np.all(diffs > 0):
+        shape = "contango"
+    elif np.all(diffs < 0):
+        shape = "backwardation"
+    else:
+        shape = "mixed (humped)"
+    out = {"shape": shape, "annualized_slope": float(slope), "front_roll_yield": float(roll),
+           "curve": [{"expiry_months": c.expiry_months, "price": c.price} for c in curve]}
+    if spot is not None:
+        out["spot_basis"] = float(front.price / spot - 1)
+    return out
+
+
+def implied_convenience_yield(spot: float, futures_price: float, rate: float, storage_cost: float, years: float) -> float:
+    """Convenience yield implied by cost of carry: F = S e^{(r + u - y)T}."""
+    ensure_positive(spot, "spot")
+    ensure_positive(years, "years")
+    return rate + storage_cost - math.log(futures_price / spot) / years
+
+
+def cost_of_carry_price(spot: float, rate: float, storage_cost: float, convenience_yield: float, years: float) -> float:
+    """Theoretical futures price under continuous cost of carry."""
+    return spot * math.exp((rate + storage_cost - convenience_yield) * years)
+
+
+def roll_return_decomposition(spot_return: float, futures_total_return: float, collateral_return: float) -> dict[str, float]:
+    """Split commodity futures total return into spot, roll and collateral components."""
+    roll = futures_total_return - spot_return - collateral_return
+    return {"spot_return": spot_return, "roll_return": roll, "collateral_return": collateral_return,
+            "total_return": futures_total_return}
+
+
+def seasonality_profile(prices: pd.Series) -> pd.DataFrame:
+    """Average return and hit rate by calendar month."""
+    require(isinstance(prices.index, pd.DatetimeIndex), "prices need a DatetimeIndex")
+    monthly = prices.resample("ME").last().pct_change().dropna()
+    grouped = monthly.groupby(monthly.index.month)
+    table = pd.DataFrame({"average_return": grouped.mean(), "median_return": grouped.median(),
+                          "hit_rate": grouped.apply(lambda s: float((s > 0).mean())), "observations": grouped.size()})
+    table.index = [calendar.month_abbr[m] for m in table.index]
+    return table
+
+
+def crack_spread(crude_price: float, gasoline_price: float, heating_oil_price: float,
+                 ratio: tuple[int, int, int] = (3, 2, 1)) -> float:
+    """3:2:1 crack spread per barrel (products in USD/gallon, crude in USD/barrel)."""
+    c, g, h = ratio
+    return (g * gasoline_price * 42 + h * heating_oil_price * 42 - c * crude_price) / c
+
+
+def spark_spread(power_price: float, gas_price: float, heat_rate: float = 7.0) -> float:
+    """Gross margin of a gas-fired plant (USD/MWh); gas in USD/MMBtu."""
+    return power_price - gas_price * heat_rate
+
+
+def gold_silver_ratio(gold: ArrayLike, silver: ArrayLike) -> dict[str, float]:
+    """Gold/silver ratio with its percentile versus history."""
+    g, s = as_array(gold, "gold"), as_array(silver, "silver")
+    ensure_same_length(g, s, names=["gold", "silver"])
+    ratio = g / s
+    return {"current": float(ratio[-1]), "average": float(ratio.mean()),
+            "percentile": float((ratio < ratio[-1]).mean() * 100), "zscore": float(zscore(ratio)[-1])}
+
+
+def analyze_commodity(symbol: str, prices: Union[pd.Series, ArrayLike],
+                      curve: Optional[Sequence[FuturesContract]] = None) -> dict[str, Any]:
+    """Price, trend, volatility, seasonality and curve diagnostics for a commodity."""
+    series = prices if isinstance(prices, pd.Series) else pd.Series(as_array(prices, "prices"))
+    p = series.to_numpy(dtype=float)
+    require(len(p) >= 60, "at least 60 observations are required")
+    out: dict[str, Any] = {
+        "symbol": symbol.upper(),
+        "price": float(p[-1]),
+        "change_1m": _period_change(p, 21),
+        "change_3m": _period_change(p, 63),
+        "change_1y": _period_change(p, 252) if len(p) > 252 else None,
+        "volatility": close_to_close_volatility(p),
+        "trend": detect_trend(p).direction.value,
+        "percentile_1y": float((p[-252:] < p[-1]).mean() * 100),
+    }
+    if isinstance(series.index, pd.DatetimeIndex) and len(series) > 400:
+        seas = seasonality_profile(series)
+        nxt = calendar.month_abbr[(series.index[-1].month % 12) + 1]
+        out["next_month_seasonality"] = seas.loc[nxt].to_dict() if nxt in seas.index else None
+    if curve:
+        out["term_structure"] = term_structure_analysis(curve, float(p[-1]))
+    return out
+
+
+# =============================================================================
+# SECTION 59. MARKET VOLATILITY MONITORING
+# =============================================================================
+
+
+@dataclass
+class VolatilityAlert(ResultBase):
+    symbol: str
+    alert_type: str
+    severity: str
+    message: str
+    value: float
+    threshold: float
+    timestamp: str
+
+
+class VolatilityMonitor:
+    """Watches a universe of price series and raises volatility alerts.
+
+    The monitor keeps per-symbol thresholds and the last alert time so that
+    repeated breaches do not spam subscribers (``cooldown_minutes``).
+    """
+
+    def __init__(self, *, spike_zscore: float = 3.0, regime_ratio: float = 1.5, gap_threshold: float = 0.05,
+                 cooldown_minutes: int = 60) -> None:
+        self.spike_zscore = spike_zscore
+        self.regime_ratio = regime_ratio
+        self.gap_threshold = gap_threshold
+        self.cooldown = _dt.timedelta(minutes=cooldown_minutes)
+        self._last_alert: dict[tuple[str, str], _dt.datetime] = {}
+        self.history: list[VolatilityAlert] = []
+
+    def _emit(self, alert: VolatilityAlert, now: _dt.datetime) -> Optional[VolatilityAlert]:
+        key = (alert.symbol, alert.alert_type)
+        last = self._last_alert.get(key)
+        if last is not None and now - last < self.cooldown:
+            return None
+        self._last_alert[key] = now
+        self.history.append(alert)
+        return alert
+
+    def check(self, symbol: str, close: ArrayLike, open_: Optional[ArrayLike] = None,
+              now: Optional[_dt.datetime] = None) -> list[VolatilityAlert]:
+        """Evaluate one symbol and return any new alerts."""
+        c = as_array(close, "close", min_length=30)
+        ts = now or _dt.datetime.now(_dt.timezone.utc)
+        stamp = ts.isoformat()
+        r = log_returns(c)
+        alerts: list[VolatilityAlert] = []
+        hist = r[:-1]
+        z = (r[-1] - hist.mean()) / hist.std(ddof=1) if hist.std(ddof=1) > 0 else 0.0
+        if abs(z) >= self.spike_zscore:
+            sev = "critical" if abs(z) >= self.spike_zscore * 1.5 else "warning"
+            a = self._emit(VolatilityAlert(symbol, "return_spike", sev,
+                                           f"{symbol} moved {r[-1]:+.2%} ({z:+.1f} sigma)", float(z),
+                                           self.spike_zscore, stamp), ts)
+            if a:
+                alerts.append(a)
+        regime = volatility_regime(r, 10, min(len(r), 252))
+        if regime["ratio"] >= self.regime_ratio:
+            a = self._emit(VolatilityAlert(symbol, "volatility_regime", "warning",
+                                           f"{symbol} short-term volatility is {regime['ratio']:.1f}x its long-run level",
+                                           regime["ratio"], self.regime_ratio, stamp), ts)
+            if a:
+                alerts.append(a)
+        if open_ is not None:
+            o = as_array(open_, "open")
+            gap = o[-1] / c[-2] - 1
+            if abs(gap) >= self.gap_threshold:
+                a = self._emit(VolatilityAlert(symbol, "price_gap", "warning",
+                                               f"{symbol} gapped {gap:+.2%} at the open", float(gap),
+                                               self.gap_threshold, stamp), ts)
+                if a:
+                    alerts.append(a)
+        return alerts
+
+    def scan(self, universe: Mapping[str, ArrayLike], now: Optional[_dt.datetime] = None) -> list[VolatilityAlert]:
+        """Check every symbol in a universe of close price series."""
+        out: list[VolatilityAlert] = []
+        for symbol, closes in universe.items():
+            try:
+                out.extend(self.check(symbol, closes, now=now))
+            except (ValidationError, InsufficientDataError) as exc:
+                logger.debug("skipping %s: %s", symbol, exc)
+        return sorted(out, key=lambda a: (a.severity != "critical", -abs(a.value)))
+
+
+def market_stress_index(component_zscores: Mapping[str, float], weights: Optional[Mapping[str, float]] = None) -> dict[str, Any]:
+    """Composite stress indicator from standardised components (e.g. VIX, credit spreads)."""
+    require(bool(component_zscores), "at least one component is required")
+    w = weights or {k: 1.0 for k in component_zscores}
+    total = sum(w.get(k, 0.0) for k in component_zscores)
+    require(total > 0, "weights must be positive")
+    value = sum(component_zscores[k] * w.get(k, 0.0) for k in component_zscores) / total
+    level = "extreme" if value > 2 else "high" if value > 1 else "normal" if value > -1 else "complacent"
+    return {"index": value, "level": level, "components": dict(component_zscores)}
+
+
+def vix_term_structure_signal(vix_spot: float, vix_3m: float) -> dict[str, Any]:
+    """Classic VIX/VIX3M ratio signal (backwardation signals stress)."""
+    ensure_positive(vix_3m, "vix_3m")
+    ratio = vix_spot / vix_3m
+    return {"ratio": ratio, "structure": "backwardation" if ratio > 1 else "contango",
+            "signal": "risk-off" if ratio > 1.05 else "neutral" if ratio > 0.9 else "risk-on"}
+
+
+def cross_asset_volatility_dashboard(price_map: Mapping[str, ArrayLike]) -> list[dict[str, Any]]:
+    """Current versus historical volatility for many assets, sorted by stress ratio."""
+    rows = []
+    for sym, prices in price_map.items():
+        p = as_array(prices, sym, min_length=60)
+        r = log_returns(p)
+        reg = volatility_regime(r, 21, min(252, len(r)))
+        cone = volatility_cone(r, windows=(21,))
+        pct = None
+        if cone:
+            c0 = cone[0]
+            pct = (c0["current"] - c0["min"]) / (c0["max"] - c0["min"]) * 100 if c0["max"] > c0["min"] else 50.0
+        rows.append({"symbol": sym, "current_vol": reg["short_vol"], "long_run_vol": reg["long_vol"],
+                     "ratio": reg["ratio"], "regime": reg["regime"], "vol_percentile": pct})
+    return sorted(rows, key=lambda r: -r["ratio"])
