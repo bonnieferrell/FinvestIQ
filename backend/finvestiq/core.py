@@ -8982,3 +8982,158 @@ def modified_dietz_return(begin_value: float, end_value: float, flows: Sequence[
     denom = begin_value + weighted
     require(abs(denom) > EPSILON, "average capital is zero")
     return (end_value - begin_value - net) / denom
+
+
+# =============================================================================
+# SECTION 41. PERFORMANCE ATTRIBUTION
+# =============================================================================
+
+
+@dataclass
+class AttributionRow(ResultBase):
+    segment: str
+    portfolio_weight: float
+    benchmark_weight: float
+    portfolio_return: float
+    benchmark_return: float
+    allocation: float
+    selection: float
+    interaction: float
+    total: float
+
+
+@dataclass
+class AttributionResult(ResultBase):
+    method: str
+    rows: list[AttributionRow]
+    portfolio_return: float
+    benchmark_return: float
+    active_return: float
+    total_allocation: float
+    total_selection: float
+    total_interaction: float
+
+
+def brinson_attribution(
+    portfolio_weights: Mapping[str, float],
+    benchmark_weights: Mapping[str, float],
+    portfolio_returns: Mapping[str, float],
+    benchmark_returns: Mapping[str, float],
+    *,
+    method: str = "brinson_fachler",
+) -> AttributionResult:
+    """Single-period Brinson-Hood-Beebower or Brinson-Fachler attribution.
+
+    Segment returns that are missing for the portfolio default to the
+    benchmark segment return (no selection effect for unheld segments).
+    """
+    require(method in {"brinson_fachler", "bhb"}, "method must be brinson_fachler or bhb")
+    segments = sorted(set(portfolio_weights) | set(benchmark_weights))
+    wp = {s: float(portfolio_weights.get(s, 0.0)) for s in segments}
+    wb = {s: float(benchmark_weights.get(s, 0.0)) for s in segments}
+    rb = {s: float(benchmark_returns.get(s, 0.0)) for s in segments}
+    rp = {s: float(portfolio_returns.get(s, rb[s])) for s in segments}
+    total_p = sum(wp[s] * rp[s] for s in segments)
+    total_b = sum(wb[s] * rb[s] for s in segments)
+    rows = []
+    for s in segments:
+        if method == "bhb":
+            alloc = (wp[s] - wb[s]) * rb[s]
+        else:
+            alloc = (wp[s] - wb[s]) * (rb[s] - total_b)
+        select = wb[s] * (rp[s] - rb[s])
+        inter = (wp[s] - wb[s]) * (rp[s] - rb[s])
+        rows.append(AttributionRow(s, wp[s], wb[s], rp[s], rb[s], alloc, select, inter, alloc + select + inter))
+    return AttributionResult(
+        method=method,
+        rows=rows,
+        portfolio_return=total_p,
+        benchmark_return=total_b,
+        active_return=total_p - total_b,
+        total_allocation=sum(r.allocation for r in rows),
+        total_selection=sum(r.selection for r in rows),
+        total_interaction=sum(r.interaction for r in rows),
+    )
+
+
+def carino_linking(period_results: Sequence[AttributionResult]) -> dict[str, float]:
+    """Link multi-period arithmetic attribution geometrically (Carino 1999)."""
+    require(len(period_results) >= 1, "at least one period is required")
+    rp = np.array([r.portfolio_return for r in period_results])
+    rb = np.array([r.benchmark_return for r in period_results])
+    total_p = float(np.prod(1 + rp) - 1)
+    total_b = float(np.prod(1 + rb) - 1)
+
+    def k(a: float, b: float) -> float:
+        return (math.log1p(a) - math.log1p(b)) / (a - b) if abs(a - b) > 1e-12 else 1 / (1 + a)
+
+    k_total = k(total_p, total_b)
+    effects = {"allocation": 0.0, "selection": 0.0, "interaction": 0.0}
+    for res, p, b in zip(period_results, rp, rb):
+        factor = k(float(p), float(b)) / k_total
+        effects["allocation"] += res.total_allocation * factor
+        effects["selection"] += res.total_selection * factor
+        effects["interaction"] += res.total_interaction * factor
+    effects["active_return"] = total_p - total_b
+    effects["portfolio_return"] = total_p
+    effects["benchmark_return"] = total_b
+    return effects
+
+
+def factor_attribution(
+    returns: ArrayLike,
+    factors: Union[pd.DataFrame, Mapping[str, ArrayLike]],
+    periods: Union[int, str] = "daily",
+) -> dict[str, Any]:
+    """Decompose returns into factor contributions plus alpha (returns-based style)."""
+    r = as_array(returns, "returns", min_length=10)
+    frame = pd.DataFrame(factors)
+    reg = ols(r, frame.to_numpy(dtype=float), names=list(frame.columns))
+    n = periods_per_year(periods)
+    contributions = {name: reg.coefficients[name] * float(frame[name].mean()) * n for name in frame.columns}
+    alpha = reg.coefficients["const"] * n
+    total = float(r.mean()) * n
+    systematic_var = float(np.var(np.asarray(reg.fitted)))
+    return {
+        "exposures": {k: v for k, v in reg.coefficients.items() if k != "const"},
+        "contributions": contributions,
+        "alpha": alpha,
+        "total_return": total,
+        "unexplained": total - alpha - sum(contributions.values()),
+        "r_squared": reg.r_squared,
+        "systematic_risk_share": safe_divide(systematic_var, float(np.var(r))),
+    }
+
+
+def returns_based_style_analysis(returns: ArrayLike, style_indices: pd.DataFrame) -> dict[str, Any]:
+    """Sharpe (1992) style analysis: constrained regression (weights >= 0, sum to 1)."""
+    r = as_array(returns, "returns", min_length=10)
+    x = as_matrix(style_indices, "style_indices", min_rows=10)
+    require(x.shape[0] == len(r), "style indices must align with returns")
+    k = x.shape[1]
+    res = sopt.minimize(lambda w: float(np.var(r - x @ w)), np.full(k, 1 / k), method="SLSQP",
+                        bounds=[(0, 1)] * k, constraints=[{"type": "eq", "fun": lambda w: w.sum() - 1}])
+    resid = r - x @ res.x
+    r2 = 1 - np.var(resid) / np.var(r)
+    names = list(style_indices.columns) if isinstance(style_indices, pd.DataFrame) else [f"style_{i}" for i in range(k)]
+    return {"style_weights": dict(zip(names, res.x.tolist())), "r_squared": float(r2),
+            "selection_return": float(resid.mean())}
+
+
+def contribution_to_return(weights: Mapping[str, float], returns: Mapping[str, float]) -> dict[str, Any]:
+    """Each holding's contribution to portfolio return (w_i * r_i)."""
+    contrib = {k: float(weights[k]) * float(returns.get(k, 0.0)) for k in weights}
+    total = sum(contrib.values())
+    ranked = sorted(contrib.items(), key=lambda kv: kv[1], reverse=True)
+    return {"contributions": contrib, "total": total, "top_contributors": ranked[:5],
+            "bottom_contributors": ranked[-5:][::-1]}
+
+
+def currency_attribution(local_returns: Mapping[str, float], fx_returns: Mapping[str, float],
+                         weights: Mapping[str, float]) -> dict[str, float]:
+    """Split base-currency return into local market and currency effects."""
+    market = sum(weights[k] * local_returns[k] for k in weights)
+    currency = sum(weights[k] * fx_returns.get(k, 0.0) for k in weights)
+    cross = sum(weights[k] * local_returns[k] * fx_returns.get(k, 0.0) for k in weights)
+    return {"local_market_effect": market, "currency_effect": currency, "cross_effect": cross,
+            "total_base_return": market + currency + cross}
