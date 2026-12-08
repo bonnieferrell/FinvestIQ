@@ -18326,3 +18326,327 @@ def run_reference_checks() -> dict[str, Any]:
                          "inverse-volatility for uncorrelated assets"))
     passed = sum(c.passed for c in checks)
     return {"passed": passed, "total": len(checks), "all_passed": passed == len(checks), "checks": checks}
+
+
+# =============================================================================
+# SECTION 103. MARKET SENTIMENT INDICATORS
+# =============================================================================
+
+
+def put_call_ratio_signal(put_volume: ArrayLike, call_volume: ArrayLike, window: int = 10) -> dict[str, Any]:
+    """Smoothed put/call ratio with contrarian interpretation."""
+    p = as_array(put_volume, "put_volume", min_length=window)
+    c = as_array(call_volume, "call_volume", min_length=window)
+    ensure_same_length(p, c, names=["put_volume", "call_volume"])
+    ratio = p / np.maximum(c, 1.0)
+    smooth = pd.Series(ratio).rolling(window).mean().to_numpy()
+    z = float(zscore(ratio[-252:])[-1]) if len(ratio) >= 20 else 0.0
+    signal = "contrarian bullish (extreme fear)" if z > 1.5 else "contrarian bearish (complacency)" if z < -1.5 else "neutral"
+    return {"latest": float(ratio[-1]), "smoothed": float(smooth[-1]), "zscore": z, "signal": signal}
+
+
+def fear_greed_index(components: Mapping[str, float]) -> dict[str, Any]:
+    """Composite 0-100 sentiment index from components already scaled to 0-100.
+
+    Typical components: momentum (price vs 125d MA), strength (new highs vs
+    lows), breadth, put_call, volatility (inverted), safe_haven_demand,
+    junk_bond_demand.
+    """
+    require(bool(components), "no sentiment components supplied")
+    for k, v in components.items():
+        ensure_in_range(v, 0, 100, k)
+    value = float(np.mean(list(components.values())))
+    label = ("extreme fear" if value < 25 else "fear" if value < 45 else "neutral" if value <= 55
+             else "greed" if value <= 75 else "extreme greed")
+    return {"index": value, "label": label, "components": dict(components),
+            "most_fearful": min(components, key=components.get), "most_greedy": max(components, key=components.get)}
+
+
+def sentiment_components_from_prices(index_close: ArrayLike, safe_haven_close: Optional[ArrayLike] = None,
+                                     universe_closes: Optional[pd.DataFrame] = None) -> dict[str, float]:
+    """Derive fear/greed components from market prices (0 = fear, 100 = greed)."""
+    c = as_array(index_close, "index_close", min_length=130)
+    ma = sma(c, 125)[-1]
+    mom = clamp(50 + (c[-1] / ma - 1) * 500, 0, 100)
+    r = log_returns(c)
+    vol_ratio = r[-21:].std() / r[-252:].std() if len(r) >= 252 else 1.0
+    vol_score = clamp(100 - (vol_ratio - 0.5) * 100, 0, 100)
+    out = {"momentum": float(mom), "volatility": float(vol_score)}
+    if safe_haven_close is not None:
+        s = as_array(safe_haven_close, "safe_haven_close", min_length=21)
+        diff = (c[-1] / c[-21] - 1) - (s[-1] / s[-21] - 1)
+        out["safe_haven_demand"] = float(clamp(50 + diff * 500, 0, 100))
+    if universe_closes is not None and len(universe_closes) > 60:
+        br = market_breadth(universe_closes)
+        out["breadth"] = float(br["pct_above_ma"] * 100)
+        out["strength"] = float(clamp(50 + (br["pct_new_highs"] - br["pct_new_lows"]) * 250, 0, 100))
+    return out
+
+
+def fund_flow_momentum(flows: ArrayLike, assets_under_management: ArrayLike, window: int = 4) -> dict[str, float]:
+    """Flow as a share of AUM and its recent trend."""
+    f = as_array(flows, "flows", min_length=window)
+    a = as_array(assets_under_management, "assets_under_management", min_length=window)
+    ensure_same_length(f, a, names=["flows", "aum"])
+    pct = f / np.maximum(a, EPSILON)
+    return {"latest_flow_pct": float(pct[-1]), "rolling_flow_pct": float(pct[-window:].sum()),
+            "zscore": float(zscore(pct)[-1]) if len(pct) > 3 else 0.0}
+
+
+def short_interest_metrics(short_interest: float, float_shares: float, average_daily_volume: float) -> dict[str, Any]:
+    """Short interest ratio, days to cover and squeeze risk label."""
+    pct_float = short_interest / float_shares
+    days = short_interest / max(average_daily_volume, 1.0)
+    risk = "high" if pct_float > 0.2 and days > 5 else "elevated" if pct_float > 0.1 else "low"
+    return {"short_pct_float": pct_float, "days_to_cover": days, "squeeze_risk": risk}
+
+
+def news_sentiment_index(headlines: Sequence[str], decay: float = 0.9) -> dict[str, Any]:
+    """Exponentially weighted sentiment of a chronological list of headlines."""
+    require(bool(headlines), "no headlines supplied")
+    scores = [lexicon_sentiment(h).score for h in headlines]
+    weights = np.array([decay ** (len(scores) - 1 - i) for i in range(len(scores))])
+    idx = float(np.dot(scores, weights) / weights.sum())
+    return {"index": idx, "label": "positive" if idx > 0.15 else "negative" if idx < -0.15 else "neutral",
+            "positive_share": float(np.mean([s > 0 for s in scores])), "headline_count": len(scores),
+            "most_negative": headlines[int(np.argmin(scores))], "most_positive": headlines[int(np.argmax(scores))]}
+
+
+# =============================================================================
+# SECTION 104. HEDGING AND OVERLAY STRATEGIES
+# =============================================================================
+
+
+def beta_hedge(portfolio_value: float, portfolio_beta: float, hedge_instrument_price: float,
+               hedge_beta: float = 1.0, target_beta: float = 0.0, contract_multiplier: float = 1.0) -> dict[str, float]:
+    """Units of a hedge instrument needed to reach a target beta."""
+    ensure_positive(hedge_instrument_price, "hedge_instrument_price")
+    notional = (target_beta - portfolio_beta) * portfolio_value / hedge_beta
+    units = notional / (hedge_instrument_price * contract_multiplier)
+    return {"hedge_notional": notional, "units": units, "rounded_units": float(round(units)),
+            "residual_beta": portfolio_beta + round(units) * hedge_instrument_price * contract_multiplier * hedge_beta / portfolio_value}
+
+
+def protective_put_cost(portfolio_value: float, index_level: float, moneyness: float, expiry_years: float,
+                        volatility: float, rate: float = 0.04, dividend: float = 0.015,
+                        portfolio_beta: float = 1.0) -> dict[str, float]:
+    """Cost and protection level of an index put overlay sized by beta."""
+    strike = index_level * moneyness
+    put = black_scholes_price(index_level, strike, expiry_years, rate, volatility, OptionType.PUT, dividend)
+    contracts_notional = portfolio_value * portfolio_beta
+    units = contracts_notional / index_level
+    cost = units * put
+    return {"strike": strike, "put_price": put, "units": units, "total_cost": cost,
+            "cost_pct": cost / portfolio_value, "annualized_cost_pct": cost / portfolio_value / expiry_years,
+            "max_loss_before_protection": 1 - moneyness}
+
+
+def zero_cost_collar(index_level: float, put_moneyness: float, expiry_years: float, volatility: float,
+                     rate: float = 0.04, dividend: float = 0.015, skew: float = 0.0) -> dict[str, float]:
+    """Call strike that finances a protective put (optionally with vol skew per unit moneyness)."""
+    k_put = index_level * put_moneyness
+    put_vol = volatility + skew * (1 - put_moneyness)
+    put = black_scholes_price(index_level, k_put, expiry_years, rate, put_vol, OptionType.PUT, dividend)
+
+    def gap(call_m: float) -> float:
+        call_vol = max(volatility - skew * (call_m - 1), 0.01)
+        return black_scholes_price(index_level, index_level * call_m, expiry_years, rate, call_vol, OptionType.CALL, dividend) - put
+
+    call_m = float(sopt.brentq(gap, 1.0, 3.0))
+    return {"put_strike": k_put, "call_strike": index_level * call_m, "put_premium": put,
+            "upside_cap": call_m - 1, "downside_floor": put_moneyness - 1}
+
+
+def currency_overlay(exposures: Mapping[str, float], hedge_ratios: Mapping[str, float], forward_points_bp: Mapping[str, float]) -> dict[str, Any]:
+    """Forward hedge notionals and annual carry cost of a currency overlay."""
+    rows = []
+    total_cost = 0.0
+    for ccy, exposure in exposures.items():
+        ratio = clamp(hedge_ratios.get(ccy, 0.0), 0.0, 1.5)
+        notional = exposure * ratio
+        cost = notional * forward_points_bp.get(ccy, 0.0) / 1e4
+        total_cost += cost
+        rows.append({"currency": ccy, "exposure": exposure, "hedge_ratio": ratio, "forward_notional": -notional,
+                     "annual_carry": cost})
+    gross = sum(abs(e) for e in exposures.values())
+    return {"hedges": rows, "total_annual_carry": total_cost, "carry_pct_of_exposure": safe_divide(total_cost, gross, 0.0)}
+
+
+def tail_hedge_backtest(portfolio_returns: ArrayLike, hedge_payoffs: ArrayLike, hedge_cost_per_period: float) -> dict[str, float]:
+    """Effect of a tail hedge on return, volatility and drawdown."""
+    r = as_array(portfolio_returns, "portfolio_returns", min_length=20)
+    h = as_array(hedge_payoffs, "hedge_payoffs")
+    ensure_same_length(r, h, names=["returns", "hedge_payoffs"])
+    hedged = r + h - hedge_cost_per_period
+    return {"unhedged_return": annualized_return(r), "hedged_return": annualized_return(hedged),
+            "unhedged_max_drawdown": max_drawdown(r)["max_drawdown"], "hedged_max_drawdown": max_drawdown(hedged)["max_drawdown"],
+            "unhedged_vol": annualized_volatility(r), "hedged_vol": annualized_volatility(hedged),
+            "worst_period_improvement": float(hedged.min() - r.min())}
+
+
+def duration_overlay(portfolio_value: float, current_duration: float, target_duration: float,
+                     futures_dv01: float) -> dict[str, float]:
+    """Treasury futures contracts needed to move portfolio duration."""
+    ensure_positive(futures_dv01, "futures_dv01")
+    dv01_gap = (target_duration - current_duration) * portfolio_value * 1e-4
+    contracts = dv01_gap / futures_dv01
+    return {"dv01_change": dv01_gap, "contracts": contracts, "rounded_contracts": float(round(contracts))}
+
+
+# =============================================================================
+# SECTION 105. STATISTICAL ARBITRAGE RESEARCH
+# =============================================================================
+
+
+def distance_method_pairs(prices: pd.DataFrame, formation: int = 252, top_n: int = 10) -> list[dict[str, Any]]:
+    """Gatev et al. distance method: pairs with the smallest normalised price distance."""
+    require(len(prices) >= formation, "not enough history for the formation period")
+    norm = prices.iloc[-formation:] / prices.iloc[-formation]
+    cols = list(norm.columns)
+    rows = []
+    for a, b in itertools.combinations(cols, 2):
+        ssd = float(((norm[a] - norm[b]) ** 2).sum())
+        rows.append({"pair": (a, b), "ssd": ssd, "spread_std": float((norm[a] - norm[b]).std())})
+    return sorted(rows, key=lambda r: r["ssd"])[:top_n]
+
+
+def cointegration_screen(prices: pd.DataFrame, alpha: float = 0.05, max_pairs: int = 20,
+                         min_half_life: float = 2.0, max_half_life: float = 120.0) -> list[dict[str, Any]]:
+    """Engle-Granger screen across all pairs with half-life filtering and Holm correction."""
+    logp = np.log(prices.dropna())
+    cols = list(logp.columns)
+    found = []
+    for a, b in itertools.combinations(cols, 2):
+        try:
+            res = cointegration_test(logp[a].to_numpy(), logp[b].to_numpy(), alpha)
+        except (ValidationError, InsufficientDataError):
+            continue
+        found.append({"pair": (a, b), "p_value": res["test"].p_value, "hedge_ratio": res["hedge_ratio"],
+                      "half_life": res["half_life"], "spread_zscore": res["spread_zscore"]})
+    if not found:
+        return []
+    adj = multiple_testing_adjust([f["p_value"] for f in found], "holm")
+    for f, p in zip(found, adj):
+        f["adjusted_p_value"] = p
+    keep = [f for f in found if f["adjusted_p_value"] < alpha and math.isfinite(f["half_life"])
+            and min_half_life <= f["half_life"] <= max_half_life]
+    return sorted(keep, key=lambda f: f["adjusted_p_value"])[:max_pairs]
+
+
+def spread_trading_signals(spread: ArrayLike, window: int = 60, entry: float = 2.0, exit_: float = 0.5,
+                           stop: float = 4.0) -> dict[str, Any]:
+    """Position path for a mean-reverting spread with entry, exit and stop-loss z-scores."""
+    s = pd.Series(as_array(spread, "spread", min_length=window + 5))
+    z = ((s - s.rolling(window).mean()) / s.rolling(window).std()).to_numpy()
+    pos = np.zeros(len(s))
+    state = 0
+    trades = 0
+    for i, zi in enumerate(z):
+        if not math.isfinite(zi):
+            continue
+        if state == 0:
+            if zi > entry:
+                state, trades = -1, trades + 1
+            elif zi < -entry:
+                state, trades = 1, trades + 1
+        elif abs(zi) > stop or (state == 1 and zi > -exit_) or (state == -1 and zi < exit_):
+            state = 0
+        pos[i] = state
+    pnl = pos[:-1] * np.diff(s.to_numpy())
+    return {"positions": pos.tolist(), "zscores": z.tolist(), "trades": trades, "total_pnl": float(pnl.sum()),
+            "hit_rate": float((pnl[pnl != 0] > 0).mean()) if (pnl != 0).any() else 0.0}
+
+
+def kalman_hedge_ratio(y: ArrayLike, x: ArrayLike, delta: float = 1e-4, observation_var: float = 1e-3) -> dict[str, np.ndarray]:
+    """Time-varying hedge ratio and intercept via a Kalman filter (random walk coefficients)."""
+    yv, xv = as_array(y, "y", min_length=10), as_array(x, "x", min_length=10)
+    ensure_same_length(yv, xv, names=["y", "x"])
+    n = len(yv)
+    theta = np.zeros(2)
+    p = np.eye(2)
+    q = delta / (1 - delta) * np.eye(2)
+    betas, alphas, errors = np.empty(n), np.empty(n), np.empty(n)
+    for t in range(n):
+        h = np.array([xv[t], 1.0])
+        p = p + q
+        e = yv[t] - h @ theta
+        s = h @ p @ h + observation_var
+        k = p @ h / s
+        theta = theta + k * e
+        p = p - np.outer(k, h) @ p
+        betas[t], alphas[t], errors[t] = theta[0], theta[1], e
+    return {"beta": betas, "alpha": alphas, "forecast_error": errors}
+
+
+# =============================================================================
+# SECTION 106. CHANGEPOINT AND OUTLIER DETECTION IN TIME SERIES
+# =============================================================================
+
+
+def cusum_changepoints(values: ArrayLike, threshold: float = 5.0, drift: float = 0.5) -> list[dict[str, Any]]:
+    """Two-sided standardised CUSUM change detection."""
+    x = zscore(as_array(values, "values", min_length=10))
+    pos = neg = 0.0
+    events = []
+    for i, v in enumerate(x):
+        pos = max(0.0, pos + v - drift)
+        neg = min(0.0, neg + v + drift)
+        if pos > threshold:
+            events.append({"index": i, "direction": "up"})
+            pos = 0.0
+        elif neg < -threshold:
+            events.append({"index": i, "direction": "down"})
+            neg = 0.0
+    return events
+
+
+def binary_segmentation(values: ArrayLike, max_changepoints: int = 5, min_size: int = 10, penalty: Optional[float] = None) -> list[int]:
+    """Mean-shift changepoints by recursive binary segmentation with a BIC-style penalty."""
+    x = as_array(values, "values", min_length=2 * min_size)
+    pen = penalty if penalty is not None else 2 * math.log(len(x)) * float(np.var(x))
+
+    def cost(seg: np.ndarray) -> float:
+        return float(np.sum((seg - seg.mean()) ** 2))
+
+    segments = [(0, len(x))]
+    cps: list[int] = []
+    while len(cps) < max_changepoints:
+        best = None
+        for start, end in segments:
+            if end - start < 2 * min_size:
+                continue
+            base = cost(x[start:end])
+            for k in range(start + min_size, end - min_size + 1):
+                gain = base - cost(x[start:k]) - cost(x[k:end])
+                if best is None or gain > best[0]:
+                    best = (gain, k, start, end)
+        if best is None or best[0] < pen:
+            break
+        _, k, start, end = best
+        cps.append(k)
+        segments.remove((start, end))
+        segments += [(start, k), (k, end)]
+    return sorted(cps)
+
+
+def hampel_filter(values: ArrayLike, window: int = 7, n_sigmas: float = 3.0) -> dict[str, Any]:
+    """Hampel identifier: replace points far from the rolling median."""
+    x = as_array(values, "values", min_length=2 * window + 1)
+    s = pd.Series(x)
+    med = s.rolling(2 * window + 1, center=True, min_periods=1).median()
+    mad = (s - med).abs().rolling(2 * window + 1, center=True, min_periods=1).median() * 1.4826
+    outliers = (s - med).abs() > n_sigmas * mad.replace(0, np.nan)
+    cleaned = s.where(~outliers.fillna(False), med)
+    return {"cleaned": cleaned.tolist(), "outlier_indices": [int(i) for i in np.where(outliers.fillna(False))[0]]}
+
+
+def volatility_breaks(returns: ArrayLike, min_size: int = 30) -> list[dict[str, Any]]:
+    """Changepoints in volatility via segmentation of log squared returns."""
+    r = as_array(returns, "returns", min_length=3 * min_size)
+    signal = np.log(r**2 + 1e-12)
+    cps = binary_segmentation(signal, max_changepoints=4, min_size=min_size)
+    bounds = [0] + cps + [len(r)]
+    out = []
+    for a, b in zip(bounds, bounds[1:]):
+        out.append({"start": a, "end": b, "volatility": float(r[a:b].std(ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR))})
+    return out
