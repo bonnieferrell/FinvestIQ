@@ -23821,3 +23821,306 @@ def repo_financing(cash_amount: float, repo_rate: float, days: int, haircut: flo
     collateral = cash_amount / (1 - haircut)
     interest = cash_amount * repo_rate * days / 360
     return {"collateral_required": collateral, "interest": interest, "repurchase_amount": cash_amount + interest}
+
+
+# =============================================================================
+# SECTION 185. OPERATION REGISTRY
+# =============================================================================
+
+
+@dataclass
+class OperationSpec:
+    """Metadata of an engine operation exposed through the generic analytics API."""
+
+    name: str
+    category: str
+    permission: Permission
+    description: str
+    handler: Callable[[Mapping[str, Any]], Any]
+    required: tuple[str, ...] = ()
+    optional: tuple[str, ...] = ()
+    cacheable: bool = True
+    heavy: bool = False
+    feature: Optional[str] = None
+
+    def describe(self) -> dict[str, Any]:
+        return {"name": self.name, "category": self.category, "permission": self.permission.value,
+                "description": self.description, "required": list(self.required), "optional": list(self.optional),
+                "heavy": self.heavy, "feature": self.feature}
+
+
+OPERATIONS: dict[str, OperationSpec] = {}
+
+
+def operation(name: str, category: str, *, permission: Permission = Permission.RUN_ANALYTICS, description: str = "",
+              required: Sequence[str] = (), optional: Sequence[str] = (), cacheable: bool = True, heavy: bool = False,
+              feature: Optional[str] = None) -> Callable:
+    """Register a payload-driven operation (handler receives a validated dict)."""
+    def decorator(func: Callable[[Mapping[str, Any]], Any]) -> Callable[[Mapping[str, Any]], Any]:
+        require(name not in OPERATIONS, f"operation '{name}' registered twice")
+        OPERATIONS[name] = OperationSpec(name, category, permission, description or (func.__doc__ or "").strip().split("\n")[0],
+                                         func, tuple(required), tuple(optional), cacheable, heavy, feature)
+        return func
+    return decorator
+
+
+def validate_payload(spec: OperationSpec, payload: Mapping[str, Any]) -> None:
+    """Check required keys and reject unknown ones (prevents silent typos)."""
+    require(isinstance(payload, Mapping), "payload must be an object")
+    missing = [k for k in spec.required if k not in payload]
+    require(not missing, f"missing required parameters for '{spec.name}'", missing=missing)
+    allowed = set(spec.required) | set(spec.optional)
+    unknown = sorted(set(payload) - allowed)
+    require(not unknown, f"unknown parameters for '{spec.name}'", unknown=unknown, allowed=sorted(allowed))
+
+
+def list_operations(category: Optional[str] = None) -> list[dict[str, Any]]:
+    """Catalogue of registered operations for API discovery and the UI."""
+    return [s.describe() for s in sorted(OPERATIONS.values(), key=lambda s: (s.category, s.name))
+            if category is None or s.category == category]
+
+
+# ---------------------------------------------------------------------------
+# Payload helpers
+# ---------------------------------------------------------------------------
+
+
+def _p_float(payload: Mapping[str, Any], key: str, default: Optional[float] = None) -> float:
+    if key not in payload or payload[key] is None:
+        require(default is not None, f"'{key}' is required")
+        return float(default)  # type: ignore[arg-type]
+    return ensure_finite(payload[key], key)
+
+
+def _p_int(payload: Mapping[str, Any], key: str, default: int, minimum: int = 0, maximum: Optional[int] = None) -> int:
+    value = ensure_int(payload.get(key, default), key, minimum=minimum)
+    if maximum is not None:
+        require(value <= maximum, f"'{key}' must be at most {maximum}")
+    return value
+
+
+def _p_returns_frame(payload: Mapping[str, Any], key: str = "returns") -> pd.DataFrame:
+    """Accept {"returns": {"AAPL": [...], ...}} or {"symbols": [...]} (market data lookup)."""
+    if key in payload and payload[key] is not None:
+        frame = pd.DataFrame({k: as_array(v, k) for k, v in dict(payload[key]).items()})
+        require(len(frame) >= 3, "return series are too short")
+        return frame
+    symbols = payload.get("symbols")
+    require(bool(symbols), f"provide '{key}' or 'symbols'")
+    closes = get_market_data_provider().get_closes([str(s) for s in symbols][:50])
+    return closes.pct_change().dropna()
+
+
+def _p_series(payload: Mapping[str, Any], key: str = "values", symbol_key: str = "symbol", field_name: str = "close") -> np.ndarray:
+    if key in payload and payload[key] is not None:
+        return as_array(payload[key], key)
+    sym = payload.get(symbol_key)
+    require(bool(sym), f"provide '{key}' or '{symbol_key}'")
+    return get_market_data_provider().get_history(str(sym))[field_name].to_numpy(float)
+
+
+def _p_company(payload: Mapping[str, Any]) -> CompanyFinancials:
+    data = payload.get("company")
+    require(isinstance(data, Mapping), "'company' must be an object with ticker and periods")
+    company = CompanyFinancials.from_dict(data)
+    require(len(company.periods) >= 1, "company needs at least one period")
+    return company
+
+
+def _p_portfolio(payload: Mapping[str, Any]) -> Portfolio:
+    data = payload.get("portfolio")
+    require(isinstance(data, Mapping), "'portfolio' must be an object with holdings")
+    port = Portfolio.from_dict(data)
+    require(bool(port.holdings), "portfolio has no holdings")
+    return port
+
+
+# ---------------------------------------------------------------------------
+# Financial intelligence operations
+# ---------------------------------------------------------------------------
+
+
+@operation("financial.ratios", "financial", required=("company",), optional=("benchmarks",),
+           description="Liquidity, solvency, efficiency, profitability and market ratios for the latest period")
+def _op_ratios(p: Mapping[str, Any]) -> Any:
+    c = _p_company(p)
+    ratios = compute_ratios(c.latest, c.previous, p.get("benchmarks"))
+    return {"ticker": c.ticker, "period": c.latest.period, "ratios": [r.to_dict() for r in ratios],
+            "by_category": ratios_by_category(ratios)}
+
+
+@operation("financial.horizontal", "financial", required=("company",), optional=("statement",),
+           description="Period-over-period change of every line item")
+def _op_horizontal(p: Mapping[str, Any]) -> Any:
+    c = _p_company(p)
+    require(c.previous is not None, "horizontal analysis needs two periods")
+    stmt = p.get("statement", "income")
+    pick = lambda per: {"income": per.income, "balance": per.balance, "cash_flow": per.cash_flow}[stmt]  # noqa: E731
+    return horizontal_analysis(pick(c.previous), pick(c.latest))
+
+
+@operation("financial.vertical", "financial", required=("company",), optional=("statement",),
+           description="Common-size analysis of a statement")
+def _op_vertical(p: Mapping[str, Any]) -> Any:
+    c = _p_company(p)
+    return common_size_table(c, p.get("statement", "income"))
+
+
+@operation("financial.dupont", "financial", required=("company",), description="Three- and five-step DuPont analysis")
+def _op_dupont(p: Mapping[str, Any]) -> Any:
+    c = _p_company(p)
+    prev_bal = c.previous.balance if c.previous else None
+    five = dupont_five_step(c.latest.income, c.latest.balance, prev_bal)
+    out = {"three_step": dupont_three_step(c.latest.income, c.latest.balance, prev_bal), "five_step": five,
+           "diagnosis": roe_driver_diagnosis(five)}
+    if c.previous is not None and len(c.periods) >= 3:
+        before = dupont_five_step(c.previous.income, c.previous.balance, c.periods[-3].balance)
+        out["attribution"] = dupont_attribution(before, five)
+    return out
+
+
+@operation("financial.cash_flow", "financial", required=("company",), description="Free cash flow and cash flow pattern analysis")
+def _op_cash_flow(p: Mapping[str, Any]) -> Any:
+    c = _p_company(p)
+    return analyze_cash_flows(c.latest, c.previous)
+
+
+@operation("financial.earnings_quality", "financial", required=("company",),
+           description="Sloan accruals, Beneish M-score, Piotroski F-score and Altman Z-score")
+def _op_quality(p: Mapping[str, Any]) -> Any:
+    c = _p_company(p)
+    return earnings_quality(c.latest, c.previous)
+
+
+@operation("financial.statement_anomalies", "financial", required=("company",), description="Red flags across periods")
+def _op_statement_anomalies(p: Mapping[str, Any]) -> Any:
+    c = _p_company(p)
+    return {"flags": statement_anomalies(c), "data_quality": data_quality_report(statement_quality_checks(c))}
+
+
+@operation("financial.custom_metric", "financial", required=("company", "expression"),
+           description="Evaluate a user-defined metric expression on the latest period")
+def _op_custom_metric(p: Mapping[str, Any]) -> Any:
+    return evaluate_custom_metric(str(p["expression"]), _p_company(p).latest)
+
+
+@operation("financial.forecast", "financial", required=("company", "revenue_growth"), optional=("payout_ratio", "tax_rate"),
+           description="Three-statement forecast with cash as the balancing item")
+def _op_forecast(p: Mapping[str, Any]) -> Any:
+    c = _p_company(p)
+    growth = [float(g) for g in p["revenue_growth"]]
+    require(1 <= len(growth) <= 15, "provide 1-15 growth rates")
+    fc = forecast_three_statements(c, ForecastPolicy(growth, payout_ratio=p.get("payout_ratio"), tax_rate=p.get("tax_rate")))
+    return forecast_summary(c, fc)
+
+
+# ---------------------------------------------------------------------------
+# Valuation operations
+# ---------------------------------------------------------------------------
+
+
+@operation("valuation.dcf", "valuation",
+           required=("base_revenue", "revenue_growth", "ebit_margin", "tax_rate", "wacc"),
+           optional=("da_pct_revenue", "capex_pct_revenue", "nwc_pct_revenue", "terminal_growth", "terminal_method",
+                     "exit_multiple", "mid_year", "net_debt", "shares_outstanding", "sensitivity"),
+           description="Driver-based FCFF discounted cash flow valuation")
+def _op_dcf(p: Mapping[str, Any]) -> Any:
+    a = DCFAssumptions(
+        base_revenue=_p_float(p, "base_revenue"), revenue_growth=[float(x) for x in p["revenue_growth"]],
+        ebit_margin=[float(x) for x in (p["ebit_margin"] if isinstance(p["ebit_margin"], (list, tuple)) else [p["ebit_margin"]])],
+        tax_rate=_p_float(p, "tax_rate"), da_pct_revenue=_p_float(p, "da_pct_revenue", 0.03),
+        capex_pct_revenue=_p_float(p, "capex_pct_revenue", 0.04), nwc_pct_revenue=_p_float(p, "nwc_pct_revenue", 0.10),
+        wacc=_p_float(p, "wacc"), terminal_growth=_p_float(p, "terminal_growth", 0.025),
+        terminal_method=str(p.get("terminal_method", "gordon")), exit_multiple=_p_float(p, "exit_multiple", 10.0),
+        mid_year=bool(p.get("mid_year", True)), net_debt=_p_float(p, "net_debt", 0.0),
+        shares_outstanding=_p_float(p, "shares_outstanding", 1.0))
+    result = dcf_valuation(a)
+    out: dict[str, Any] = {"result": result, "explanation": explain_dcf(result)}
+    if p.get("sensitivity"):
+        w, g = a.wacc, a.terminal_growth
+        out["sensitivity"] = dcf_sensitivity_grid(a, [w - 0.02, w - 0.01, w, w + 0.01, w + 0.02],
+                                                  [g - 0.01, g - 0.005, g, g + 0.005, g + 0.01])
+    return out
+
+
+@operation("valuation.ddm", "valuation", required=("dividend", "required_return"),
+           optional=("growth", "high_growth", "high_growth_years", "stable_growth", "model"),
+           description="Gordon, two-stage or H-model dividend discount valuation")
+def _op_ddm(p: Mapping[str, Any]) -> Any:
+    model = p.get("model", "gordon")
+    d0, r = _p_float(p, "dividend"), _p_float(p, "required_return")
+    if model == "gordon":
+        return {"model": model, "value": gordon_growth_value(d0, r, _p_float(p, "growth", 0.03))}
+    if model == "two_stage":
+        return {"model": model, **two_stage_ddm(d0, r, _p_float(p, "high_growth", 0.1), _p_int(p, "high_growth_years", 5, 1, 50),
+                                                _p_float(p, "stable_growth", 0.03))}
+    if model == "h_model":
+        return {"model": model, "value": h_model_value(d0, r, _p_float(p, "high_growth", 0.1), _p_float(p, "stable_growth", 0.03),
+                                                       _p_float(p, "high_growth_years", 10) / 2)}
+    raise ValidationError(f"unknown DDM model '{model}'")
+
+
+@operation("valuation.comparables", "valuation", required=("target", "peers", "net_debt", "shares_outstanding"),
+           optional=("statistic",), description="Peer multiple valuation with football field")
+def _op_comps(p: Mapping[str, Any]) -> Any:
+    target = PeerMetrics(**p["target"])
+    peers = [PeerMetrics(**x) for x in p["peers"]]
+    return comparable_valuation(target, peers, net_debt=_p_float(p, "net_debt"),
+                                shares_outstanding=_p_float(p, "shares_outstanding"), statistic=p.get("statistic", "median"))
+
+
+@operation("valuation.wacc", "valuation", required=("equity_value", "debt_value", "risk_free", "beta", "market_risk_premium",
+                                                     "cost_of_debt", "tax_rate"),
+           description="CAPM cost of equity and weighted average cost of capital")
+def _op_wacc(p: Mapping[str, Any]) -> Any:
+    ke = capm_cost_of_equity(_p_float(p, "risk_free"), _p_float(p, "beta"), _p_float(p, "market_risk_premium"))
+    return wacc(_p_float(p, "equity_value"), _p_float(p, "debt_value"), ke, _p_float(p, "cost_of_debt"), _p_float(p, "tax_rate"))
+
+
+@operation("valuation.capital_budgeting", "valuation", required=("cash_flows", "discount_rate"),
+           description="NPV, IRR, MIRR, payback and profitability index")
+def _op_capbudget(p: Mapping[str, Any]) -> Any:
+    return evaluate_project(p["cash_flows"], _p_float(p, "discount_rate"))
+
+
+@operation("valuation.lbo", "valuation", required=("entry_ebitda", "entry_multiple", "exit_multiple", "holding_years", "ebitda_growth"),
+           optional=("senior_debt_multiple", "subordinated_debt_multiple", "senior_rate", "subordinated_rate", "tax_rate"),
+           description="Leveraged buyout returns and value creation bridge")
+def _op_lbo(p: Mapping[str, Any]) -> Any:
+    return lbo_model(LBOAssumptions(**{k: p[k] for k in p}))
+
+
+@operation("valuation.bond", "valuation", required=("face", "coupon_rate", "years"), optional=("price", "ytm", "frequency"),
+           description="Bond price or yield with duration, convexity and DV01")
+def _op_bond(p: Mapping[str, Any]) -> Any:
+    return analyze_bond(_p_float(p, "face"), _p_float(p, "coupon_rate"), _p_float(p, "years"),
+                        price=p.get("price"), ytm=p.get("ytm"), frequency=_p_int(p, "frequency", 2, 1, 12))
+
+
+@operation("valuation.option", "valuation", required=("spot", "strike", "t", "rate", "vol"),
+           optional=("option_type", "dividend", "american", "steps"), description="Option price and Greeks")
+def _op_option(p: Mapping[str, Any]) -> Any:
+    kind = p.get("option_type", "call")
+    greeks = black_scholes_greeks(_p_float(p, "spot"), _p_float(p, "strike"), _p_float(p, "t"), _p_float(p, "rate"),
+                                  _p_float(p, "vol"), kind, _p_float(p, "dividend", 0.0))
+    out: dict[str, Any] = {"black_scholes": greeks}
+    if p.get("american"):
+        out["american_binomial"] = binomial_tree_price(_p_float(p, "spot"), _p_float(p, "strike"), _p_float(p, "t"),
+                                                       _p_float(p, "rate"), _p_float(p, "vol"), _p_int(p, "steps", 300, 10, 5000),
+                                                       kind, american=True, dividend=_p_float(p, "dividend", 0.0))
+    return out
+
+
+@operation("valuation.implied_volatility", "valuation", required=("price", "spot", "strike", "t", "rate"),
+           optional=("option_type", "dividend"), description="Implied volatility from an option price")
+def _op_iv(p: Mapping[str, Any]) -> Any:
+    return {"implied_volatility": implied_volatility(_p_float(p, "price"), _p_float(p, "spot"), _p_float(p, "strike"),
+                                                     _p_float(p, "t"), _p_float(p, "rate"), p.get("option_type", "call"),
+                                                     _p_float(p, "dividend", 0.0))}
+
+
+@operation("valuation.option_strategy", "valuation", required=("strategy", "spot", "expiry", "vol"), optional=("rate", "width"),
+           description="Payoff, Greeks and probability of profit of an option strategy")
+def _op_option_strategy(p: Mapping[str, Any]) -> Any:
+    legs = strategy_legs(str(p["strategy"]), _p_float(p, "spot"), _p_float(p, "expiry"), _p_float(p, "vol"), _p_float(p, "width", 0.05))
+    return analyze_option_strategy(legs, _p_float(p, "spot"), _p_float(p, "rate", 0.04))
