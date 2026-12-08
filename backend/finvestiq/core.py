@@ -14781,3 +14781,175 @@ def z_spread(price: float, cash_flows: ArrayLike, times: ArrayLike, zero_rates: 
     ensure_same_length(cf, t, z, names=["cash_flows", "times", "zero_rates"])
     func = lambda s: float(np.sum(cf * np.exp(-(z + s) * t))) - price  # noqa: E731
     return float(sopt.brentq(func, -0.5, 2.0))
+
+
+# =============================================================================
+# SECTION 74. INTEREST RATE DERIVATIVES
+# =============================================================================
+
+
+@dataclass
+class DiscountCurve:
+    """Zero curve with log-linear interpolation of discount factors."""
+
+    times: list[float]
+    zero_rates: list[float]  # continuously compounded
+
+    def __post_init__(self) -> None:
+        require(len(self.times) == len(self.zero_rates) and len(self.times) >= 1, "times and rates must align")
+        require(all(t > 0 for t in self.times), "curve times must be positive")
+        order = np.argsort(self.times)
+        self.times = [float(self.times[i]) for i in order]
+        self.zero_rates = [float(self.zero_rates[i]) for i in order]
+
+    def discount(self, t: float) -> float:
+        if t <= 0:
+            return 1.0
+        log_dfs = [-r * tt for r, tt in zip(self.zero_rates, self.times)]
+        if t <= self.times[0]:
+            return math.exp(-self.zero_rates[0] * t)
+        if t >= self.times[-1]:
+            return math.exp(-self.zero_rates[-1] * t)
+        return math.exp(linear_interpolate(t, self.times, log_dfs))
+
+    def zero(self, t: float) -> float:
+        return -math.log(self.discount(t)) / t if t > 0 else self.zero_rates[0]
+
+    def forward(self, t1: float, t2: float) -> float:
+        """Simple (money-market) forward rate between t1 and t2."""
+        require(t2 > t1 >= 0, "t2 must exceed t1")
+        return (self.discount(t1) / self.discount(t2) - 1) / (t2 - t1)
+
+    def shifted(self, bp: float) -> "DiscountCurve":
+        return DiscountCurve(list(self.times), [r + bp / 1e4 for r in self.zero_rates])
+
+    @classmethod
+    def flat(cls, rate: float, max_t: float = 50.0) -> "DiscountCurve":
+        return cls([0.25, 1.0, 5.0, 10.0, max_t], [rate] * 5)
+
+
+def fra_rate(curve: DiscountCurve, start: float, end: float) -> float:
+    """Fair forward rate agreement rate."""
+    return curve.forward(start, end)
+
+
+def fra_value(curve: DiscountCurve, notional: float, contract_rate: float, start: float, end: float,
+              pay_fixed: bool = True) -> float:
+    """Mark-to-market of a FRA (pay fixed receives floating)."""
+    tau = end - start
+    fwd = curve.forward(start, end)
+    sign = 1 if pay_fixed else -1
+    return sign * notional * (fwd - contract_rate) * tau * curve.discount(end)
+
+
+def swap_schedule(maturity: float, frequency: int) -> np.ndarray:
+    ensure_positive(maturity, "maturity")
+    n = int(round(maturity * frequency))
+    require(n >= 1, "swap must have at least one period")
+    return np.arange(1, n + 1) / frequency
+
+
+def par_swap_rate(curve: DiscountCurve, maturity: float, frequency: int = 2, start: float = 0.0) -> float:
+    """Par fixed rate of a (forward starting) vanilla interest rate swap."""
+    times = start + swap_schedule(maturity, frequency)
+    annuity = sum(curve.discount(t) / frequency for t in times)
+    return (curve.discount(start) - curve.discount(times[-1])) / annuity
+
+
+def swap_value(curve: DiscountCurve, notional: float, fixed_rate: float, maturity: float, frequency: int = 2,
+               pay_fixed: bool = True) -> dict[str, float]:
+    """Value, PV01 and par rate of a payer (or receiver) swap starting today."""
+    times = swap_schedule(maturity, frequency)
+    annuity = sum(curve.discount(t) / frequency for t in times)
+    fixed_leg = notional * fixed_rate * annuity
+    float_leg = notional * (1 - curve.discount(times[-1]))
+    value = (float_leg - fixed_leg) if pay_fixed else (fixed_leg - float_leg)
+    up = curve.shifted(1.0)
+    annuity_up = sum(up.discount(t) / frequency for t in times)
+    value_up_float = notional * (1 - up.discount(times[-1]))
+    value_up = (value_up_float - notional * fixed_rate * annuity_up) * (1 if pay_fixed else -1)
+    return {"value": value, "fixed_leg_pv": fixed_leg, "floating_leg_pv": float_leg,
+            "par_rate": (1 - curve.discount(times[-1])) / annuity, "pv01": value_up - value,
+            "annuity": annuity * notional}
+
+
+def bootstrap_swap_curve(swap_rates: Mapping[float, float], frequency: int = 1) -> DiscountCurve:
+    """Bootstrap a discount curve from par swap rates on a regular grid."""
+    maturities = sorted(swap_rates)
+    dfs: dict[float, float] = {}
+    step = 1.0 / frequency
+    for i, m in enumerate(maturities):
+        require(abs(m - step * (i + 1)) < 1e-9, "swap maturities must form a regular grid from one period")
+        s = swap_rates[m]
+        annuity_prev = sum(dfs[t] * step for t in maturities[:i])
+        dfs[m] = (1 - s * annuity_prev) / (1 + s * step)
+    return DiscountCurve(list(dfs), [-math.log(d) / t for t, d in dfs.items()])
+
+
+def black_caplet(curve: DiscountCurve, notional: float, strike: float, start: float, end: float, vol: float,
+                 is_cap: bool = True) -> float:
+    """Black-76 caplet (or floorlet) price."""
+    tau = end - start
+    f = curve.forward(start, end)
+    df = curve.discount(end)
+    if start <= 0:
+        intrinsic = max(f - strike, 0) if is_cap else max(strike - f, 0)
+        return notional * tau * df * intrinsic
+    sd = vol * math.sqrt(start)
+    d1 = (math.log(f / strike) + 0.5 * sd**2) / sd
+    d2 = d1 - sd
+    if is_cap:
+        return notional * tau * df * (f * sstats.norm.cdf(d1) - strike * sstats.norm.cdf(d2))
+    return notional * tau * df * (strike * sstats.norm.cdf(-d2) - f * sstats.norm.cdf(-d1))
+
+
+def cap_floor_price(curve: DiscountCurve, notional: float, strike: float, maturity: float, vol: float,
+                    frequency: int = 4, is_cap: bool = True) -> dict[str, Any]:
+    """Cap or floor as a strip of caplets (first fixing excluded)."""
+    times = swap_schedule(maturity, frequency)
+    starts = np.concatenate([[0.0], times[:-1]])
+    lets = [black_caplet(curve, notional, strike, s, e, vol, is_cap) for s, e in zip(starts[1:], times[1:])]
+    return {"price": float(sum(lets)), "caplets": lets, "type": "cap" if is_cap else "floor"}
+
+
+def black_swaption(curve: DiscountCurve, notional: float, strike: float, expiry: float, tenor: float, vol: float,
+                   frequency: int = 2, payer: bool = True) -> dict[str, float]:
+    """European swaption price under Black-76 on the forward swap rate."""
+    ensure_positive(expiry, "expiry")
+    times = expiry + swap_schedule(tenor, frequency)
+    annuity = sum(curve.discount(t) / frequency for t in times)
+    fwd = (curve.discount(expiry) - curve.discount(times[-1])) / annuity
+    sd = vol * math.sqrt(expiry)
+    d1 = (math.log(fwd / strike) + 0.5 * sd**2) / sd
+    d2 = d1 - sd
+    if payer:
+        price = notional * annuity * (fwd * sstats.norm.cdf(d1) - strike * sstats.norm.cdf(d2))
+    else:
+        price = notional * annuity * (strike * sstats.norm.cdf(-d2) - fwd * sstats.norm.cdf(-d1))
+    return {"price": float(price), "forward_swap_rate": fwd, "annuity": annuity * notional}
+
+
+def futures_fair_value(spot: float, rate: float, dividend_yield: float, years: float) -> float:
+    """Equity index futures fair value under continuous carry."""
+    return spot * math.exp((rate - dividend_yield) * years)
+
+
+def convexity_adjustment(futures_rate: float, sigma: float, t1: float, t2: float) -> float:
+    """Ho-Lee style convexity adjustment: forward = futures - 0.5 sigma^2 t1 t2."""
+    return futures_rate - 0.5 * sigma**2 * t1 * t2
+
+
+def swap_curve_risk(curve: DiscountCurve, notional: float, fixed_rate: float, maturity: float,
+                    buckets: Sequence[float] = (1, 2, 5, 10, 30), frequency: int = 2) -> dict[float, float]:
+    """Bucketed DV01 of a payer swap by bumping each curve node by 1bp."""
+    base = swap_value(curve, notional, fixed_rate, maturity, frequency)["value"]
+    out: dict[float, float] = {}
+    for b in buckets:
+        times = list(curve.times)
+        rates = list(curve.zero_rates)
+        if b not in times:
+            rates.append(curve.zero(b))
+            times.append(float(b))
+        bumped = DiscountCurve(times, [r + (1e-4 if t == b else 0.0) for t, r in zip(times, rates)])
+        out[float(b)] = swap_value(bumped, notional, fixed_rate, maturity, frequency)["value"] - base
+    return out
