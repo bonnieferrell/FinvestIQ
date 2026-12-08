@@ -3553,3 +3553,189 @@ def accretion_dilution(
             / (1 - tax_rate),
         ),
     }
+
+
+# =============================================================================
+# SECTION 15. FREE CASH FLOW MODELLING
+# =============================================================================
+
+
+@dataclass
+class OperatingModelDrivers(ResultBase):
+    """Per-year drivers for a three-statement style operating model."""
+
+    revenue_growth: list[float]
+    gross_margin: list[float]
+    opex_pct_revenue: list[float]
+    da_pct_ppe: float = 0.10
+    capex_pct_revenue: float = 0.05
+    tax_rate: float = 0.25
+    dso: float = 45.0
+    dio: float = 60.0
+    dpo: float = 40.0
+    interest_rate_on_debt: float = 0.05
+    interest_rate_on_cash: float = 0.02
+    mandatory_debt_repayment: float = 0.0
+    payout_ratio: float = 0.0
+    minimum_cash: float = 0.0
+
+    def horizon(self) -> int:
+        lengths = {len(self.revenue_growth), len(self.gross_margin), len(self.opex_pct_revenue)}
+        require(len(lengths) == 1, "driver lists must share the same length")
+        return len(self.revenue_growth)
+
+
+@dataclass
+class ModelYear(ResultBase):
+    year: int
+    revenue: float
+    gross_profit: float
+    opex: float
+    depreciation: float
+    ebit: float
+    interest_expense: float
+    interest_income: float
+    pretax_income: float
+    taxes: float
+    net_income: float
+    receivables: float
+    inventory: float
+    payables: float
+    net_working_capital: float
+    change_in_nwc: float
+    capex: float
+    ppe: float
+    cfo: float
+    fcf: float
+    dividends: float
+    debt: float
+    cash: float
+    equity: float
+    revolver_draw: float
+
+
+def build_operating_model(
+    drivers: OperatingModelDrivers,
+    *,
+    base_revenue: float,
+    base_ppe: float,
+    base_debt: float,
+    base_cash: float,
+    base_equity: float,
+    base_nwc: Optional[float] = None,
+) -> list[ModelYear]:
+    """Integrated income statement, balance sheet and cash flow projection.
+
+    Interest is computed on opening balances to avoid circularity.  When cash
+    would drop below ``minimum_cash`` a revolver is drawn; surplus cash first
+    repays the revolver.
+    """
+    n = drivers.horizon()
+    revenue = base_revenue
+    ppe = base_ppe
+    debt = base_debt
+    cash = base_cash
+    equity = base_equity
+    revolver = 0.0
+    prev_nwc = base_nwc if base_nwc is not None else base_revenue * (drivers.dso + drivers.dio - drivers.dpo) / 365.0
+    rows: list[ModelYear] = []
+    for t in range(n):
+        revenue *= 1 + drivers.revenue_growth[t]
+        gross = revenue * drivers.gross_margin[t]
+        cogs = revenue - gross
+        opex = revenue * drivers.opex_pct_revenue[t]
+        dep = ppe * drivers.da_pct_ppe
+        ebit = gross - opex - dep
+        interest_exp = (debt + revolver) * drivers.interest_rate_on_debt
+        interest_inc = cash * drivers.interest_rate_on_cash
+        pretax = ebit - interest_exp + interest_inc
+        taxes = max(pretax, 0.0) * drivers.tax_rate
+        ni = pretax - taxes
+        receivables = revenue * drivers.dso / 365.0
+        inventory = cogs * drivers.dio / 365.0
+        payables = cogs * drivers.dpo / 365.0
+        nwc = receivables + inventory - payables
+        delta_nwc = nwc - prev_nwc
+        prev_nwc = nwc
+        capex = revenue * drivers.capex_pct_revenue
+        ppe = ppe + capex - dep
+        cfo = ni + dep - delta_nwc
+        fcf = cfo - capex
+        dividends = max(ni, 0.0) * drivers.payout_ratio
+        repayment = min(drivers.mandatory_debt_repayment, debt)
+        debt -= repayment
+        cash = cash + fcf - dividends - repayment
+        draw = 0.0
+        if cash < drivers.minimum_cash:
+            draw = drivers.minimum_cash - cash
+            revolver += draw
+            cash = drivers.minimum_cash
+        elif revolver > 0:
+            paydown = min(revolver, cash - drivers.minimum_cash)
+            revolver -= paydown
+            cash -= paydown
+            draw = -paydown
+        equity = equity + ni - dividends
+        rows.append(
+            ModelYear(
+                year=t + 1, revenue=revenue, gross_profit=gross, opex=opex, depreciation=dep,
+                ebit=ebit, interest_expense=interest_exp, interest_income=interest_inc,
+                pretax_income=pretax, taxes=taxes, net_income=ni, receivables=receivables,
+                inventory=inventory, payables=payables, net_working_capital=nwc,
+                change_in_nwc=delta_nwc, capex=capex, ppe=ppe, cfo=cfo, fcf=fcf,
+                dividends=dividends, debt=debt + revolver, cash=cash, equity=equity,
+                revolver_draw=draw,
+            )
+        )
+    return rows
+
+
+def model_to_frame(rows: Sequence[ModelYear]) -> pd.DataFrame:
+    """Convert model years into a DataFrame indexed by year."""
+    return pd.DataFrame([r.to_dict() for r in rows]).set_index("year")
+
+
+def fcf_margin_path(start_margin: float, target_margin: float, years: int, *, curve: str = "linear") -> list[float]:
+    """Margin glide path from current to target level."""
+    ensure_int(years, "years", minimum=1)
+    if curve == "linear":
+        return [start_margin + (target_margin - start_margin) * (t / years) for t in range(1, years + 1)]
+    if curve == "exponential":
+        k = 3.0 / years
+        return [target_margin + (start_margin - target_margin) * math.exp(-k * t) for t in range(1, years + 1)]
+    raise ValidationError(f"unknown curve '{curve}'")
+
+
+def growth_fade(initial: float, terminal: float, years: int) -> list[float]:
+    """Linearly fade growth from ``initial`` to ``terminal`` over ``years``."""
+    ensure_int(years, "years", minimum=1)
+    if years == 1:
+        return [terminal]
+    return [initial + (terminal - initial) * t / (years - 1) for t in range(years)]
+
+
+def reinvestment_rate_growth(roic: float, reinvestment_rate: float) -> float:
+    """Fundamental growth: g = ROIC x reinvestment rate."""
+    return roic * reinvestment_rate
+
+
+def value_driver_formula(nopat: float, growth: float, roic: float, wacc_rate: float) -> float:
+    """McKinsey value driver formula: NOPAT(1 - g/ROIC) / (WACC - g)."""
+    require(wacc_rate > growth, "WACC must exceed growth")
+    require(roic != 0, "ROIC cannot be zero")
+    return nopat * (1 + growth) * (1 - growth / roic) / (wacc_rate - growth)
+
+
+def fcf_volatility_profile(fcf_history: ArrayLike) -> dict[str, float]:
+    """Stability statistics for a free cash flow history."""
+    arr = as_array(fcf_history, "fcf_history", min_length=3)
+    mean = float(arr.mean())
+    return {
+        "mean": mean,
+        "std": float(arr.std(ddof=1)),
+        "coefficient_of_variation": safe_divide(float(arr.std(ddof=1)), abs(mean)),
+        "positive_years_pct": float((arr > 0).mean()),
+        "trend_slope": float(np.polyfit(np.arange(len(arr)), arr, 1)[0]),
+        "min": float(arr.min()),
+        "max": float(arr.max()),
+    }
