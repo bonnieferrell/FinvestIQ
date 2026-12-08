@@ -8400,3 +8400,149 @@ def compare_construction_methods(expected_returns: ArrayLike, cov: Any, *, names
                      "sharpe_ratio": r.sharpe_ratio, "max_weight": float(w.max()),
                      "effective_n": float(1 / np.sum(w**2)), "weights": r.weights})
     return rows
+
+
+# =============================================================================
+# SECTION 38. BLACK-LITTERMAN
+# =============================================================================
+
+
+@dataclass
+class InvestorView(ResultBase):
+    """An absolute or relative view.
+
+    Absolute: ``{"AAPL": 1}`` with ``expected_return`` 0.10 means AAPL returns 10%.
+    Relative: ``{"AAPL": 1, "MSFT": -1}`` with 0.02 means AAPL beats MSFT by 2%.
+    ``confidence`` in (0, 1] drives the view variance via Idzorek's method.
+    """
+
+    assets: dict[str, float]
+    expected_return: float
+    confidence: float = 0.5
+    label: str = ""
+
+
+def implied_equilibrium_returns(cov: Any, market_weights: ArrayLike, risk_aversion: float = 2.5,
+                                risk_free: float = 0.0) -> np.ndarray:
+    """Reverse optimisation: Pi = delta * Sigma * w_mkt (+ rf for total returns)."""
+    c = as_matrix(cov, "cov", square=True)
+    w = as_array(market_weights, "market_weights")
+    require(len(w) == c.shape[0], "market weights must match covariance")
+    return risk_aversion * c @ w + risk_free
+
+
+def market_implied_risk_aversion(market_return: float, market_variance: float, risk_free: float) -> float:
+    """delta = (E[R_m] - rf) / sigma_m^2."""
+    ensure_positive(market_variance, "market_variance")
+    return (market_return - risk_free) / market_variance
+
+
+def _views_to_matrices(views: Sequence[InvestorView], names: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+    index = {n: i for i, n in enumerate(names)}
+    p = np.zeros((len(views), len(names)))
+    q = np.zeros(len(views))
+    for k, view in enumerate(views):
+        for asset, coef in view.assets.items():
+            require(asset in index, f"view references unknown asset '{asset}'")
+            p[k, index[asset]] = coef
+        q[k] = view.expected_return
+    return p, q
+
+
+@dataclass
+class BlackLittermanResult(ResultBase):
+    prior_returns: dict[str, float]
+    posterior_returns: dict[str, float]
+    posterior_covariance: list[list[float]]
+    weights: dict[str, float]
+    view_impact: dict[str, float]
+    tau: float
+
+
+def black_litterman(
+    cov: Any,
+    market_weights: ArrayLike,
+    views: Sequence[InvestorView],
+    *,
+    names: Sequence[str],
+    risk_aversion: float = 2.5,
+    tau: float = 0.05,
+    risk_free: float = 0.0,
+    omega_method: str = "idzorek",
+) -> BlackLittermanResult:
+    """Black-Litterman posterior returns and unconstrained optimal weights.
+
+    ``omega_method`` is ``proportional`` (He-Litterman: diag(P tau Sigma P'))
+    or ``idzorek`` (confidence-scaled view variances).
+    """
+    c = as_matrix(cov, "cov", square=True)
+    w_mkt = as_array(market_weights, "market_weights")
+    require(len(names) == c.shape[0], "names must match covariance")
+    pi = implied_equilibrium_returns(c, w_mkt, risk_aversion)
+    if not views:
+        post = pi
+        post_cov = c
+    else:
+        p, q = _views_to_matrices(views, names)
+        tau_sigma = tau * c
+        base_var = np.diag(p @ tau_sigma @ p.T)
+        if omega_method == "proportional":
+            omega = np.diag(base_var)
+        elif omega_method == "idzorek":
+            conf = np.array([clamp(v.confidence, 1e-6, 1.0) for v in views])
+            # alpha = (1 - c) / c maps 100% confidence to zero view variance.
+            alpha = (1 - conf) / conf
+            omega = np.diag(np.maximum(alpha * base_var, 1e-12))
+        else:
+            raise ValidationError(f"unknown omega method '{omega_method}'")
+        middle = np.linalg.inv(p @ tau_sigma @ p.T + omega)
+        post = pi + tau_sigma @ p.T @ middle @ (q - p @ pi)
+        m_cov = tau_sigma - tau_sigma @ p.T @ middle @ p @ tau_sigma
+        post_cov = c + m_cov
+    weights = np.linalg.solve(risk_aversion * post_cov, post)
+    impact = {n: float(post[i] - pi[i]) for i, n in enumerate(names)}
+    return BlackLittermanResult(
+        prior_returns={n: float(pi[i] + risk_free) for i, n in enumerate(names)},
+        posterior_returns={n: float(post[i] + risk_free) for i, n in enumerate(names)},
+        posterior_covariance=post_cov.tolist(),
+        weights={n: float(weights[i]) for i, n in enumerate(names)},
+        view_impact=impact,
+        tau=tau,
+    )
+
+
+def black_litterman_optimize(
+    cov: Any,
+    market_weights: ArrayLike,
+    views: Sequence[InvestorView],
+    *,
+    names: Sequence[str],
+    risk_aversion: float = 2.5,
+    tau: float = 0.05,
+    risk_free: float = DEFAULT_RISK_FREE_RATE,
+    constraints: Optional[OptimizationConstraints] = None,
+) -> dict[str, Any]:
+    """Black-Litterman posterior fed into a constrained mean-variance optimiser."""
+    bl = black_litterman(cov, market_weights, views, names=names, risk_aversion=risk_aversion, tau=tau,
+                         risk_free=risk_free)
+    mu_post = np.array([bl.posterior_returns[n] for n in names])
+    opt = mean_variance_optimize(mu_post, np.asarray(bl.posterior_covariance), names=names,
+                                 risk_aversion=risk_aversion, constraints=constraints, risk_free=risk_free)
+    return {"black_litterman": bl, "optimized": opt}
+
+
+def view_consistency_check(cov: Any, market_weights: ArrayLike, views: Sequence[InvestorView], *,
+                           names: Sequence[str], risk_aversion: float = 2.5, tau: float = 0.05) -> list[dict[str, Any]]:
+    """Mahalanobis-style check of how far each view departs from equilibrium."""
+    c = as_matrix(cov, "cov", square=True)
+    pi = implied_equilibrium_returns(c, market_weights, risk_aversion)
+    p, q = _views_to_matrices(views, names)
+    out = []
+    for k, view in enumerate(views):
+        implied = float(p[k] @ pi)
+        sd = math.sqrt(float(p[k] @ (tau * c) @ p[k]))
+        z = (q[k] - implied) / sd if sd > 0 else float("nan")
+        out.append({"view": view.label or str(view.assets), "view_return": float(q[k]),
+                    "equilibrium_return": implied, "z_score": z,
+                    "assessment": "aggressive" if abs(z) > 2 else "moderate" if abs(z) > 1 else "consistent"})
+    return out
