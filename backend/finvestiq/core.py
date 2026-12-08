@@ -16702,3 +16702,407 @@ def fx_translation_pnl(local_value_start: float, local_value_end: float, fx_star
     local = (local_value_end - local_value_start) * fx_start
     fx_effect = local_value_end * (fx_end - fx_start)
     return {"total_pnl": base_end - base_start, "local_pnl": local, "fx_pnl": fx_effect}
+
+
+# =============================================================================
+# SECTION 88. WATCHLISTS AND ALERT RULES
+# =============================================================================
+
+
+class AlertOperator(str, enum.Enum):
+    GT = ">"
+    GE = ">="
+    LT = "<"
+    LE = "<="
+    CROSSES_ABOVE = "crosses_above"
+    CROSSES_BELOW = "crosses_below"
+    PCT_CHANGE_ABOVE = "pct_change_above"
+    PCT_CHANGE_BELOW = "pct_change_below"
+
+
+ALERT_METRICS = ("price", "change_1d", "rsi_14", "volatility_30d", "volume_ratio", "distance_from_high",
+                 "sma_50", "sma_200", "drawdown")
+
+
+@dataclass
+class AlertRule(ResultBase):
+    rule_id: str
+    owner_id: str
+    symbol: str
+    metric: str
+    operator: AlertOperator
+    threshold: float
+    reference_metric: Optional[str] = None
+    cooldown_minutes: int = 240
+    active: bool = True
+    note: str = ""
+    last_triggered: Optional[str] = None
+
+    def describe(self) -> str:
+        target = self.reference_metric or f"{self.threshold:g}"
+        return f"{self.symbol} {self.metric.replace('_', ' ')} {AlertOperator(self.operator).value.replace('_', ' ')} {target}"
+
+
+def metric_snapshot(ohlcv: pd.DataFrame) -> dict[str, list[float]]:
+    """Last two values of every alertable metric (for crossing detection)."""
+    f = ohlc_frame(ohlcv)
+    c = f["close"].to_numpy(float)
+    require(len(c) >= 30, "at least 30 bars are needed to evaluate alerts")
+    r = simple_returns(c)
+    vol = rolling_volatility(r, 21)
+    rel = relative_volume(f["volume"].to_numpy(float)) if f["volume"].sum() > 0 else np.full(len(c), np.nan)
+    hi = pd.Series(c).rolling(252, min_periods=1).max().to_numpy()
+    s50, s200 = sma(c, min(50, len(c))), sma(c, min(200, len(c)))
+    rs = rsi(c)
+    dd = c / np.maximum.accumulate(c) - 1
+
+    def last2(arr: np.ndarray) -> list[float]:
+        return [float(arr[-2]), float(arr[-1])]
+
+    chg = np.concatenate([[np.nan], r])
+    return {"price": last2(c), "change_1d": last2(chg), "rsi_14": last2(rs), "volatility_30d": last2(np.concatenate([[np.nan], vol])),
+            "volume_ratio": last2(rel), "distance_from_high": last2(c / hi - 1), "sma_50": last2(s50), "sma_200": last2(s200),
+            "drawdown": last2(dd)}
+
+
+def evaluate_rule(rule: AlertRule, snapshot: Mapping[str, list[float]]) -> tuple[bool, float]:
+    """Return (triggered, current value) for a rule against a metric snapshot."""
+    require(rule.metric in snapshot, f"unknown alert metric '{rule.metric}'")
+    prev, curr = snapshot[rule.metric]
+    if rule.reference_metric:
+        require(rule.reference_metric in snapshot, f"unknown reference metric '{rule.reference_metric}'")
+        ref_prev, ref_curr = snapshot[rule.reference_metric]
+    else:
+        ref_prev = ref_curr = rule.threshold
+    op = AlertOperator(rule.operator)
+    if not math.isfinite(curr):
+        return False, curr
+    checks = {
+        AlertOperator.GT: lambda: curr > ref_curr,
+        AlertOperator.GE: lambda: curr >= ref_curr,
+        AlertOperator.LT: lambda: curr < ref_curr,
+        AlertOperator.LE: lambda: curr <= ref_curr,
+        AlertOperator.CROSSES_ABOVE: lambda: math.isfinite(prev) and prev <= ref_prev and curr > ref_curr,
+        AlertOperator.CROSSES_BELOW: lambda: math.isfinite(prev) and prev >= ref_prev and curr < ref_curr,
+        AlertOperator.PCT_CHANGE_ABOVE: lambda: math.isfinite(prev) and prev != 0 and curr / prev - 1 > rule.threshold,
+        AlertOperator.PCT_CHANGE_BELOW: lambda: math.isfinite(prev) and prev != 0 and curr / prev - 1 < rule.threshold,
+    }
+    return bool(checks[op]()), curr
+
+
+class AlertEngine:
+    """Stores user alert rules and evaluates them against market data."""
+
+    def __init__(self, provider: Optional[MarketDataProvider] = None,
+                 notifier: Optional[NotificationService] = None) -> None:
+        self.provider = provider or get_market_data_provider()
+        self.notifier = notifier
+        self._rules: dict[str, AlertRule] = {}
+
+    def add_rule(self, owner_id: str, symbol: str, metric: str, operator: Union[AlertOperator, str], threshold: float = 0.0,
+                 *, reference_metric: Optional[str] = None, note: str = "", cooldown_minutes: int = 240) -> AlertRule:
+        require(metric in ALERT_METRICS, f"unknown metric '{metric}'", allowed=list(ALERT_METRICS))
+        if reference_metric is not None:
+            require(reference_metric in ALERT_METRICS, f"unknown reference metric '{reference_metric}'")
+        owner_rules = [r for r in self._rules.values() if r.owner_id == owner_id]
+        require(len(owner_rules) < 200, "alert rule limit reached (200 per user)")
+        rule = AlertRule(str(uuid.uuid4()), owner_id, symbol.upper(), metric, AlertOperator(operator), float(threshold),
+                         reference_metric, cooldown_minutes, True, note[:280])
+        self._rules[rule.rule_id] = rule
+        return rule
+
+    def remove_rule(self, rule_id: str, owner_id: str) -> None:
+        rule = self._rules.get(rule_id)
+        if rule is None or rule.owner_id != owner_id:
+            raise NotFoundError("alert rule not found")
+        del self._rules[rule_id]
+
+    def rules(self, owner_id: Optional[str] = None) -> list[AlertRule]:
+        return [r for r in self._rules.values() if owner_id is None or r.owner_id == owner_id]
+
+    def run(self, now: Optional[_dt.datetime] = None) -> list[dict[str, Any]]:
+        ts = now or _dt.datetime.now(_dt.timezone.utc)
+        fired = []
+        snapshots: dict[str, dict[str, list[float]]] = {}
+        for rule in self._rules.values():
+            if not rule.active:
+                continue
+            if rule.last_triggered:
+                last = _dt.datetime.fromisoformat(rule.last_triggered)
+                if ts - last < _dt.timedelta(minutes=rule.cooldown_minutes):
+                    continue
+            if rule.symbol not in snapshots:
+                try:
+                    snapshots[rule.symbol] = metric_snapshot(self.provider.get_history(rule.symbol))
+                except (NotFoundError, InsufficientDataError, ValidationError) as exc:
+                    logger.debug("alert data unavailable for %s: %s", rule.symbol, exc)
+                    continue
+            triggered, value = evaluate_rule(rule, snapshots[rule.symbol])
+            if triggered:
+                rule.last_triggered = ts.isoformat()
+                event = {"rule_id": rule.rule_id, "owner_id": rule.owner_id, "symbol": rule.symbol,
+                         "description": rule.describe(), "value": value, "triggered_at": rule.last_triggered}
+                fired.append(event)
+                if self.notifier:
+                    self.notifier.notify(rule.owner_id, f"Alert: {rule.symbol}", f"{rule.describe()} (now {value:,.4g})",
+                                         category="alerts", priority=NotificationPriority.HIGH, data=event)
+        return fired
+
+
+@dataclass
+class Watchlist(ResultBase):
+    watchlist_id: str
+    owner_id: str
+    name: str
+    symbols: list[str]
+    created_at: str
+
+    def add(self, symbol: str) -> None:
+        s = symbol.upper()
+        require(re.fullmatch(r"[A-Z0-9.\-^=]{1,15}", s) is not None, f"invalid symbol '{symbol}'")
+        if s not in self.symbols:
+            require(len(self.symbols) < 500, "watchlist is full (500 symbols)")
+            self.symbols.append(s)
+
+    def remove(self, symbol: str) -> None:
+        self.symbols = [x for x in self.symbols if x != symbol.upper()]
+
+
+def watchlist_overview(watchlist: Watchlist, provider: Optional[MarketDataProvider] = None) -> list[dict[str, Any]]:
+    """Quote, momentum and technical summary for every symbol on a watchlist."""
+    prov = provider or get_market_data_provider()
+    rows = []
+    for sym in watchlist.symbols:
+        try:
+            hist = prov.get_history(sym)
+            snap = analyze_equity(sym, hist)
+            rows.append({"symbol": sym, "price": snap.last_price, "change_1d": snap.change_1d,
+                         "change_1m": snap.change_1m, "rsi_14": snap.rsi_14, "trend": snap.trend,
+                         "volatility_30d": snap.volatility_30d, "signals": snap.signals[:3]})
+        except (NotFoundError, InsufficientDataError, ValidationError) as exc:
+            rows.append({"symbol": sym, "error": str(exc)})
+    return rows
+
+
+# =============================================================================
+# SECTION 89. DATA IMPORT, EXPORT AND SCHEMA VALIDATION
+# =============================================================================
+
+
+@dataclass
+class FieldSpec:
+    name: str
+    kind: type
+    required: bool = True
+    minimum: Optional[float] = None
+    maximum: Optional[float] = None
+    choices: Optional[Sequence[Any]] = None
+    pattern: Optional[str] = None
+
+
+def validate_record(record: Mapping[str, Any], schema: Sequence[FieldSpec]) -> list[str]:
+    """Validate one mapping against a light schema; returns error messages."""
+    errors = []
+    for spec in schema:
+        if spec.name not in record or record[spec.name] in (None, ""):
+            if spec.required:
+                errors.append(f"{spec.name}: required")
+            continue
+        value = record[spec.name]
+        try:
+            if spec.kind is float:
+                value = _coerce_amount(value)
+            elif spec.kind is int:
+                value = int(value)
+            elif spec.kind is str:
+                value = str(value)
+        except (ValueError, ValidationError):
+            errors.append(f"{spec.name}: expected {spec.kind.__name__}")
+            continue
+        if spec.minimum is not None and value < spec.minimum:
+            errors.append(f"{spec.name}: below minimum {spec.minimum}")
+        if spec.maximum is not None and value > spec.maximum:
+            errors.append(f"{spec.name}: above maximum {spec.maximum}")
+        if spec.choices is not None and value not in spec.choices:
+            errors.append(f"{spec.name}: must be one of {list(spec.choices)}")
+        if spec.pattern is not None and not re.fullmatch(spec.pattern, str(value)):
+            errors.append(f"{spec.name}: invalid format")
+    return errors
+
+
+HOLDING_SCHEMA: list[FieldSpec] = [
+    FieldSpec("symbol", str, pattern=r"[A-Za-z0-9.\-^=]{1,15}"),
+    FieldSpec("quantity", float),
+    FieldSpec("price", float, minimum=0.0),
+    FieldSpec("asset_class", str, required=False,
+              choices=("equity", "fixed_income", "commodity", "crypto", "fx", "real_assets", "cash", "credit")),
+    FieldSpec("sector", str, required=False),
+    FieldSpec("country", str, required=False, pattern=r"[A-Za-z]{2,3}"),
+    FieldSpec("currency", str, required=False, pattern=r"[A-Za-z]{3}"),
+    FieldSpec("cost_basis", float, required=False, minimum=0.0),
+]
+
+
+def parse_csv_text(text: str, *, max_rows: int = 100_000) -> list[dict[str, str]]:
+    """Parse CSV text (from an upload) into dict rows with normalised headers."""
+    import csv
+    import io
+
+    require(bool(text and text.strip()), "CSV is empty")
+    reader = csv.DictReader(io.StringIO(text.lstrip("﻿")))
+    require(reader.fieldnames is not None, "CSV has no header row")
+    rows = []
+    for i, row in enumerate(reader):
+        if i >= max_rows:
+            raise ValidationError(f"CSV exceeds {max_rows} rows")
+        rows.append({re.sub(r"\s+", "_", (k or "").strip().lower()): (v or "").strip() for k, v in row.items()})
+    return rows
+
+
+def import_holdings_csv(text: str, portfolio_name: str = "Imported") -> dict[str, Any]:
+    """Build a portfolio from a holdings CSV, reporting row-level errors."""
+    rows = parse_csv_text(text)
+    portfolio = Portfolio(portfolio_name)
+    errors = []
+    for i, row in enumerate(rows, start=2):
+        if row.get("symbol", "").upper() == "CASH":
+            portfolio.cash += _coerce_amount(row.get("quantity") or row.get("value") or 0)
+            continue
+        problems = validate_record(row, HOLDING_SCHEMA)
+        if problems:
+            errors.append({"line": i, "errors": problems})
+            continue
+        portfolio.add(Holding(symbol=row["symbol"].upper(), quantity=_coerce_amount(row["quantity"]),
+                              price=_coerce_amount(row["price"]), asset_class=row.get("asset_class") or "equity",
+                              sector=row.get("sector") or "unclassified", country=(row.get("country") or "US").upper(),
+                              currency=(row.get("currency") or "USD").upper(),
+                              cost_basis=_coerce_amount(row["cost_basis"]) if row.get("cost_basis") else None))
+    return {"portfolio": portfolio, "imported": len(portfolio.holdings), "errors": errors, "rows": len(rows)}
+
+
+def import_statements_csv(text: str, ticker: str, name: str = "") -> CompanyFinancials:
+    """Import statements from a long CSV with columns period, statement, item, value."""
+    rows = parse_csv_text(text)
+    require(bool(rows) and {"period", "statement", "item", "value"} <= set(rows[0]),
+            "CSV must have period, statement, item and value columns")
+    grouped: dict[str, dict[str, dict[str, Any]]] = defaultdict(lambda: {"income": {}, "balance": {}, "cash_flow": {}})
+    prices: dict[str, float] = {}
+    for r in rows:
+        stmt = r["statement"].lower().replace(" ", "_")
+        stmt = {"is": "income", "income_statement": "income", "bs": "balance", "balance_sheet": "balance",
+                "cf": "cash_flow", "cashflow": "cash_flow", "cash_flow_statement": "cash_flow"}.get(stmt, stmt)
+        if stmt == "market" and r["item"].lower() in {"share_price", "price"}:
+            prices[r["period"]] = _coerce_amount(r["value"])
+            continue
+        require(stmt in {"income", "balance", "cash_flow"}, f"unknown statement '{r['statement']}'")
+        grouped[r["period"]][stmt][r["item"]] = r["value"]
+    payload = {"ticker": ticker, "name": name, "periods": [
+        {"period": p, **stmts, "share_price": prices.get(p, 0.0)} for p, stmts in grouped.items()]}
+    return CompanyFinancials.from_dict(payload)
+
+
+def export_holdings_csv(portfolio: Portfolio) -> str:
+    """Export holdings (and cash) as CSV."""
+    rows = [{"symbol": h.symbol, "quantity": h.quantity, "price": h.price, "market_value": h.market_value,
+             "asset_class": h.asset_class, "sector": h.sector, "country": h.country, "currency": h.currency,
+             "cost_basis": h.cost_basis} for h in portfolio.holdings]
+    rows.append({"symbol": "CASH", "quantity": portfolio.cash, "price": 1.0, "market_value": portfolio.cash})
+    return rows_to_csv(rows)
+
+
+def returns_from_csv(text: str, date_column: str = "date") -> pd.DataFrame:
+    """Parse a wide CSV of prices (date + one column per asset) into a returns frame."""
+    rows = parse_csv_text(text)
+    frame = pd.DataFrame(rows)
+    require(date_column in frame.columns, f"missing '{date_column}' column")
+    frame.index = pd.to_datetime(frame.pop(date_column))
+    frame = frame.apply(pd.to_numeric, errors="coerce").sort_index().dropna(how="all")
+    return frame.pct_change().iloc[1:].dropna(how="any")
+
+
+# =============================================================================
+# SECTION 90. COPULAS AND DEPENDENCE
+# =============================================================================
+
+
+def pseudo_observations(data: Any) -> np.ndarray:
+    """Rank-transform each column to (0, 1) uniforms."""
+    x = as_matrix(data, "data", min_rows=5)
+    return np.column_stack([sstats.rankdata(x[:, j]) / (len(x) + 1) for j in range(x.shape[1])])
+
+
+def fit_gaussian_copula(data: Any) -> dict[str, Any]:
+    """Gaussian copula correlation from normal scores."""
+    u = pseudo_observations(data)
+    z = sstats.norm.ppf(u)
+    corr = np.corrcoef(z, rowvar=False)
+    return {"family": "gaussian", "correlation": np.atleast_2d(corr).tolist()}
+
+
+def fit_student_t_copula(data: Any, dof_grid: Sequence[float] = (2.5, 3, 4, 5, 7, 10, 15, 30)) -> dict[str, Any]:
+    """t copula: correlation via Kendall's tau, degrees of freedom by profile likelihood."""
+    x = as_matrix(data, "data", min_rows=20)
+    p = x.shape[1]
+    tau = np.eye(p)
+    for i in range(p):
+        for j in range(i + 1, p):
+            tau[i, j] = tau[j, i] = sstats.kendalltau(x[:, i], x[:, j])[0]
+    rho = nearest_psd(np.sin(np.pi * tau / 2))
+    d = np.sqrt(np.diag(rho))
+    rho = rho / np.outer(d, d)
+    u = pseudo_observations(x)
+    best = (None, -np.inf)
+    inv = np.linalg.inv(rho)
+    logdet = np.linalg.slogdet(rho)[1]
+    for nu in dof_grid:
+        t = sstats.t.ppf(u, nu)
+        quad = np.einsum("ij,jk,ik->i", t, inv, t)
+        ll_joint = (math.lgamma((nu + p) / 2) - math.lgamma(nu / 2) - p / 2 * math.log(nu * math.pi) - 0.5 * logdet
+                    - (nu + p) / 2 * np.log1p(quad / nu))
+        ll_marg = sstats.t.logpdf(t, nu).sum(axis=1)
+        ll = float(np.sum(ll_joint - ll_marg))
+        if ll > best[1]:
+            best = (nu, ll)
+    return {"family": "student_t", "correlation": rho.tolist(), "dof": best[0], "log_likelihood": best[1]}
+
+
+def simulate_copula(params: Mapping[str, Any], n: int, seed: Optional[int] = None) -> np.ndarray:
+    """Draw uniforms from a fitted Gaussian or t copula."""
+    rng = np.random.default_rng(seed)
+    corr = np.asarray(params["correlation"], dtype=float)
+    chol = np.linalg.cholesky(nearest_psd(corr) + 1e-12 * np.eye(len(corr)))
+    z = rng.standard_normal((n, len(corr))) @ chol.T
+    if params["family"] == "gaussian":
+        return sstats.norm.cdf(z)
+    nu = float(params["dof"])
+    w = np.sqrt(nu / rng.chisquare(nu, n))
+    return sstats.t.cdf(z * w[:, None], nu)
+
+
+def tail_dependence(data: Any, quantile: float = 0.05) -> dict[str, float]:
+    """Empirical lower and upper tail dependence coefficients for two series."""
+    u = pseudo_observations(data)
+    require(u.shape[1] == 2, "tail dependence needs exactly two series")
+    lower = float(np.mean((u[:, 0] <= quantile) & (u[:, 1] <= quantile)) / quantile)
+    upper = float(np.mean((u[:, 0] >= 1 - quantile) & (u[:, 1] >= 1 - quantile)) / quantile)
+    return {"lower": lower, "upper": upper, "asymmetry": lower - upper}
+
+
+def t_copula_tail_dependence(rho: float, dof: float) -> float:
+    """Theoretical tail dependence coefficient of a bivariate t copula."""
+    return float(2 * sstats.t.cdf(-math.sqrt((dof + 1) * (1 - rho) / (1 + rho)), dof + 1))
+
+
+def copula_portfolio_var(returns: Any, weights: ArrayLike, *, family: str = "student_t", confidence: float = 0.99,
+                         simulations: int = 20_000, seed: Optional[int] = None) -> dict[str, float]:
+    """Portfolio VaR from a copula with empirical marginals (captures joint tail risk)."""
+    x = as_matrix(returns, "returns", min_rows=50)
+    w = as_array(weights, "weights")
+    require(len(w) == x.shape[1], "weights must match the number of assets")
+    params = fit_student_t_copula(x) if family == "student_t" else fit_gaussian_copula(x)
+    u = simulate_copula(params, simulations, seed)
+    sims = np.column_stack([np.quantile(x[:, j], u[:, j]) for j in range(x.shape[1])])
+    port = sims @ w
+    q = float(np.quantile(port, 1 - confidence))
+    return {"var": -q, "expected_shortfall": -float(port[port <= q].mean()), "family": family,
+            "dof": params.get("dof")}
