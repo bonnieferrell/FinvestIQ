@@ -20692,3 +20692,426 @@ def risk_commentary(report: RiskReport) -> str:
     else:
         lines.append("All monitored risk limits are within tolerance.")
     return " ".join(lines)
+
+
+# =============================================================================
+# SECTION 132. NUMERICAL METHODS
+# =============================================================================
+
+
+def natural_cubic_spline(x: ArrayLike, y: ArrayLike) -> Callable[[ArrayLike], np.ndarray]:
+    """Natural cubic spline interpolant (second derivative zero at the ends)."""
+    xs = as_array(x, "x", min_length=3)
+    ys = as_array(y, "y", min_length=3)
+    ensure_same_length(xs, ys, names=["x", "y"])
+    require(bool(np.all(np.diff(xs) > 0)), "x must be strictly increasing")
+    n = len(xs)
+    h = np.diff(xs)
+    a = np.zeros((n, n))
+    rhs = np.zeros(n)
+    a[0, 0] = a[-1, -1] = 1.0
+    for i in range(1, n - 1):
+        a[i, i - 1] = h[i - 1]
+        a[i, i] = 2 * (h[i - 1] + h[i])
+        a[i, i + 1] = h[i]
+        rhs[i] = 3 * ((ys[i + 1] - ys[i]) / h[i] - (ys[i] - ys[i - 1]) / h[i - 1])
+    c = np.linalg.solve(a, rhs)
+    b = (ys[1:] - ys[:-1]) / h - h * (2 * c[:-1] + c[1:]) / 3
+    d = (c[1:] - c[:-1]) / (3 * h)
+
+    def evaluate(points: ArrayLike) -> np.ndarray:
+        p = np.atleast_1d(np.asarray(points, dtype=float))
+        idx = np.clip(np.searchsorted(xs, p) - 1, 0, n - 2)
+        dx = p - xs[idx]
+        return ys[idx] + b[idx] * dx + c[idx] * dx**2 + d[idx] * dx**3
+
+    return evaluate
+
+
+def simpson_integrate(func: Callable[[float], float], a: float, b: float, n: int = 200) -> float:
+    """Composite Simpson's rule (n is rounded up to an even number)."""
+    n = n + (n % 2)
+    h = (b - a) / n
+    total = func(a) + func(b)
+    for i in range(1, n):
+        total += (4 if i % 2 else 2) * func(a + i * h)
+    return total * h / 3
+
+
+def gauss_legendre_integrate(func: Callable[[np.ndarray], np.ndarray], a: float, b: float, order: int = 32) -> float:
+    """Gauss-Legendre quadrature on [a, b] for vectorised integrands."""
+    nodes, weights = np.polynomial.legendre.leggauss(order)
+    x = 0.5 * (b - a) * nodes + 0.5 * (b + a)
+    return float(0.5 * (b - a) * np.sum(weights * func(x)))
+
+
+def finite_difference_greeks(price_func: Callable[[float, float], float], spot: float, vol: float,
+                             ds: Optional[float] = None, dv: float = 1e-4) -> dict[str, float]:
+    """Central-difference delta, gamma and vega for any pricer f(spot, vol)."""
+    h = ds or spot * 1e-4
+    p0 = price_func(spot, vol)
+    up, down = price_func(spot + h, vol), price_func(spot - h, vol)
+    vup, vdown = price_func(spot, vol + dv), price_func(spot, vol - dv)
+    return {"price": p0, "delta": (up - down) / (2 * h), "gamma": (up - 2 * p0 + down) / h**2, "vega": (vup - vdown) / (2 * dv)}
+
+
+def crank_nicolson_option(spot: float, strike: float, t: float, rate: float, vol: float, *,
+                          option_type: Union[OptionType, str] = OptionType.PUT, american: bool = True,
+                          s_max_multiple: float = 4.0, space_steps: int = 200, time_steps: int = 200,
+                          dividend: float = 0.0) -> float:
+    """Crank-Nicolson finite difference solver of the Black-Scholes PDE (American via projected SOR)."""
+    kind = OptionType(option_type)
+    s_max = spot * s_max_multiple
+    m, n = space_steps, time_steps
+    ds = s_max / m
+    dt = t / n
+    s = np.arange(m + 1) * ds
+    payoff = np.maximum(s - strike, 0) if kind is OptionType.CALL else np.maximum(strike - s, 0)
+    v = payoff.copy()
+    j = np.arange(1, m)
+    alpha = 0.25 * dt * (vol**2 * j**2 - (rate - dividend) * j)
+    beta = -0.5 * dt * (vol**2 * j**2 + rate)
+    gamma = 0.25 * dt * (vol**2 * j**2 + (rate - dividend) * j)
+    a_mat = np.diag(1 - beta) + np.diag(-alpha[1:], -1) + np.diag(-gamma[:-1], 1)
+    b_mat = np.diag(1 + beta) + np.diag(alpha[1:], -1) + np.diag(gamma[:-1], 1)
+    lu = sla.lu_factor(a_mat)
+    for step in range(n):
+        tau = (step + 1) * dt
+        rhs = b_mat @ v[1:m]
+        if kind is OptionType.CALL:
+            upper = s_max - strike * math.exp(-rate * tau)
+            lower = 0.0
+        else:
+            upper = 0.0
+            lower = strike * math.exp(-rate * tau) if not american else strike
+        rhs[0] += alpha[0] * (v[0] + lower)
+        rhs[-1] += gamma[-1] * (v[m] + upper)
+        if american:
+            x = v[1:m].copy()
+            omega = 1.2
+            for _ in range(200):
+                x_old = x.copy()
+                for i in range(len(x)):
+                    # Projected SOR: boundary terms are already folded into rhs.
+                    left = x[i - 1] if i > 0 else 0.0
+                    right = x_old[i + 1] if i < len(x) - 1 else 0.0
+                    if i == 0:
+                        gs = (rhs[i] + gamma[i] * right) / (1 - beta[i])
+                    elif i == len(x) - 1:
+                        gs = (rhs[i] + alpha[i] * left) / (1 - beta[i])
+                    else:
+                        gs = (rhs[i] + alpha[i] * left + gamma[i] * right) / (1 - beta[i])
+                    x[i] = max(payoff[i + 1], x_old[i] + omega * (gs - x_old[i]))
+                if np.max(np.abs(x - x_old)) < 1e-8:
+                    break
+            v[1:m] = x
+        else:
+            v[1:m] = sla.lu_solve(lu, rhs)
+        v[0], v[m] = lower, upper
+    return float(np.interp(spot, s, v))
+
+
+def longstaff_schwartz_american(spot: float, strike: float, t: float, rate: float, vol: float, *,
+                                option_type: Union[OptionType, str] = OptionType.PUT, steps: int = 50,
+                                paths: int = 20_000, seed: Optional[int] = None, degree: int = 3) -> dict[str, float]:
+    """Least-squares Monte Carlo (Longstaff-Schwartz) American option price."""
+    kind = OptionType(option_type)
+    p = simulate_gbm(spot, rate, vol, t, steps, paths, seed=seed, antithetic=True)
+    dt = t / steps
+    payoff = (lambda s: np.maximum(s - strike, 0)) if kind is OptionType.CALL else (lambda s: np.maximum(strike - s, 0))
+    cash = payoff(p[:, -1])
+    for i in range(steps - 1, 0, -1):
+        cash *= math.exp(-rate * dt)
+        exercise = payoff(p[:, i])
+        itm = exercise > 0
+        if itm.sum() > degree + 1:
+            x = p[itm, i] / strike
+            basis = np.vander(x, degree + 1)
+            coef, *_ = np.linalg.lstsq(basis, cash[itm], rcond=None)
+            continuation = basis @ coef
+            ex_now = exercise[itm] > continuation
+            idx = np.where(itm)[0][ex_now]
+            cash[idx] = exercise[itm][ex_now]
+    price = float(np.mean(cash * math.exp(-rate * dt)))
+    european = black_scholes_price(spot, strike, t, rate, vol, kind)
+    return {"price": max(price, float(payoff(np.array([spot]))[0])), "standard_error": float(cash.std(ddof=1) / math.sqrt(paths)),
+            "early_exercise_premium": price - european}
+
+
+# =============================================================================
+# SECTION 133. STRUCTURED PRODUCTS
+# =============================================================================
+
+
+def capital_protected_note(notional: float, protection: float, participation: Optional[float], t: float, rate: float,
+                           vol: float, *, cap: Optional[float] = None, dividend: float = 0.0, issuer_margin: float = 0.01) -> dict[str, float]:
+    """Zero-coupon bond plus call (spread) structure; solves participation when not given."""
+    zcb = notional * protection * math.exp(-rate * t)
+    budget = notional * (1 - issuer_margin) - zcb
+    atm_call = black_scholes_price(1.0, 1.0, t, rate, vol, OptionType.CALL, dividend)
+    if cap is not None:
+        atm_call -= black_scholes_price(1.0, 1.0 + cap, t, rate, vol, OptionType.CALL, dividend)
+    max_participation = budget / (notional * atm_call)
+    part = max_participation if participation is None else participation
+    fair = zcb + part * notional * atm_call
+    return {"zero_coupon_cost": zcb, "option_budget": budget, "participation": part,
+            "max_participation": max_participation, "fair_value": fair, "issuer_margin_value": notional - fair}
+
+
+def reverse_convertible(notional: float, coupon_rate: float, strike_pct: float, t: float, rate: float, vol: float,
+                        dividend: float = 0.0) -> dict[str, float]:
+    """Bond plus short put: fair coupon versus offered coupon."""
+    put = black_scholes_price(1.0, strike_pct, t, rate, vol, OptionType.PUT, dividend) / strike_pct
+    bond = notional * math.exp(-rate * t)
+    coupon_pv = notional * coupon_rate * t * math.exp(-rate * t)
+    fair_coupon = (notional - bond + put * notional) / (notional * t * math.exp(-rate * t))
+    return {"put_value": put * notional, "coupon_pv": coupon_pv, "note_value": bond + coupon_pv - put * notional,
+            "fair_coupon_rate": fair_coupon, "excess_coupon": coupon_rate - fair_coupon}
+
+
+def autocallable_mc(spot: float, t_years: int, rate: float, vol: float, coupon: float, *, autocall_barrier: float = 1.0,
+                    coupon_barrier: float = 0.7, protection_barrier: float = 0.6, observations_per_year: int = 1,
+                    paths: int = 20_000, seed: Optional[int] = None, memory: bool = True) -> dict[str, Any]:
+    """Phoenix autocallable valued by Monte Carlo (notional 1)."""
+    rng = np.random.default_rng(seed)
+    n_obs = t_years * observations_per_year
+    dt = 1 / observations_per_year
+    z = rng.standard_normal((paths, n_obs))
+    levels = np.exp(np.cumsum((rate - 0.5 * vol**2) * dt + vol * math.sqrt(dt) * z, axis=1))
+    pv = np.zeros(paths)
+    alive = np.ones(paths, dtype=bool)
+    missed = np.zeros(paths)
+    call_times = np.full(paths, np.nan)
+    for k in range(n_obs):
+        tk = (k + 1) * dt
+        df = math.exp(-rate * tk)
+        lvl = levels[:, k]
+        pay_coupon = alive & (lvl >= coupon_barrier)
+        coupons = coupon * dt * (1 + (missed if memory else 0))
+        pv += np.where(pay_coupon, coupons * df, 0.0)
+        missed = np.where(pay_coupon, 0, missed + (alive & ~pay_coupon))
+        called = alive & (lvl >= autocall_barrier) & (k < n_obs - 1)
+        pv += np.where(called, df, 0.0)
+        call_times[called] = tk
+        alive &= ~called
+    final = levels[:, -1]
+    df_t = math.exp(-rate * t_years)
+    redemption = np.where(final >= protection_barrier, 1.0, final)
+    pv += np.where(alive, redemption * df_t, 0.0)
+    return {"fair_value": float(pv.mean()), "standard_error": float(pv.std(ddof=1) / math.sqrt(paths)),
+            "probability_autocall": float(np.isfinite(call_times).mean()),
+            "expected_life_years": float(np.nanmean(np.where(np.isfinite(call_times), call_times, t_years))),
+            "probability_capital_loss": float((alive & (final < protection_barrier)).mean())}
+
+
+# =============================================================================
+# SECTION 134. TRANSACTION LEDGER AND P&L
+# =============================================================================
+
+
+class TransactionType(str, enum.Enum):
+    BUY = "buy"
+    SELL = "sell"
+    DIVIDEND = "dividend"
+    DEPOSIT = "deposit"
+    WITHDRAWAL = "withdrawal"
+    FEE = "fee"
+    INTEREST = "interest"
+    SPLIT = "split"
+
+
+@dataclass
+class Transaction(ResultBase):
+    date: str
+    type: TransactionType
+    symbol: Optional[str] = None
+    quantity: float = 0.0
+    price: float = 0.0
+    amount: float = 0.0
+    fees: float = 0.0
+    note: str = ""
+
+
+@dataclass
+class LedgerPosition(ResultBase):
+    symbol: str
+    quantity: float
+    cost_basis_total: float
+    realized_pnl: float
+    dividends: float
+
+    @property
+    def average_cost(self) -> float:
+        return safe_divide(self.cost_basis_total, self.quantity, 0.0)
+
+
+class PortfolioLedger:
+    """Replays transactions to compute positions, cash, realised P&L (FIFO lots) and income."""
+
+    def __init__(self, base_currency: str = "USD") -> None:
+        self.base_currency = base_currency
+        self.transactions: list[Transaction] = []
+
+    def add(self, txn: Transaction) -> None:
+        t = TransactionType(txn.type)
+        parse_date(txn.date)
+        if t in (TransactionType.BUY, TransactionType.SELL):
+            require(bool(txn.symbol) and txn.quantity > 0 and txn.price > 0, "trades need a symbol, positive quantity and price")
+        if t in (TransactionType.DEPOSIT, TransactionType.WITHDRAWAL, TransactionType.FEE, TransactionType.INTEREST):
+            require(txn.amount >= 0, "cash transaction amounts must be non-negative")
+        if t is TransactionType.SPLIT:
+            require(bool(txn.symbol) and txn.quantity > 0, "splits need a symbol and ratio in quantity")
+        self.transactions.append(txn)
+        self.transactions.sort(key=lambda x: x.date)
+
+    def replay(self, as_of: Optional[str] = None) -> dict[str, Any]:
+        cash = 0.0
+        lots: dict[str, deque] = defaultdict(deque)
+        realized: dict[str, float] = defaultdict(float)
+        dividends: dict[str, float] = defaultdict(float)
+        fees_total = 0.0
+        external_flows = 0.0
+        realized_events = []
+        for txn in self.transactions:
+            if as_of and txn.date > as_of:
+                break
+            t = TransactionType(txn.type)
+            if t is TransactionType.DEPOSIT:
+                cash += txn.amount
+                external_flows += txn.amount
+            elif t is TransactionType.WITHDRAWAL:
+                cash -= txn.amount
+                external_flows -= txn.amount
+            elif t is TransactionType.FEE:
+                cash -= txn.amount
+                fees_total += txn.amount
+            elif t is TransactionType.INTEREST:
+                cash += txn.amount
+            elif t is TransactionType.DIVIDEND:
+                cash += txn.amount
+                dividends[txn.symbol or "CASH"] += txn.amount
+            elif t is TransactionType.BUY:
+                cost = txn.quantity * txn.price + txn.fees
+                cash -= cost
+                fees_total += txn.fees
+                lots[txn.symbol].append([txn.quantity, cost / txn.quantity, txn.date])
+            elif t is TransactionType.SELL:
+                held = sum(l[0] for l in lots[txn.symbol])
+                require(txn.quantity <= held + 1e-9, f"cannot sell {txn.quantity} {txn.symbol}; only {held} held")
+                proceeds_per_share = (txn.quantity * txn.price - txn.fees) / txn.quantity
+                cash += txn.quantity * txn.price - txn.fees
+                fees_total += txn.fees
+                remaining = txn.quantity
+                while remaining > 1e-12:
+                    lot = lots[txn.symbol][0]
+                    take = min(lot[0], remaining)
+                    gain = take * (proceeds_per_share - lot[1])
+                    realized[txn.symbol] += gain
+                    days = (parse_date(txn.date) - parse_date(lot[2])).days
+                    realized_events.append({"symbol": txn.symbol, "date": txn.date, "quantity": take, "gain": gain,
+                                            "term": "long" if days > 365 else "short"})
+                    lot[0] -= take
+                    remaining -= take
+                    if lot[0] <= 1e-12:
+                        lots[txn.symbol].popleft()
+            elif t is TransactionType.SPLIT:
+                for lot in lots[txn.symbol]:
+                    lot[0] *= txn.quantity
+                    lot[1] /= txn.quantity
+        positions = {}
+        for sym, ls in lots.items():
+            qty = sum(l[0] for l in ls)
+            if qty > 1e-12 or realized.get(sym):
+                positions[sym] = LedgerPosition(sym, qty, sum(l[0] * l[1] for l in ls), realized.get(sym, 0.0),
+                                                dividends.get(sym, 0.0))
+        return {"cash": cash, "positions": positions, "realized_pnl": float(sum(realized.values())),
+                "dividend_income": float(sum(dividends.values())), "fees": fees_total, "net_contributions": external_flows,
+                "realized_events": realized_events}
+
+    def valuation(self, prices: Mapping[str, float], as_of: Optional[str] = None) -> dict[str, Any]:
+        state = self.replay(as_of)
+        rows = []
+        market_value = 0.0
+        unrealized = 0.0
+        for sym, pos in state["positions"].items():
+            if pos.quantity <= 0:
+                continue
+            price = prices.get(sym)
+            require(price is not None, f"no price for {sym}")
+            mv = pos.quantity * price
+            market_value += mv
+            upl = mv - pos.cost_basis_total
+            unrealized += upl
+            rows.append({"symbol": sym, "quantity": pos.quantity, "average_cost": pos.average_cost, "price": price,
+                         "market_value": mv, "unrealized_pnl": upl, "realized_pnl": pos.realized_pnl,
+                         "dividends": pos.dividends})
+        nav = market_value + state["cash"]
+        total_pnl = nav - state["net_contributions"]
+        return {"nav": nav, "cash": state["cash"], "market_value": market_value, "unrealized_pnl": unrealized,
+                "realized_pnl": state["realized_pnl"], "dividend_income": state["dividend_income"], "fees": state["fees"],
+                "total_pnl": total_pnl, "positions": rows,
+                "pnl_check": total_pnl - (unrealized + state["realized_pnl"] + state["dividend_income"] - state["fees"]
+                                          + sum(t.amount for t in self.transactions if TransactionType(t.type) is TransactionType.INTEREST
+                                                and (as_of is None or t.date <= as_of))
+                                          + sum(t.fees for t in self.transactions if TransactionType(t.type) in (TransactionType.BUY, TransactionType.SELL)
+                                                and (as_of is None or t.date <= as_of)))}
+
+    def to_portfolio(self, prices: Mapping[str, float], name: str = "Ledger portfolio") -> Portfolio:
+        state = self.replay()
+        holdings = [Holding(sym, p.quantity, prices[sym], cost_basis=p.average_cost)
+                    for sym, p in state["positions"].items() if p.quantity > 0 and sym in prices]
+        return Portfolio(name, holdings, state["cash"], self.base_currency)
+
+
+# =============================================================================
+# SECTION 135. SUITABILITY AND INVESTOR PROTECTION
+# =============================================================================
+
+
+PRODUCT_RISK_LEVELS: dict[str, int] = {"money_market": 1, "government_bond_fund": 2, "investment_grade_bond_fund": 2,
+                                       "balanced_fund": 3, "equity_index_fund": 4, "single_stock": 5, "high_yield_bond_fund": 4,
+                                       "emerging_market_fund": 5, "options": 6, "leveraged_etf": 6, "crypto": 7,
+                                       "structured_note": 5, "private_equity": 6}
+
+PROFILE_MAX_RISK: dict[str, int] = {"conservative": 2, "moderate": 3, "balanced": 4, "growth": 5, "aggressive": 7}
+
+
+def suitability_check(profile: str, product_type: str, *, investment_amount: float, liquid_net_worth: float,
+                      horizon_years: float, experience_years: float = 0.0) -> dict[str, Any]:
+    """Rule-based suitability assessment of a product for a client profile."""
+    require(profile in PROFILE_MAX_RISK, f"unknown profile '{profile}'")
+    require(product_type in PRODUCT_RISK_LEVELS, f"unknown product type '{product_type}'")
+    level = PRODUCT_RISK_LEVELS[product_type]
+    issues, warnings = [], []
+    if level > PROFILE_MAX_RISK[profile]:
+        issues.append(f"product risk level {level} exceeds the {profile} profile maximum of {PROFILE_MAX_RISK[profile]}")
+    concentration = safe_divide(investment_amount, liquid_net_worth, 1.0)
+    if concentration > 0.25 and level >= 5:
+        issues.append(f"investment is {concentration:.0%} of liquid net worth for a high-risk product")
+    elif concentration > 0.5:
+        warnings.append(f"investment is {concentration:.0%} of liquid net worth")
+    if level >= 4 and horizon_years < 3:
+        issues.append("horizon under 3 years is too short for this product's volatility")
+    if level >= 6 and experience_years < 2:
+        issues.append("complex product requires at least 2 years of investing experience")
+    return {"suitable": not issues, "issues": issues, "warnings": warnings, "product_risk_level": level,
+            "profile_max_risk_level": PROFILE_MAX_RISK[profile]}
+
+
+def concentration_warning(portfolio: Portfolio, threshold: float = 0.2) -> list[str]:
+    """Plain-language warnings when single holdings dominate a client portfolio."""
+    out = []
+    for sym, w in portfolio.weights(include_cash=True).items():
+        if sym != "CASH" and w > threshold:
+            out.append(f"{sym} is {w:.0%} of the portfolio; consider whether this concentration is intended.")
+    return out
+
+
+def cost_disclosure(amount: float, years: int, expected_return: float, ongoing_charge: float, entry_fee: float = 0.0,
+                    exit_fee: float = 0.0) -> dict[str, float]:
+    """MiFID/PRIIPs-style illustration of cumulative costs and reduction in yield."""
+    invested = amount * (1 - entry_fee)
+    gross = amount * (1 + expected_return) ** years
+    net = invested * (1 + expected_return - ongoing_charge) ** years * (1 - exit_fee)
+    riy = (gross / amount) ** (1 / years) - (net / amount) ** (1 / years) if years > 0 else 0.0
+    return {"gross_value": gross, "net_value": net, "total_costs": gross - net, "reduction_in_yield": riy}
