@@ -1,0 +1,40 @@
+import { Navigate, Route, Routes } from "react-router-dom";
+import Layout from "./components/Layout";
+import { Spinner } from "./components/ui";
+import { useAuth } from "./hooks/useAuth";
+import AdminPage from "./pages/AdminPage";
+import AssistantPage from "./pages/AssistantPage";
+import LoginPage from "./pages/LoginPage";
+import MarketsPage from "./pages/MarketsPage";
+import OptimizerPage from "./pages/OptimizerPage";
+import PortfolioPage from "./pages/PortfolioPage";
+import PortfoliosPage from "./pages/PortfoliosPage";
+import QuantPage from "./pages/QuantPage";
+import ValuationPage from "./pages/ValuationPage";
+
+export default function App() {
+  const { user, loading } = useAuth();
+  if (loading) return <Spinner label="Starting FinvestIQ" />;
+  if (!user) {
+    return (
+      <Routes>
+        <Route path="*" element={<LoginPage />} />
+      </Routes>
+    );
+  }
+  return (
+    <Routes>
+      <Route element={<Layout />}>
+        <Route index element={<MarketsPage />} />
+        <Route path="portfolios" element={<PortfoliosPage />} />
+        <Route path="portfolios/:id" element={<PortfolioPage />} />
+        <Route path="valuation" element={<ValuationPage />} />
+        <Route path="quant" element={<QuantPage />} />
+        <Route path="optimizer" element={<OptimizerPage />} />
+        <Route path="assistant" element={<AssistantPage />} />
+        <Route path="admin" element={<AdminPage />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Route>
+    </Routes>
+  );
+}
