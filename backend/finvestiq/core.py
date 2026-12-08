@@ -11891,3 +11891,299 @@ def cross_asset_volatility_dashboard(price_map: Mapping[str, ArrayLike]) -> list
         rows.append({"symbol": sym, "current_vol": reg["short_vol"], "long_run_vol": reg["long_vol"],
                      "ratio": reg["ratio"], "regime": reg["regime"], "vol_percentile": pct})
     return sorted(rows, key=lambda r: -r["ratio"])
+
+
+# =============================================================================
+# SECTION 60. MARKET DATA PROVIDERS
+# =============================================================================
+
+
+@dataclass
+class PriceBar(ResultBase):
+    date: str
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+
+
+class MarketDataProvider:
+    """Interface every market data source implements."""
+
+    name = "base"
+
+    def get_history(self, symbol: str, start: Optional[str] = None, end: Optional[str] = None,
+                    interval: str = "1d") -> pd.DataFrame:  # pragma: no cover - interface
+        raise NotImplementedError
+
+    def get_quote(self, symbol: str) -> dict[str, Any]:
+        hist = self.get_history(symbol)
+        require(not hist.empty, f"no data for {symbol}")
+        last, prev = hist.iloc[-1], hist.iloc[-2] if len(hist) > 1 else hist.iloc[-1]
+        return {"symbol": symbol.upper(), "price": float(last["close"]), "previous_close": float(prev["close"]),
+                "change": float(last["close"] - prev["close"]),
+                "change_pct": float(last["close"] / prev["close"] - 1), "volume": float(last["volume"]),
+                "as_of": str(hist.index[-1].date()) if hasattr(hist.index[-1], "date") else str(hist.index[-1]),
+                "source": self.name}
+
+    def get_closes(self, symbols: Sequence[str], start: Optional[str] = None, end: Optional[str] = None) -> pd.DataFrame:
+        """Aligned close prices for several symbols (inner join on dates)."""
+        frames = {s.upper(): self.get_history(s, start, end)["close"] for s in symbols}
+        return pd.DataFrame(frames).dropna()
+
+
+# Asset parameter presets for the deterministic synthetic market used in demos
+# and tests: (annual drift, annual volatility, start price, asset class).
+SYNTHETIC_UNIVERSE: dict[str, tuple[float, float, float, str, str]] = {
+    "AAPL": (0.15, 0.28, 150.0, "equity", "Technology"),
+    "MSFT": (0.14, 0.25, 300.0, "equity", "Technology"),
+    "NVDA": (0.30, 0.50, 400.0, "equity", "Technology"),
+    "AMZN": (0.12, 0.32, 130.0, "equity", "Consumer Discretionary"),
+    "GOOGL": (0.11, 0.27, 120.0, "equity", "Communication Services"),
+    "JPM": (0.09, 0.24, 140.0, "equity", "Financials"),
+    "XOM": (0.07, 0.26, 100.0, "equity", "Energy"),
+    "JNJ": (0.05, 0.16, 160.0, "equity", "Health Care"),
+    "PG": (0.06, 0.15, 150.0, "equity", "Consumer Staples"),
+    "SPY": (0.09, 0.17, 450.0, "equity", "Index"),
+    "QQQ": (0.12, 0.22, 380.0, "equity", "Index"),
+    "TLT": (0.02, 0.15, 95.0, "fixed_income", "Government"),
+    "IEF": (0.025, 0.07, 95.0, "fixed_income", "Government"),
+    "LQD": (0.035, 0.09, 108.0, "fixed_income", "Corporate"),
+    "GLD": (0.05, 0.15, 185.0, "commodity", "Precious Metals"),
+    "USO": (0.03, 0.38, 70.0, "commodity", "Energy"),
+    "BTC-USD": (0.40, 0.65, 40000.0, "crypto", "Digital Assets"),
+    "ETH-USD": (0.35, 0.80, 2200.0, "crypto", "Digital Assets"),
+    "EURUSD": (0.0, 0.08, 1.09, "fx", "Currencies"),
+    "USDJPY": (0.01, 0.10, 145.0, "fx", "Currencies"),
+    "GBPUSD": (0.0, 0.09, 1.26, "fx", "Currencies"),
+}
+
+
+class SyntheticMarketDataProvider(MarketDataProvider):
+    """Deterministic, offline OHLCV generator.
+
+    Each symbol gets a stable seed derived from its name so the same request
+    always returns the same history.  Prices follow a GBM with a common
+    market factor so that cross-asset correlations look realistic.
+    """
+
+    name = "synthetic"
+
+    def __init__(self, *, days: int = 756, end: Optional[str] = None, market_correlation: float = 0.6) -> None:
+        self.days = ensure_int(days, "days", minimum=30)
+        self.end = parse_date(end) if end else _dt.date(2025, 12, 31)
+        self.market_correlation = market_correlation
+        self._cache: dict[str, pd.DataFrame] = {}
+
+    @staticmethod
+    def _seed(symbol: str) -> int:
+        return int(hashlib.sha256(symbol.upper().encode()).hexdigest()[:8], 16)
+
+    def _dates(self) -> pd.DatetimeIndex:
+        return pd.bdate_range(end=pd.Timestamp(self.end), periods=self.days)
+
+    def _market_factor(self) -> np.ndarray:
+        rng = np.random.default_rng(12345)
+        return rng.standard_normal(self.days)
+
+    def _generate(self, symbol: str) -> pd.DataFrame:
+        sym = symbol.upper()
+        mu, sigma, start, _, _ = SYNTHETIC_UNIVERSE.get(sym, (0.08, 0.30, 100.0, "equity", "unclassified"))
+        rng = np.random.default_rng(self._seed(sym))
+        dt = 1 / TRADING_DAYS_PER_YEAR
+        rho = self.market_correlation if SYNTHETIC_UNIVERSE.get(sym, ("", "", "", "equity"))[3] == "equity" else 0.2
+        z = rho * self._market_factor() + math.sqrt(1 - rho**2) * rng.standard_normal(self.days)
+        log_ret = (mu - 0.5 * sigma**2) * dt + sigma * math.sqrt(dt) * z
+        close = start * np.exp(np.cumsum(log_ret))
+        intraday = sigma * math.sqrt(dt)
+        open_ = close * np.exp(rng.normal(0, intraday * 0.3, self.days))
+        open_[1:] = close[:-1] * np.exp(rng.normal(0, intraday * 0.3, self.days - 1))
+        high = np.maximum(open_, close) * np.exp(np.abs(rng.normal(0, intraday * 0.6, self.days)))
+        low = np.minimum(open_, close) * np.exp(-np.abs(rng.normal(0, intraday * 0.6, self.days)))
+        base_volume = 5e6 if sym in SYNTHETIC_UNIVERSE else 1e6
+        volume = base_volume * np.exp(rng.normal(0, 0.35, self.days) + 2 * np.abs(z) * 0.2)
+        return pd.DataFrame({"open": open_, "high": high, "low": low, "close": close, "volume": np.round(volume)},
+                            index=self._dates())
+
+    def get_history(self, symbol: str, start: Optional[str] = None, end: Optional[str] = None,
+                    interval: str = "1d") -> pd.DataFrame:
+        require(re.fullmatch(r"[A-Za-z0-9.\-^=]{1,15}", symbol or "") is not None, f"invalid symbol '{symbol}'")
+        key = symbol.upper()
+        if key not in self._cache:
+            self._cache[key] = self._generate(key)
+        frame = self._cache[key]
+        if start:
+            frame = frame[frame.index >= pd.Timestamp(parse_date(start))]
+        if end:
+            frame = frame[frame.index <= pd.Timestamp(parse_date(end))]
+        if interval == "1wk":
+            frame = frame.resample("W-FRI").agg({"open": "first", "high": "max", "low": "min", "close": "last",
+                                                 "volume": "sum"}).dropna()
+        elif interval == "1mo":
+            frame = frame.resample("ME").agg({"open": "first", "high": "max", "low": "min", "close": "last",
+                                              "volume": "sum"}).dropna()
+        elif interval != "1d":
+            raise ValidationError(f"unsupported interval '{interval}'", details={"allowed": ["1d", "1wk", "1mo"]})
+        return frame.copy()
+
+    def metadata(self, symbol: str) -> dict[str, Any]:
+        mu, sigma, start, asset_class, sector = SYNTHETIC_UNIVERSE.get(symbol.upper(), (0.08, 0.3, 100.0, "equity", "unclassified"))
+        return {"symbol": symbol.upper(), "asset_class": asset_class, "sector": sector, "synthetic": True}
+
+
+class CSVMarketDataProvider(MarketDataProvider):
+    """Loads OHLCV histories from ``<directory>/<SYMBOL>.csv`` files."""
+
+    name = "csv"
+
+    def __init__(self, directory: str) -> None:
+        self.directory = directory
+
+    def get_history(self, symbol: str, start: Optional[str] = None, end: Optional[str] = None,
+                    interval: str = "1d") -> pd.DataFrame:
+        import os
+
+        require(re.fullmatch(r"[A-Za-z0-9.\-^=]{1,15}", symbol or "") is not None, f"invalid symbol '{symbol}'")
+        path = os.path.join(self.directory, f"{symbol.upper()}.csv")
+        if not os.path.exists(path):
+            raise NotFoundError(f"no CSV data for {symbol}")
+        frame = pd.read_csv(path)
+        date_col = next((c for c in frame.columns if c.lower() in {"date", "datetime", "timestamp"}), None)
+        require(date_col is not None, "CSV requires a date column")
+        frame.index = pd.to_datetime(frame.pop(date_col))
+        frame = ohlc_frame(frame).sort_index()
+        if start:
+            frame = frame[frame.index >= pd.Timestamp(parse_date(start))]
+        if end:
+            frame = frame[frame.index <= pd.Timestamp(parse_date(end))]
+        return frame[["open", "high", "low", "close", "volume"]]
+
+
+class InMemoryMarketDataProvider(MarketDataProvider):
+    """Provider backed by DataFrames supplied at runtime (uploads, tests)."""
+
+    name = "memory"
+
+    def __init__(self, data: Optional[Mapping[str, pd.DataFrame]] = None) -> None:
+        self._data: dict[str, pd.DataFrame] = {k.upper(): ohlc_frame(v) for k, v in (data or {}).items()}
+
+    def add(self, symbol: str, frame: pd.DataFrame) -> None:
+        self._data[symbol.upper()] = ohlc_frame(frame)
+
+    def get_history(self, symbol: str, start: Optional[str] = None, end: Optional[str] = None,
+                    interval: str = "1d") -> pd.DataFrame:
+        key = symbol.upper()
+        if key not in self._data:
+            raise NotFoundError(f"no data loaded for {symbol}")
+        frame = self._data[key]
+        if start:
+            frame = frame[frame.index >= pd.Timestamp(parse_date(start))]
+        if end:
+            frame = frame[frame.index <= pd.Timestamp(parse_date(end))]
+        return frame.copy()
+
+
+class CachingMarketDataProvider(MarketDataProvider):
+    """Wraps another provider with a TTL cache keyed by request arguments."""
+
+    def __init__(self, inner: MarketDataProvider, ttl_seconds: float = 300.0, max_entries: int = 512) -> None:
+        self.inner = inner
+        self.name = f"cached:{inner.name}"
+        self.ttl = ttl_seconds
+        self.max_entries = max_entries
+        self._store: OrderedDict[tuple, tuple[float, pd.DataFrame]] = OrderedDict()
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    def get_history(self, symbol: str, start: Optional[str] = None, end: Optional[str] = None,
+                    interval: str = "1d") -> pd.DataFrame:
+        key = (symbol.upper(), start, end, interval)
+        now = time.monotonic()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry and now - entry[0] < self.ttl:
+                self._store.move_to_end(key)
+                self.hits += 1
+                return entry[1].copy()
+        frame = self.inner.get_history(symbol, start, end, interval)
+        with self._lock:
+            self.misses += 1
+            self._store[key] = (now, frame)
+            self._store.move_to_end(key)
+            while len(self._store) > self.max_entries:
+                self._store.popitem(last=False)
+        return frame.copy()
+
+    def stats(self) -> dict[str, Any]:
+        total = self.hits + self.misses
+        return {"hits": self.hits, "misses": self.misses, "hit_rate": self.hits / total if total else 0.0,
+                "entries": len(self._store)}
+
+
+def validate_price_data(frame: pd.DataFrame) -> dict[str, Any]:
+    """Data quality checks: missing values, non-positive prices, OHLC consistency, gaps and outliers."""
+    f = ohlc_frame(frame)
+    issues: list[str] = []
+    missing = int(f[["open", "high", "low", "close"]].isna().sum().sum())
+    if missing:
+        issues.append(f"{missing} missing OHLC values")
+    nonpos = int((f[["open", "high", "low", "close"]] <= 0).sum().sum())
+    if nonpos:
+        issues.append(f"{nonpos} non-positive prices")
+    bad_ohlc = int(((f["high"] < f[["open", "close"]].max(axis=1)) | (f["low"] > f[["open", "close"]].min(axis=1))).sum())
+    if bad_ohlc:
+        issues.append(f"{bad_ohlc} bars with inconsistent high/low")
+    rets = f["close"].pct_change().dropna()
+    outliers = int((np.abs(zscore(rets.to_numpy())) > 8).sum()) if len(rets) > 10 else 0
+    if outliers:
+        issues.append(f"{outliers} extreme return outliers (|z| > 8)")
+    gaps = 0
+    if isinstance(f.index, pd.DatetimeIndex) and len(f) > 2:
+        diffs = np.diff(f.index.values).astype("timedelta64[D]").astype(int)
+        gaps = int((diffs > 5).sum())
+        if gaps:
+            issues.append(f"{gaps} calendar gaps longer than 5 days")
+        if not f.index.is_monotonic_increasing:
+            issues.append("dates are not sorted")
+        if f.index.has_duplicates:
+            issues.append("duplicate dates present")
+    return {"rows": int(len(f)), "issues": issues, "quality_score": max(0, 100 - 10 * len(issues)),
+            "valid": not issues}
+
+
+def clean_price_data(frame: pd.DataFrame, *, fill_method: str = "ffill", drop_duplicates: bool = True) -> pd.DataFrame:
+    """Sort, de-duplicate, forward fill gaps and repair OHLC ordering."""
+    f = ohlc_frame(frame)
+    if isinstance(f.index, pd.DatetimeIndex):
+        f = f.sort_index()
+        if drop_duplicates:
+            f = f[~f.index.duplicated(keep="last")]
+    f = f.mask(f[["open", "high", "low", "close"]] <= 0)
+    if fill_method == "ffill":
+        f = f.ffill().bfill()
+    elif fill_method == "drop":
+        f = f.dropna()
+    else:
+        raise ValidationError(f"unknown fill method '{fill_method}'")
+    f["high"] = f[["open", "high", "low", "close"]].max(axis=1)
+    f["low"] = f[["open", "high", "low", "close"]].min(axis=1)
+    return f
+
+
+_DEFAULT_PROVIDER: Optional[MarketDataProvider] = None
+
+
+def get_market_data_provider() -> MarketDataProvider:
+    """Process-wide default provider (cached synthetic data unless replaced)."""
+    global _DEFAULT_PROVIDER
+    if _DEFAULT_PROVIDER is None:
+        _DEFAULT_PROVIDER = CachingMarketDataProvider(SyntheticMarketDataProvider())
+    return _DEFAULT_PROVIDER
+
+
+def set_market_data_provider(provider: MarketDataProvider) -> None:
+    """Replace the default provider (e.g. with a CSV or vendor implementation)."""
+    global _DEFAULT_PROVIDER
+    _DEFAULT_PROVIDER = provider
