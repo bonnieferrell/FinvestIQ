@@ -4319,3 +4319,201 @@ def option_strategy_payoff(legs: Sequence[Mapping[str, Any]], spot_range: ArrayL
             breakevens.append(float(s[i] - total[i] * (s[i + 1] - s[i]) / (total[i + 1] - total[i])))
     return {"spot": s.tolist(), "payoff": total.tolist(), "max_profit": float(total.max()),
             "max_loss": float(total.min()), "breakevens": breakevens, "net_premium": net_premium}
+
+
+# =============================================================================
+# SECTION 19. DESCRIPTIVE STATISTICS AND RETURNS
+# =============================================================================
+
+
+def simple_returns(prices: ArrayLike) -> np.ndarray:
+    """Simple returns P_t / P_{t-1} - 1."""
+    p = as_array(prices, "prices", min_length=2)
+    require(bool(np.all(p > 0)), "prices must be positive")
+    return p[1:] / p[:-1] - 1.0
+
+
+def log_returns(prices: ArrayLike) -> np.ndarray:
+    """Continuously compounded returns ln(P_t / P_{t-1})."""
+    p = as_array(prices, "prices", min_length=2)
+    require(bool(np.all(p > 0)), "prices must be positive")
+    return np.diff(np.log(p))
+
+
+def total_return_index(prices: ArrayLike, dividends: Optional[ArrayLike] = None, base: float = 100.0) -> np.ndarray:
+    """Total return index assuming dividends are reinvested on the ex-date."""
+    p = as_array(prices, "prices", min_length=2)
+    d = np.zeros_like(p) if dividends is None else as_array(dividends, "dividends")
+    ensure_same_length(p, d, names=["prices", "dividends"])
+    r = (p[1:] + d[1:]) / p[:-1] - 1.0
+    return base * np.concatenate([[1.0], np.cumprod(1 + r)])
+
+
+def cumulative_returns(returns: ArrayLike) -> np.ndarray:
+    """Cumulative compounded return path."""
+    r = as_array(returns, "returns")
+    return np.cumprod(1 + r) - 1.0
+
+
+def wealth_index(returns: ArrayLike, start: float = 1.0) -> np.ndarray:
+    """Growth of ``start`` under the return series (including the start)."""
+    r = as_array(returns, "returns")
+    return start * np.concatenate([[1.0], np.cumprod(1 + r)])
+
+
+def prices_from_returns(returns: ArrayLike, start_price: float = 100.0) -> np.ndarray:
+    """Rebuild a price path from simple returns."""
+    return wealth_index(returns, start_price)
+
+
+def annualized_return(returns: ArrayLike, periods: Union[int, str] = "daily") -> float:
+    """Geometric annualised return of a periodic return series."""
+    r = as_array(returns, "returns")
+    n = periods_per_year(periods)
+    growth = float(np.prod(1 + r))
+    require(growth > 0, "the series lost 100% or more; annualised return undefined")
+    return growth ** (n / len(r)) - 1.0
+
+
+def annualized_volatility(returns: ArrayLike, periods: Union[int, str] = "daily") -> float:
+    """Sample standard deviation scaled by sqrt(periods per year)."""
+    r = as_array(returns, "returns", min_length=2)
+    return float(r.std(ddof=1) * math.sqrt(periods_per_year(periods)))
+
+
+def resample_returns(returns: pd.Series, rule: str = "ME") -> pd.Series:
+    """Compound a dated return series into lower frequency returns."""
+    require(isinstance(returns.index, pd.DatetimeIndex), "returns must have a DatetimeIndex")
+    return (1 + returns).resample(rule).prod() - 1
+
+
+def excess_returns(returns: ArrayLike, risk_free: Union[float, ArrayLike], periods: Union[int, str] = "daily") -> np.ndarray:
+    """Returns minus the per-period risk-free rate (annual rf is de-annualised)."""
+    r = as_array(returns, "returns")
+    if isinstance(risk_free, (int, float)):
+        rf = deannualize_return(float(risk_free), periods_per_year(periods))
+        return r - rf
+    rf_arr = as_array(risk_free, "risk_free")
+    ensure_same_length(r, rf_arr, names=["returns", "risk_free"])
+    return r - rf_arr
+
+
+@dataclass
+class DescriptiveStats(ResultBase):
+    count: int
+    mean: float
+    median: float
+    std: float
+    variance: float
+    minimum: float
+    maximum: float
+    skewness: float
+    excess_kurtosis: float
+    q01: float
+    q05: float
+    q25: float
+    q75: float
+    q95: float
+    q99: float
+    iqr: float
+    mad: float
+    semi_deviation: float
+    positive_share: float
+    autocorrelation_lag1: float
+
+
+def describe(values: ArrayLike) -> DescriptiveStats:
+    """Rich descriptive statistics for a numeric series."""
+    x = as_array(values, "values", min_length=3)
+    q = np.quantile(x, [0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99])
+    downside = np.minimum(x - x.mean(), 0)
+    ac1 = float(np.corrcoef(x[:-1], x[1:])[0, 1]) if x.std() > 0 and len(x) > 3 else float("nan")
+    return DescriptiveStats(
+        count=int(len(x)),
+        mean=float(x.mean()),
+        median=float(q[3]),
+        std=float(x.std(ddof=1)),
+        variance=float(x.var(ddof=1)),
+        minimum=float(x.min()),
+        maximum=float(x.max()),
+        skewness=float(sstats.skew(x, bias=False)),
+        excess_kurtosis=float(sstats.kurtosis(x, fisher=True, bias=False)),
+        q01=float(q[0]),
+        q05=float(q[1]),
+        q25=float(q[2]),
+        q75=float(q[4]),
+        q95=float(q[5]),
+        q99=float(q[6]),
+        iqr=float(q[4] - q[2]),
+        mad=float(np.median(np.abs(x - np.median(x)))),
+        semi_deviation=float(math.sqrt(np.mean(downside**2))),
+        positive_share=float((x > 0).mean()),
+        autocorrelation_lag1=ac1,
+    )
+
+
+def autocorrelation(values: ArrayLike, max_lag: int = 20) -> np.ndarray:
+    """Sample autocorrelation function for lags 0..max_lag."""
+    x = as_array(values, "values", min_length=max_lag + 2)
+    x = x - x.mean()
+    denom = float(x @ x)
+    require(denom > 0, "series is constant")
+    return np.array([float(x[: len(x) - k] @ x[k:]) / denom for k in range(max_lag + 1)])
+
+
+def partial_autocorrelation(values: ArrayLike, max_lag: int = 20) -> np.ndarray:
+    """PACF via the Durbin-Levinson recursion."""
+    rho = autocorrelation(values, max_lag)
+    pacf = np.zeros(max_lag + 1)
+    pacf[0] = 1.0
+    phi = np.zeros((max_lag + 1, max_lag + 1))
+    for k in range(1, max_lag + 1):
+        num = rho[k] - sum(phi[k - 1, j] * rho[k - j] for j in range(1, k))
+        den = 1 - sum(phi[k - 1, j] * rho[j] for j in range(1, k))
+        phi[k, k] = num / den if abs(den) > EPSILON else 0.0
+        for j in range(1, k):
+            phi[k, j] = phi[k - 1, j] - phi[k, k] * phi[k - 1, k - j]
+        pacf[k] = phi[k, k]
+    return pacf
+
+
+def rolling_statistics(values: ArrayLike, window: int) -> dict[str, np.ndarray]:
+    """Rolling mean, standard deviation, min and max."""
+    series = pd.Series(as_array(values, "values", min_length=window))
+    roll = series.rolling(window)
+    return {
+        "mean": roll.mean().to_numpy(),
+        "std": roll.std(ddof=1).to_numpy(),
+        "min": roll.min().to_numpy(),
+        "max": roll.max().to_numpy(),
+    }
+
+
+def ewma(values: ArrayLike, span: Optional[float] = None, *, alpha: Optional[float] = None) -> np.ndarray:
+    """Exponentially weighted moving average (adjust=False recursion)."""
+    x = as_array(values, "values")
+    if alpha is None:
+        require(span is not None and span >= 1, "provide span >= 1 or alpha")
+        alpha = 2.0 / (span + 1.0)
+    ensure_in_range(alpha, EPSILON, 1.0, "alpha")
+    out = np.empty_like(x)
+    out[0] = x[0]
+    for i in range(1, len(x)):
+        out[i] = alpha * x[i] + (1 - alpha) * out[i - 1]
+    return out
+
+
+def histogram(values: ArrayLike, bins: int = 30) -> dict[str, list[float]]:
+    """Histogram counts and bin edges for charting."""
+    x = as_array(values, "values")
+    counts, edges = np.histogram(x, bins=bins)
+    return {"counts": counts.astype(float).tolist(), "edges": edges.tolist()}
+
+
+def returns_frame_from_prices(prices: pd.DataFrame, *, log: bool = False) -> pd.DataFrame:
+    """Column-wise returns for a DataFrame of prices, dropping the first row."""
+    require(isinstance(prices, pd.DataFrame), "prices must be a DataFrame")
+    require(len(prices) >= 2, "need at least two price rows")
+    require(bool((prices > 0).all().all()), "prices must be positive")
+    out = np.log(prices / prices.shift(1)) if log else prices.pct_change()
+    return out.iloc[1:]
