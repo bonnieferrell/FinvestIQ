@@ -5337,3 +5337,225 @@ def volatility_targeting_leverage(returns: ArrayLike, target_vol: float = 0.10, 
     lev = np.where(np.isfinite(vol) & (vol > 0), target_vol / vol, 1.0)
     lev = np.clip(lev, 0.0, max_leverage)
     return np.concatenate([[1.0], lev[:-1]])
+
+
+# =============================================================================
+# SECTION 24. MONTE CARLO AND GEOMETRIC BROWNIAN MOTION
+# =============================================================================
+
+
+@dataclass
+class SimulationSummary(ResultBase):
+    paths: int
+    steps: int
+    horizon_years: float
+    mean_terminal: float
+    median_terminal: float
+    std_terminal: float
+    percentiles: dict[str, float]
+    probability_of_loss: float
+    expected_return: float
+    var_95: float
+    cvar_95: float
+
+
+def simulate_gbm(
+    s0: float,
+    mu: float,
+    sigma: float,
+    horizon_years: float,
+    steps: int = 252,
+    paths: int = 10_000,
+    *,
+    seed: Optional[int] = None,
+    antithetic: bool = False,
+    max_paths: int = 1_000_000,
+) -> np.ndarray:
+    """Simulate geometric Brownian motion paths (shape: paths x steps+1).
+
+    Uses the exact log-normal discretisation so there is no time-step bias.
+    """
+    ensure_positive(s0, "s0")
+    ensure_positive(sigma, "sigma", allow_zero=True)
+    ensure_positive(horizon_years, "horizon_years")
+    ensure_int(steps, "steps", minimum=1)
+    ensure_int(paths, "paths", minimum=1)
+    require(paths <= max_paths, "too many paths requested", maximum=max_paths)
+    rng = np.random.default_rng(seed)
+    dt = horizon_years / steps
+    if antithetic:
+        half = (paths + 1) // 2
+        z = rng.standard_normal((half, steps))
+        z = np.vstack([z, -z])[:paths]
+    else:
+        z = rng.standard_normal((paths, steps))
+    increments = (mu - 0.5 * sigma**2) * dt + sigma * math.sqrt(dt) * z
+    log_paths = np.concatenate([np.zeros((paths, 1)), np.cumsum(increments, axis=1)], axis=1)
+    return s0 * np.exp(log_paths)
+
+
+def summarize_simulation(paths: np.ndarray, horizon_years: float) -> SimulationSummary:
+    """Summary statistics of simulated terminal values."""
+    require(paths.ndim == 2 and paths.shape[1] >= 2, "paths must be a 2-D array with at least two columns")
+    s0 = float(paths[0, 0])
+    terminal = paths[:, -1]
+    rets = terminal / s0 - 1
+    q = np.quantile(terminal, [0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99])
+    var95 = float(-np.quantile(rets, 0.05))
+    tail = rets[rets <= -var95]
+    return SimulationSummary(
+        paths=int(paths.shape[0]),
+        steps=int(paths.shape[1] - 1),
+        horizon_years=horizon_years,
+        mean_terminal=float(terminal.mean()),
+        median_terminal=float(q[3]),
+        std_terminal=float(terminal.std(ddof=1)),
+        percentiles={"p01": float(q[0]), "p05": float(q[1]), "p25": float(q[2]), "p50": float(q[3]),
+                     "p75": float(q[4]), "p95": float(q[5]), "p99": float(q[6])},
+        probability_of_loss=float((terminal < s0).mean()),
+        expected_return=float(rets.mean()),
+        var_95=var95,
+        cvar_95=float(-tail.mean()) if len(tail) else var95,
+    )
+
+
+def simulate_correlated_gbm(
+    s0: ArrayLike,
+    mu: ArrayLike,
+    cov: np.ndarray,
+    horizon_years: float,
+    steps: int = 252,
+    paths: int = 5_000,
+    *,
+    seed: Optional[int] = None,
+) -> np.ndarray:
+    """Correlated multi-asset GBM (shape: paths x steps+1 x assets) via Cholesky."""
+    s = as_array(s0, "s0")
+    m = as_array(mu, "mu")
+    c = nearest_psd(as_matrix(cov, "cov", square=True))
+    k = len(s)
+    require(len(m) == k and c.shape[0] == k, "dimension mismatch between s0, mu and cov")
+    chol = np.linalg.cholesky(c + 1e-14 * np.eye(k))
+    rng = np.random.default_rng(seed)
+    dt = horizon_years / steps
+    z = rng.standard_normal((paths, steps, k)) @ chol.T
+    drift = (m - 0.5 * np.diag(c)) * dt
+    increments = drift + math.sqrt(dt) * z
+    log_paths = np.concatenate([np.zeros((paths, 1, k)), np.cumsum(increments, axis=1)], axis=1)
+    return s * np.exp(log_paths)
+
+
+def monte_carlo_portfolio(
+    weights: ArrayLike,
+    expected_returns: ArrayLike,
+    cov: np.ndarray,
+    *,
+    initial_value: float = 1_000_000.0,
+    horizon_years: float = 1.0,
+    steps: int = 252,
+    paths: int = 5_000,
+    rebalance: bool = True,
+    seed: Optional[int] = None,
+) -> dict[str, Any]:
+    """Simulate a multi-asset portfolio's value with or without rebalancing."""
+    w = ensure_weights(weights)
+    mu = as_array(expected_returns, "expected_returns")
+    prices = simulate_correlated_gbm(np.ones(len(w)), mu, cov, horizon_years, steps, paths, seed=seed)
+    if rebalance:
+        asset_rets = prices[:, 1:, :] / prices[:, :-1, :] - 1
+        port_rets = asset_rets @ w
+        values = initial_value * np.concatenate([np.ones((paths, 1)), np.cumprod(1 + port_rets, axis=1)], axis=1)
+    else:
+        values = initial_value * (prices @ w)
+    summary = summarize_simulation(values, horizon_years)
+    running_max = np.maximum.accumulate(values, axis=1)
+    drawdowns = (values / running_max - 1).min(axis=1)
+    return {
+        "summary": summary,
+        "max_drawdown_median": float(np.median(drawdowns)),
+        "max_drawdown_p05": float(np.quantile(drawdowns, 0.05)),
+        "fan_chart": {
+            f"p{p}": np.quantile(values, p / 100, axis=0).tolist() for p in (5, 25, 50, 75, 95)
+        },
+    }
+
+
+def retirement_simulation(
+    initial_balance: float,
+    annual_contribution: float,
+    annual_withdrawal: float,
+    years_accumulation: int,
+    years_decumulation: int,
+    expected_return: float,
+    volatility: float,
+    *,
+    inflation: float = 0.02,
+    paths: int = 10_000,
+    seed: Optional[int] = None,
+) -> dict[str, Any]:
+    """Annual-step simulation of saving then spending; reports success probability."""
+    rng = np.random.default_rng(seed)
+    total = years_accumulation + years_decumulation
+    log_mu = math.log1p(expected_return) - 0.5 * volatility**2
+    r = np.exp(log_mu + volatility * rng.standard_normal((paths, total))) - 1
+    balances = np.full(paths, float(initial_balance))
+    depleted_year = np.full(paths, -1)
+    path_median = []
+    for year in range(total):
+        balances = balances * (1 + r[:, year])
+        if year < years_accumulation:
+            balances += annual_contribution * (1 + inflation) ** year
+        else:
+            balances -= annual_withdrawal * (1 + inflation) ** year
+            newly = (balances <= 0) & (depleted_year < 0)
+            depleted_year[newly] = year
+            balances = np.maximum(balances, 0.0)
+        path_median.append(float(np.median(balances)))
+    success = float((depleted_year < 0).mean())
+    return {
+        "success_probability": success,
+        "median_terminal_balance": float(np.median(balances)),
+        "p10_terminal_balance": float(np.quantile(balances, 0.10)),
+        "p90_terminal_balance": float(np.quantile(balances, 0.90)),
+        "median_path": path_median,
+        "median_depletion_year": float(np.median(depleted_year[depleted_year >= 0])) if (depleted_year >= 0).any() else None,
+    }
+
+
+def control_variate_estimate(target: np.ndarray, control: np.ndarray, control_mean: float) -> dict[str, float]:
+    """Variance-reduced mean estimate using a control variate with known mean."""
+    t = np.asarray(target, dtype=float)
+    c = np.asarray(control, dtype=float)
+    require(t.shape == c.shape, "target and control must align")
+    cov = np.cov(t, c, ddof=1)
+    beta = cov[0, 1] / cov[1, 1] if cov[1, 1] > 0 else 0.0
+    adjusted = t - beta * (c - control_mean)
+    return {
+        "estimate": float(adjusted.mean()),
+        "standard_error": float(adjusted.std(ddof=1) / math.sqrt(len(t))),
+        "naive_standard_error": float(t.std(ddof=1) / math.sqrt(len(t))),
+        "beta": float(beta),
+        "variance_reduction": float(1 - adjusted.var(ddof=1) / t.var(ddof=1)) if t.var() > 0 else 0.0,
+    }
+
+
+def sobol_normals(paths: int, dims: int, seed: Optional[int] = None) -> np.ndarray:
+    """Quasi-random standard normals from a scrambled Sobol sequence."""
+    from scipy.stats import qmc
+
+    sampler = qmc.Sobol(d=dims, scramble=True, seed=seed)
+    m = int(math.ceil(math.log2(max(paths, 2))))
+    u = sampler.random_base2(m)[:paths]
+    u = np.clip(u, 1e-12, 1 - 1e-12)
+    return sstats.norm.ppf(u)
+
+
+def bootstrap_paths(returns: ArrayLike, horizon: int, paths: int = 5_000, *, block_size: int = 5,
+                    seed: Optional[int] = None) -> np.ndarray:
+    """Historical block-bootstrap return paths (paths x horizon)."""
+    r = as_array(returns, "returns", min_length=block_size + 1)
+    rng = np.random.default_rng(seed)
+    n_blocks = int(math.ceil(horizon / block_size))
+    starts = rng.integers(0, len(r) - block_size + 1, (paths, n_blocks))
+    idx = (starts[:, :, None] + np.arange(block_size)).reshape(paths, -1)[:, :horizon]
+    return r[idx]
