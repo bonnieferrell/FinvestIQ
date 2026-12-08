@@ -15261,3 +15261,381 @@ def fama_macbeth(returns: pd.DataFrame, exposures: Mapping[str, pd.DataFrame]) -
     se = arr.std(axis=0, ddof=1) / math.sqrt(len(arr))
     return {"premia": dict(zip(names, mean.tolist())), "t_stats": dict(zip(names, (mean / se).tolist())),
             "periods": len(arr)}
+
+
+# =============================================================================
+# SECTION 77. MACHINE LEARNING FORECASTING
+# =============================================================================
+
+
+def build_features(ohlcv: Union[pd.DataFrame, Mapping[str, ArrayLike]], *, lags: Sequence[int] = (1, 2, 3, 5, 10),
+                   windows: Sequence[int] = (5, 10, 21, 63)) -> pd.DataFrame:
+    """Engineer price/volume features using only information available at each date."""
+    f = ohlc_frame(ohlcv)
+    c = f["close"].astype(float)
+    r = c.pct_change()
+    feats = pd.DataFrame(index=f.index)
+    for lag in lags:
+        feats[f"ret_lag_{lag}"] = r.shift(lag - 1)
+    for w in windows:
+        feats[f"ret_{w}d"] = c / c.shift(w) - 1
+        feats[f"vol_{w}d"] = r.rolling(w).std()
+        feats[f"zscore_{w}d"] = (c - c.rolling(w).mean()) / c.rolling(w).std()
+    feats["rsi_14"] = rsi(c.to_numpy()) / 100
+    m = macd(c.to_numpy())
+    feats["macd_hist"] = m["histogram"] / c.to_numpy()
+    bb = bollinger_bands(c.to_numpy())
+    feats["bb_pct_b"] = bb["percent_b"]
+    feats["atr_pct"] = atr(f["high"], f["low"], f["close"]) / c.to_numpy()
+    feats["hl_range"] = (f["high"] - f["low"]) / c
+    if f["volume"].sum() > 0:
+        v = f["volume"].astype(float)
+        feats["rel_volume"] = v / v.rolling(21).mean()
+        feats["volume_trend"] = v.rolling(5).mean() / v.rolling(21).mean()
+    feats["day_of_week"] = [d.weekday() if hasattr(d, "weekday") else 0 for d in f.index]
+    return feats.replace([np.inf, -np.inf], np.nan)
+
+
+def make_target(close: Union[pd.Series, ArrayLike], horizon: int = 5, kind: str = "direction") -> pd.Series:
+    """Forward target: ``direction`` (1 if up), ``return`` or ``volatility``."""
+    c = close if isinstance(close, pd.Series) else pd.Series(as_array(close, "close"))
+    fwd = c.shift(-horizon) / c - 1
+    if kind == "direction":
+        return (fwd > 0).astype(float).where(fwd.notna())
+    if kind == "return":
+        return fwd
+    if kind == "volatility":
+        return c.pct_change().rolling(horizon).std().shift(-horizon)
+    raise ValidationError(f"unknown target kind '{kind}'")
+
+
+def purged_walk_forward_splits(n: int, n_splits: int = 5, *, embargo: int = 5, min_train: Optional[int] = None) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Expanding-window splits with an embargo gap to prevent label leakage."""
+    ensure_int(n_splits, "n_splits", minimum=2)
+    test_size = n // (n_splits + 1)
+    require(test_size >= 5, "not enough samples for the requested splits")
+    start_train = min_train or test_size
+    splits = []
+    for k in range(n_splits):
+        test_start = start_train + k * test_size
+        test_end = min(test_start + test_size, n)
+        train_end = max(test_start - embargo, 1)
+        if test_start >= n:
+            break
+        splits.append((np.arange(0, train_end), np.arange(test_start, test_end)))
+    return splits
+
+
+@dataclass
+class MLForecastResult(ResultBase):
+    model: str
+    task: str
+    folds: int
+    metrics: dict[str, float]
+    baseline_metrics: dict[str, float]
+    feature_importance: dict[str, float]
+    latest_prediction: float
+    latest_probability: Optional[float]
+    predictions: list[float]
+
+
+def _make_model(name: str, task: str, seed: int = 0) -> Any:
+    from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor, RandomForestClassifier, RandomForestRegressor
+    from sklearn.linear_model import LogisticRegression, Ridge
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    if name == "random_forest":
+        return (RandomForestClassifier if task == "classification" else RandomForestRegressor)(
+            n_estimators=200, max_depth=5, min_samples_leaf=20, random_state=seed, n_jobs=1)
+    if name == "gradient_boosting":
+        return (GradientBoostingClassifier if task == "classification" else GradientBoostingRegressor)(
+            n_estimators=150, max_depth=3, learning_rate=0.05, subsample=0.8, random_state=seed)
+    if name == "linear":
+        return make_pipeline(StandardScaler(), LogisticRegression(C=0.5, max_iter=2000) if task == "classification"
+                             else Ridge(alpha=10.0))
+    raise ValidationError(f"unknown model '{name}'", details={"allowed": ["random_forest", "gradient_boosting", "linear"]})
+
+
+def ml_forecast(ohlcv: Union[pd.DataFrame, Mapping[str, ArrayLike]], *, horizon: int = 5, model: str = "random_forest",
+                task: str = "classification", n_splits: int = 5, embargo: Optional[int] = None,
+                seed: int = 0) -> MLForecastResult:
+    """Walk-forward ML forecast of direction (classification) or forward return (regression).
+
+    Out-of-sample metrics are compared with a naive baseline (majority class
+    or zero return) so that apparent skill can be judged honestly.
+    """
+    require(task in {"classification", "regression"}, "task must be classification or regression")
+    f = ohlc_frame(ohlcv)
+    feats = build_features(f)
+    target = make_target(f["close"].astype(float), horizon, "direction" if task == "classification" else "return")
+    data = feats.join(target.rename("target")).dropna()
+    require(len(data) >= 150, "at least 150 complete rows are needed for ML forecasting")
+    x = data.drop(columns="target").to_numpy()
+    y = data["target"].to_numpy()
+    preds = np.full(len(y), np.nan)
+    probs = np.full(len(y), np.nan)
+    importances = np.zeros(x.shape[1])
+    splits = purged_walk_forward_splits(len(y), n_splits, embargo=embargo if embargo is not None else horizon)
+    for train_idx, test_idx in splits:
+        mdl = _make_model(model, task, seed)
+        if task == "classification" and len(np.unique(y[train_idx])) < 2:
+            continue
+        mdl.fit(x[train_idx], y[train_idx])
+        preds[test_idx] = mdl.predict(x[test_idx])
+        if task == "classification" and hasattr(mdl, "predict_proba"):
+            probs[test_idx] = mdl.predict_proba(x[test_idx])[:, 1]
+        est = mdl.steps[-1][1] if hasattr(mdl, "steps") else mdl
+        if hasattr(est, "feature_importances_"):
+            importances += est.feature_importances_
+        elif hasattr(est, "coef_"):
+            importances += np.abs(np.ravel(est.coef_))
+    mask = np.isfinite(preds)
+    require(mask.sum() > 10, "walk-forward produced too few predictions")
+    yt, yp = y[mask], preds[mask]
+    if task == "classification":
+        majority = float(np.round(y[: np.argmax(mask)].mean())) if np.argmax(mask) > 0 else 1.0
+        tp = float(np.sum((yp == 1) & (yt == 1)))
+        fp = float(np.sum((yp == 1) & (yt == 0)))
+        fn = float(np.sum((yp == 0) & (yt == 1)))
+        metrics = {"accuracy": float((yp == yt).mean()), "precision": safe_divide(tp, tp + fp, 0.0),
+                   "recall": safe_divide(tp, tp + fn, 0.0)}
+        pm = probs[mask]
+        if np.isfinite(pm).all() and len(np.unique(yt)) == 2:
+            from sklearn.metrics import roc_auc_score
+
+            metrics["roc_auc"] = float(roc_auc_score(yt, pm))
+        baseline = {"accuracy": float((yt == majority).mean())}
+    else:
+        metrics = forecast_accuracy(yt, yp)
+        metrics["information_coefficient"] = float(sstats.spearmanr(yt, yp)[0])
+        baseline = forecast_accuracy(yt, np.zeros_like(yt))
+    names = list(data.drop(columns="target").columns)
+    total_imp = importances.sum() or 1.0
+    ranked = dict(sorted(zip(names, (importances / total_imp).tolist()), key=lambda kv: -kv[1])[:15])
+    final = _make_model(model, task, seed)
+    final.fit(x, y)
+    latest_x = feats.dropna().iloc[[-1]].to_numpy()
+    latest_pred = float(final.predict(latest_x)[0])
+    latest_prob = float(final.predict_proba(latest_x)[0, 1]) if task == "classification" and hasattr(final, "predict_proba") else None
+    return MLForecastResult(model=model, task=task, folds=len(splits), metrics=metrics, baseline_metrics=baseline,
+                            feature_importance=ranked, latest_prediction=latest_pred, latest_probability=latest_prob,
+                            predictions=[float(p) for p in preds[mask][-50:]])
+
+
+def cluster_assets(returns: pd.DataFrame, n_clusters: int = 4, seed: int = 0) -> dict[str, Any]:
+    """K-means clustering of assets on return correlations (via PCA embedding)."""
+    from sklearn.cluster import KMeans
+
+    x = as_matrix(returns, "returns", min_rows=10)
+    require(x.shape[1] >= n_clusters, "need at least as many assets as clusters")
+    corr = np.corrcoef(x, rowvar=False)
+    vals, vecs = np.linalg.eigh(corr)
+    k = min(5, x.shape[1])
+    embed = vecs[:, -k:] * np.sqrt(np.maximum(vals[-k:], 0))
+    km = KMeans(n_clusters=n_clusters, n_init=10, random_state=seed).fit(embed)
+    names = list(returns.columns) if isinstance(returns, pd.DataFrame) else [f"asset_{i}" for i in range(x.shape[1])]
+    clusters: dict[int, list[str]] = defaultdict(list)
+    for name, lab in zip(names, km.labels_):
+        clusters[int(lab)].append(str(name))
+    return {"clusters": dict(clusters), "labels": dict(zip(map(str, names), km.labels_.tolist())),
+            "inertia": float(km.inertia_)}
+
+
+def regime_classifier_features(returns: ArrayLike, window: int = 21) -> pd.DataFrame:
+    """Rolling features used to classify market regimes."""
+    r = pd.Series(as_array(returns, "returns", min_length=window * 2))
+    return pd.DataFrame({"mean": r.rolling(window).mean(), "vol": r.rolling(window).std(),
+                         "skew": r.rolling(window).skew(), "drawdown": (1 + r).cumprod() / (1 + r).cumprod().cummax() - 1}).dropna()
+
+
+# =============================================================================
+# SECTION 78. WEALTH AND FINANCIAL PLANNING
+# =============================================================================
+
+
+@dataclass
+class FinancialGoal(ResultBase):
+    name: str
+    target_amount: float
+    years: float
+    current_savings: float = 0.0
+    priority: int = 1
+    inflation_adjusted: bool = True
+
+
+def required_monthly_saving(goal: FinancialGoal, expected_return: float, inflation: float = 0.025) -> dict[str, float]:
+    """Monthly contribution needed to reach a goal (in today's money if inflation adjusted)."""
+    ensure_positive(goal.years, "years")
+    target = goal.target_amount * ((1 + inflation) ** goal.years if goal.inflation_adjusted else 1.0)
+    n = int(round(goal.years * 12))
+    r = (1 + expected_return) ** (1 / 12) - 1
+    fv_current = goal.current_savings * (1 + r) ** n
+    gap = max(target - fv_current, 0.0)
+    payment = gap / fv_annuity(1.0, r, n) if n > 0 else gap
+    return {"nominal_target": target, "future_value_of_savings": fv_current, "monthly_saving": payment,
+            "total_contributions": payment * n, "growth_share": 1 - safe_divide(payment * n + goal.current_savings, target, 1.0)}
+
+
+def goal_success_probability(goal: FinancialGoal, monthly_saving: float, expected_return: float, volatility: float,
+                             inflation: float = 0.025, simulations: int = 5_000, seed: Optional[int] = None) -> dict[str, float]:
+    """Monte Carlo probability of reaching a goal with monthly contributions."""
+    rng = np.random.default_rng(seed)
+    n = int(round(goal.years * 12))
+    mu = math.log1p(expected_return) / 12 - 0.5 * (volatility**2) / 12
+    sd = volatility / math.sqrt(12)
+    balance = np.full(simulations, goal.current_savings, dtype=float)
+    for _ in range(n):
+        balance = balance * np.exp(mu + sd * rng.standard_normal(simulations)) + monthly_saving
+    target = goal.target_amount * ((1 + inflation) ** goal.years if goal.inflation_adjusted else 1.0)
+    return {"success_probability": float((balance >= target).mean()), "median_outcome": float(np.median(balance)),
+            "p10_outcome": float(np.quantile(balance, 0.1)), "target": target}
+
+
+def prioritize_goals(goals: Sequence[FinancialGoal], monthly_budget: float, expected_return: float) -> list[dict[str, Any]]:
+    """Fund goals in priority order from a monthly savings budget."""
+    remaining = monthly_budget
+    plan = []
+    for g in sorted(goals, key=lambda g: (g.priority, g.years)):
+        need = required_monthly_saving(g, expected_return)["monthly_saving"]
+        allocated = min(need, remaining)
+        remaining -= allocated
+        plan.append({"goal": g.name, "required": need, "allocated": allocated,
+                     "funded_share": safe_divide(allocated, need, 1.0)})
+    return plan
+
+
+def safe_withdrawal_rate(portfolio_value: float, years: int, expected_return: float, volatility: float,
+                         inflation: float = 0.025, target_success: float = 0.9, simulations: int = 3_000,
+                         seed: Optional[int] = 0) -> dict[str, float]:
+    """Highest inflation-adjusted withdrawal rate meeting a success probability."""
+    rng = np.random.default_rng(seed)
+    log_mu = math.log1p(expected_return) - 0.5 * volatility**2
+    shocks = np.exp(log_mu + volatility * rng.standard_normal((simulations, years)))
+
+    def success(rate: float) -> float:
+        bal = np.full(simulations, portfolio_value, dtype=float)
+        alive = np.ones(simulations, dtype=bool)
+        for y in range(years):
+            bal = bal - portfolio_value * rate * (1 + inflation) ** y
+            alive &= bal > 0
+            bal = np.maximum(bal, 0) * shocks[:, y]
+        return float(alive.mean())
+
+    lo, hi = 0.0, 0.2
+    for _ in range(30):
+        mid = (lo + hi) / 2
+        if success(mid) >= target_success:
+            lo = mid
+        else:
+            hi = mid
+    return {"safe_withdrawal_rate": lo, "annual_income": lo * portfolio_value, "success_probability": success(lo)}
+
+
+def mortgage_affordability(annual_income: float, monthly_debts: float, rate: float, years: int = 30, *,
+                           down_payment: float = 0.0, front_end_ratio: float = 0.28, back_end_ratio: float = 0.36,
+                           property_tax_rate: float = 0.012, insurance_rate: float = 0.004) -> dict[str, float]:
+    """Maximum home price under front-end and back-end debt-to-income limits."""
+    monthly_income = annual_income / 12
+    max_housing = min(front_end_ratio * monthly_income, back_end_ratio * monthly_income - monthly_debts)
+    require(max_housing > 0, "existing debts already exceed the back-end ratio")
+    r = rate / 12
+    n = years * 12
+    # Solve price: P&I(price - down) + (tax+ins)*price/12 = max_housing
+    pi_factor = r / (1 - (1 + r) ** -n) if r > 0 else 1 / n
+    escrow = (property_tax_rate + insurance_rate) / 12
+    price = (max_housing + down_payment * pi_factor) / (pi_factor + escrow)
+    loan = max(price - down_payment, 0.0)
+    return {"max_home_price": price, "loan_amount": loan, "monthly_payment": max_housing,
+            "principal_and_interest": loan * pi_factor, "escrow": price * escrow,
+            "loan_to_value": safe_divide(loan, price)}
+
+
+def refinance_breakeven(balance: float, current_rate: float, new_rate: float, remaining_years: int,
+                        closing_costs: float) -> dict[str, float]:
+    """Months to recover refinancing costs from lower payments."""
+    n = remaining_years * 12
+    old = annuity_payment(balance, current_rate / 12, n)
+    new = annuity_payment(balance + 0.0, new_rate / 12, n)
+    saving = old - new
+    return {"current_payment": old, "new_payment": new, "monthly_saving": saving,
+            "breakeven_months": closing_costs / saving if saving > 0 else float("inf"),
+            "lifetime_saving": saving * n - closing_costs}
+
+
+def progressive_tax(income: float, brackets: Sequence[tuple[float, float]]) -> dict[str, Any]:
+    """Tax under progressive brackets given as (upper_limit, rate); last limit may be inf."""
+    tax = 0.0
+    lower = 0.0
+    detail = []
+    for upper, rate in brackets:
+        taxable = max(0.0, min(income, upper) - lower)
+        tax += taxable * rate
+        if taxable > 0:
+            detail.append({"band": f"{lower:,.0f}-{upper:,.0f}" if math.isfinite(upper) else f"{lower:,.0f}+",
+                           "rate": rate, "tax": taxable * rate})
+        lower = upper
+        if income <= upper:
+            break
+    marginal = next((r for u, r in brackets if income <= u), brackets[-1][1])
+    return {"tax": tax, "effective_rate": safe_divide(tax, income, 0.0), "marginal_rate": marginal, "bands": detail}
+
+
+def after_tax_return(pre_tax_return: float, tax_rate: float, *, tax_drag_on: str = "all") -> float:
+    """Approximate after-tax return for a given tax treatment."""
+    require(tax_drag_on in {"all", "none"}, "tax_drag_on must be all or none")
+    return pre_tax_return * (1 - tax_rate) if tax_drag_on == "all" else pre_tax_return
+
+
+def net_worth_statement(assets: Mapping[str, float], liabilities: Mapping[str, float]) -> dict[str, Any]:
+    """Personal balance sheet with liquidity and leverage ratios."""
+    total_a = float(sum(assets.values()))
+    total_l = float(sum(liabilities.values()))
+    liquid = sum(v for k, v in assets.items() if any(w in k.lower() for w in ("cash", "checking", "savings", "money market")))
+    return {"total_assets": total_a, "total_liabilities": total_l, "net_worth": total_a - total_l,
+            "debt_to_assets": safe_divide(total_l, total_a, 0.0), "liquid_assets": liquid,
+            "largest_asset": max(assets, key=assets.get) if assets else None}
+
+
+def emergency_fund_status(liquid_savings: float, monthly_expenses: float, target_months: float = 6.0) -> dict[str, float]:
+    ensure_positive(monthly_expenses, "monthly_expenses")
+    months = liquid_savings / monthly_expenses
+    return {"months_covered": months, "target_months": target_months,
+            "shortfall": max(0.0, (target_months - months) * monthly_expenses)}
+
+
+def debt_payoff_plan(debts: Sequence[Mapping[str, float]], monthly_budget: float, method: str = "avalanche",
+                     max_months: int = 600) -> dict[str, Any]:
+    """Simulate avalanche (highest rate first) or snowball (smallest balance first) payoff."""
+    require(method in {"avalanche", "snowball"}, "method must be avalanche or snowball")
+    book = [{"name": d.get("name", f"debt{i}"), "balance": float(d["balance"]), "rate": float(d["rate"]),
+             "minimum": float(d.get("minimum", 0.0))} for i, d in enumerate(debts)]
+    require(monthly_budget >= sum(d["minimum"] for d in book), "budget does not cover minimum payments")
+    month = 0
+    interest_paid = 0.0
+    payoff_order = []
+    while any(d["balance"] > 0.005 for d in book) and month < max_months:
+        month += 1
+        for d in book:
+            if d["balance"] > 0:
+                i = d["balance"] * d["rate"] / 12
+                d["balance"] += i
+                interest_paid += i
+        budget = monthly_budget
+        for d in book:
+            pay = min(d["minimum"], d["balance"])
+            d["balance"] -= pay
+            budget -= pay
+        active = [d for d in book if d["balance"] > 0.005]
+        active.sort(key=(lambda d: -d["rate"]) if method == "avalanche" else (lambda d: d["balance"]))
+        for d in active:
+            if budget <= 0:
+                break
+            pay = min(budget, d["balance"])
+            d["balance"] -= pay
+            budget -= pay
+        for d in book:
+            if d["balance"] <= 0.005 and d["name"] not in payoff_order:
+                payoff_order.append(d["name"])
+    return {"months_to_debt_free": month, "total_interest": interest_paid, "payoff_order": payoff_order,
+            "method": method, "completed": all(d["balance"] <= 0.005 for d in book)}
