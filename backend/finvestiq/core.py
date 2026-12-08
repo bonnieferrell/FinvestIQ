@@ -14227,3 +14227,364 @@ def risk_limit_notifications(report: RiskReport, user_ids: Sequence[str], servic
         sent += service.broadcast(user_ids, "Risk limit breach", msg, category="risk",
                                   priority=NotificationPriority.HIGH, data=breach)
     return sent
+
+
+# =============================================================================
+# SECTION 71. REPORT GENERATION
+# =============================================================================
+
+
+class ReportFormat(str, enum.Enum):
+    JSON = "json"
+    MARKDOWN = "markdown"
+    HTML = "html"
+    CSV = "csv"
+
+
+def _flatten(prefix: str, value: Any, out: dict[str, Any]) -> None:
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            _flatten(f"{prefix}.{k}" if prefix else str(k), v, out)
+    elif isinstance(value, (list, tuple)) and value and all(isinstance(v, (int, float)) for v in value):
+        out[prefix] = ";".join(f"{v:.6g}" for v in value)
+    elif isinstance(value, (list, tuple)):
+        out[prefix] = json.dumps(to_jsonable(value))[:500]
+    else:
+        out[prefix] = value
+
+
+def flatten_result(result: Any) -> dict[str, Any]:
+    """Flatten a nested result into dotted keys for tabular export."""
+    out: dict[str, Any] = {}
+    _flatten("", to_jsonable(result), out)
+    return out
+
+
+def _csv_escape(value: Any) -> str:
+    text = "" if value is None else str(value)
+    # Neutralise spreadsheet formula injection.
+    if text and text[0] in "=+-@\t\r" and not re.fullmatch(r"-?\d+(\.\d+)?(e-?\d+)?", text):
+        text = "'" + text
+    if any(ch in text for ch in ',"\n'):
+        text = '"' + text.replace('"', '""') + '"'
+    return text
+
+
+def rows_to_csv(rows: Sequence[Mapping[str, Any]], columns: Optional[Sequence[str]] = None) -> str:
+    """Serialise a list of dicts to CSV (formula injection safe)."""
+    if not rows:
+        return ""
+    cols = list(columns) if columns else list(dict.fromkeys(k for r in rows for k in r))
+    lines = [",".join(_csv_escape(c) for c in cols)]
+    for r in rows:
+        lines.append(",".join(_csv_escape(to_jsonable(r.get(c))) for c in cols))
+    return "\n".join(lines) + "\n"
+
+
+def render_report(content: Any, fmt: Union[ReportFormat, str] = ReportFormat.JSON, *, title: str = "FinvestIQ Report") -> str:
+    """Render any analysis result into JSON, Markdown, HTML or CSV text."""
+    f = ReportFormat(fmt)
+    if isinstance(content, ResearchReport):
+        if f is ReportFormat.MARKDOWN:
+            return content.to_markdown()
+        if f is ReportFormat.HTML:
+            return content.to_html()
+    data = to_jsonable(content)
+    if f is ReportFormat.JSON:
+        return json.dumps({"title": title, "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+                           "data": data}, indent=2, sort_keys=True)
+    if f is ReportFormat.CSV:
+        if isinstance(data, list) and data and all(isinstance(r, Mapping) for r in data):
+            return rows_to_csv([flatten_result(r) for r in data])
+        flat = flatten_result(data)
+        return rows_to_csv([{"metric": k, "value": v} for k, v in flat.items()])
+    flat = flatten_result(data)
+    if f is ReportFormat.MARKDOWN:
+        lines = [f"# {title}", "", "| Metric | Value |", "|---|---|"]
+        for k, v in flat.items():
+            shown = f"{v:,.6g}" if isinstance(v, float) else str(v)
+            lines.append(f"| {k} | {shown.replace('|', '/')} |")
+        return "\n".join(lines) + "\n"
+    import html as _html
+
+    rows = "".join(f"<tr><th>{_html.escape(str(k))}</th><td>{_html.escape(f'{v:,.6g}' if isinstance(v, float) else str(v))}</td></tr>"
+                   for k, v in flat.items())
+    return f"<section><h1>{_html.escape(title)}</h1><table>{rows}</table></section>"
+
+
+@dataclass
+class ReportTemplate(ResultBase):
+    name: str
+    sections: list[str]
+    description: str = ""
+
+
+REPORT_TEMPLATES: dict[str, ReportTemplate] = {
+    "portfolio_risk": ReportTemplate("portfolio_risk", ["summary", "var", "drawdown", "stress", "concentration",
+                                                        "exposures", "breaches"], "Daily portfolio risk pack."),
+    "performance": ReportTemplate("performance", ["returns", "risk_adjusted", "benchmark", "attribution"],
+                                  "Monthly performance review."),
+    "company": ReportTemplate("company", ["performance", "dupont", "health", "cash_flow", "quality", "valuation"],
+                              "Fundamental company analysis."),
+}
+
+
+def risk_report_document(report: RiskReport, fmt: Union[ReportFormat, str] = ReportFormat.MARKDOWN) -> str:
+    """Render a :class:`RiskReport` as a formatted risk pack."""
+    f = ReportFormat(fmt)
+    if f in (ReportFormat.JSON, ReportFormat.CSV):
+        return render_report(risk_dashboard_payload(report), f, title=f"Risk report: {report.portfolio}")
+    sections = [
+        ReportSection("Headline", " ".join(report.commentary), risk_dashboard_payload(report)["headline"]),
+        ReportSection("Value at Risk", " ".join(explain_var(v) for v in report.var.values())),
+        ReportSection("Drawdowns", f"Maximum drawdown {report.drawdown['max_drawdown']:.2%}, currently "
+                                   f"{report.drawdown['current_drawdown']:.2%} below the peak, underwater "
+                                   f"{report.drawdown['time_underwater_pct']:.0%} of the time."),
+        ReportSection("Stress Tests", "; ".join(f"{s['scenario']}: {s['return']:.1%}" for s in report.stress_tests)),
+        ReportSection("Limit Breaches", "None." if not report.limit_breaches else
+                      "; ".join(f"{b.get('type')} {b.get('name', '')} {b.get('value')}" for b in report.limit_breaches)),
+    ]
+    doc = ResearchReport(title=f"Risk Report: {report.portfolio}", subject=report.portfolio,
+                         generated_at=report.as_of, rating=f"{report.risk_rating} ({report.risk_score:.0f}/100)",
+                         summary=report.commentary[0] if report.commentary else "", sections=sections)
+    return doc.to_markdown() if f is ReportFormat.MARKDOWN else doc.to_html()
+
+
+# =============================================================================
+# SECTION 72. WORKFLOW ORCHESTRATION AND CACHING
+# =============================================================================
+
+
+class TTLCache:
+    """Thread-safe LRU cache with per-entry time-to-live."""
+
+    def __init__(self, max_size: int = 1024, ttl_seconds: float = 300.0) -> None:
+        self.max_size = ensure_int(max_size, "max_size", minimum=1)
+        self.ttl = float(ttl_seconds)
+        self._data: OrderedDict[Any, tuple[float, Any]] = OrderedDict()
+        self._lock = threading.Lock()
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        with self._lock:
+            item = self._data.get(key)
+            if item is None or time.monotonic() - item[0] > self.ttl:
+                if item is not None:
+                    del self._data[key]
+                self.misses += 1
+                return default
+            self._data.move_to_end(key)
+            self.hits += 1
+            return item[1]
+
+    def set(self, key: Any, value: Any) -> None:
+        with self._lock:
+            self._data[key] = (time.monotonic(), value)
+            self._data.move_to_end(key)
+            while len(self._data) > self.max_size:
+                self._data.popitem(last=False)
+
+    def invalidate(self, prefix: Optional[str] = None) -> int:
+        with self._lock:
+            if prefix is None:
+                n = len(self._data)
+                self._data.clear()
+                return n
+            keys = [k for k in self._data if str(k).startswith(prefix)]
+            for k in keys:
+                del self._data[k]
+            return len(keys)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
+def cache_key(*parts: Any) -> str:
+    """Stable hash key for arbitrary (JSON-able) arguments."""
+    return hashlib.sha256(json.dumps(to_jsonable(parts), sort_keys=True, default=str).encode()).hexdigest()
+
+
+def cached(cache: TTLCache, namespace: str) -> Callable:
+    """Memoise a function in a :class:`TTLCache` keyed by its arguments."""
+    def decorator(func: Callable) -> Callable:
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            key = f"{namespace}:{cache_key(args, kwargs)}"
+            hit = cache.get(key, _MISSING)
+            if hit is not _MISSING:
+                return hit
+            value = func(*args, **kwargs)
+            cache.set(key, value)
+            return value
+        return wrapper
+    return decorator
+
+
+_MISSING = object()
+
+
+class RateLimiter:
+    """Token bucket rate limiter keyed by client identifier."""
+
+    def __init__(self, rate_per_minute: int = 120, burst: Optional[int] = None) -> None:
+        self.rate = rate_per_minute / 60.0
+        self.capacity = float(burst or rate_per_minute)
+        self._buckets: dict[str, tuple[float, float]] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key: str, cost: float = 1.0, now: Optional[float] = None) -> bool:
+        t = time.monotonic() if now is None else now
+        with self._lock:
+            tokens, last = self._buckets.get(key, (self.capacity, t))
+            tokens = min(self.capacity, tokens + (t - last) * self.rate)
+            if tokens >= cost:
+                self._buckets[key] = (tokens - cost, t)
+                return True
+            self._buckets[key] = (tokens, t)
+            return False
+
+    def retry_after(self, key: str, cost: float = 1.0) -> float:
+        tokens, _ = self._buckets.get(key, (self.capacity, time.monotonic()))
+        return max(0.0, (cost - tokens) / self.rate)
+
+
+@dataclass
+class PipelineStep:
+    name: str
+    func: Callable[..., Any]
+    depends_on: list[str] = field(default_factory=list)
+    retries: int = 0
+    optional: bool = False
+
+
+@dataclass
+class PipelineRun(ResultBase):
+    pipeline: str
+    status: str
+    results: dict[str, Any]
+    errors: dict[str, str]
+    timings_ms: dict[str, float]
+    order: list[str]
+
+
+class AnalysisPipeline:
+    """Small DAG executor for multi-step analytics workflows.
+
+    Each step receives the shared context plus the outputs of its
+    dependencies as keyword arguments.  Failures of optional steps are
+    recorded without aborting the pipeline.
+    """
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.steps: dict[str, PipelineStep] = {}
+
+    def add(self, name: str, func: Callable[..., Any], *, depends_on: Sequence[str] = (), retries: int = 0,
+            optional: bool = False) -> "AnalysisPipeline":
+        require(name not in self.steps, f"duplicate step '{name}'")
+        self.steps[name] = PipelineStep(name, func, list(depends_on), retries, optional)
+        return self
+
+    def order(self) -> list[str]:
+        indeg = {n: 0 for n in self.steps}
+        for s in self.steps.values():
+            for d in s.depends_on:
+                require(d in self.steps, f"step '{s.name}' depends on unknown step '{d}'")
+                indeg[s.name] += 1
+        ready = deque(sorted(n for n, k in indeg.items() if k == 0))
+        out = []
+        while ready:
+            n = ready.popleft()
+            out.append(n)
+            for s in self.steps.values():
+                if n in s.depends_on:
+                    indeg[s.name] -= 1
+                    if indeg[s.name] == 0:
+                        ready.append(s.name)
+        require(len(out) == len(self.steps), "pipeline contains a cycle")
+        return out
+
+    def run(self, **context: Any) -> PipelineRun:
+        results: dict[str, Any] = {}
+        errors: dict[str, str] = {}
+        timings: dict[str, float] = {}
+        status = "success"
+        order = self.order()
+        for name in order:
+            step = self.steps[name]
+            if any(d in errors for d in step.depends_on):
+                errors[name] = "skipped: dependency failed"
+                continue
+            kwargs = {**context, **{d: results[d] for d in step.depends_on}}
+            attempt = 0
+            start = time.perf_counter()
+            while True:
+                try:
+                    results[name] = step.func(**kwargs)
+                    break
+                except Exception as exc:  # noqa: BLE001 - recorded in the run
+                    attempt += 1
+                    if attempt > step.retries:
+                        errors[name] = f"{type(exc).__name__}: {exc}"
+                        if not step.optional:
+                            status = "failed"
+                        elif status == "success":
+                            status = "partial"
+                        break
+            timings[name] = (time.perf_counter() - start) * 1000
+            if status == "failed":
+                break
+        return PipelineRun(self.name, status, results, errors, timings, order)
+
+
+def due_diligence_pipeline() -> AnalysisPipeline:
+    """Reference pipeline: statements -> ratios, quality, valuation -> report."""
+    pipe = AnalysisPipeline("company_due_diligence")
+    pipe.add("ratios", lambda company, **_: {r.name: r.value for r in compute_ratios(company.latest, company.previous)})
+    pipe.add("quality", lambda company, **_: earnings_quality(company.latest, company.previous))
+    pipe.add("valuation", lambda company, wacc_rate=0.09, **_: dcf_from_company(company, wacc_rate=wacc_rate),
+             optional=True)
+    pipe.add("report", lambda company, wacc_rate=0.09, ratios=None, quality=None, **_:
+             company_research_report(company, wacc_rate=wacc_rate), depends_on=["ratios", "quality"])
+    return pipe
+
+
+class JobRegistry:
+    """Tracks background analytics jobs (used by the Celery integration and API)."""
+
+    def __init__(self) -> None:
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+
+    def create(self, kind: str, owner_id: Optional[str], params: Mapping[str, Any]) -> str:
+        job_id = str(uuid.uuid4())
+        with self._lock:
+            self._jobs[job_id] = {"job_id": job_id, "kind": kind, "owner_id": owner_id, "params": dict(params),
+                                  "status": "queued", "progress": 0.0, "result": None, "error": None,
+                                  "created_at": _dt.datetime.now(_dt.timezone.utc).isoformat()}
+        return job_id
+
+    def update(self, job_id: str, **fields: Any) -> None:
+        with self._lock:
+            if job_id not in self._jobs:
+                raise NotFoundError(f"job '{job_id}' not found")
+            self._jobs[job_id].update(fields)
+
+    def get(self, job_id: str) -> dict[str, Any]:
+        with self._lock:
+            if job_id not in self._jobs:
+                raise NotFoundError(f"job '{job_id}' not found")
+            return dict(self._jobs[job_id])
+
+    def run_inline(self, job_id: str, func: Callable[[], Any]) -> dict[str, Any]:
+        self.update(job_id, status="running", progress=0.1)
+        try:
+            self.update(job_id, status="completed", progress=1.0, result=to_jsonable(func()))
+        except Exception as exc:  # noqa: BLE001
+            self.update(job_id, status="failed", error=str(exc))
+        return self.get(job_id)
+
+    def list(self, owner_id: Optional[str] = None) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(j) for j in self._jobs.values() if owner_id is None or j["owner_id"] == owner_id]
