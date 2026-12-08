@@ -10263,3 +10263,163 @@ def exposure_limits_check(summary: Mapping[str, Any], limits: Mapping[str, float
         if abs(float(value)) > limit:
             breaches.append({"metric": key, "value": float(value), "limit": float(limit)})
     return breaches
+
+
+# =============================================================================
+# SECTION 51. RISK REPORTING
+# =============================================================================
+
+
+@dataclass
+class RiskLimits(ResultBase):
+    var_99_pct: float = 0.05
+    max_drawdown: float = 0.25
+    gross_exposure: float = 1.5
+    single_name: float = 0.10
+    sector: float = 0.30
+    tracking_error: float = 0.06
+    beta_range: tuple[float, float] = (0.7, 1.3)
+
+
+@dataclass
+class RiskReport(ResultBase):
+    portfolio: str
+    as_of: str
+    nav: float
+    volatility: float
+    var: dict[str, VaRResult]
+    expected_shortfall_99: float
+    drawdown: dict[str, Any]
+    exposures: dict[str, Any]
+    concentration: dict[str, Any]
+    stress_tests: list[dict[str, Any]]
+    liquidity: Optional[dict[str, Any]]
+    risk_contributions: dict[str, float]
+    limit_breaches: list[dict[str, Any]]
+    risk_score: float
+    risk_rating: str
+    commentary: list[str]
+
+
+def _risk_rating(score: float) -> str:
+    if score >= 80:
+        return "very high"
+    if score >= 60:
+        return "high"
+    if score >= 40:
+        return "moderate"
+    if score >= 20:
+        return "low"
+    return "very low"
+
+
+def build_risk_report(
+    portfolio: Portfolio,
+    asset_returns: pd.DataFrame,
+    *,
+    benchmark_returns: Optional[ArrayLike] = None,
+    limits: Optional[RiskLimits] = None,
+    as_of: Optional[str] = None,
+) -> RiskReport:
+    """Aggregate every risk engine into a single report for a portfolio.
+
+    ``asset_returns`` holds daily returns with one column per holding symbol.
+    """
+    lim = limits or RiskLimits()
+    symbols = portfolio.symbols
+    missing = [s for s in symbols if s not in asset_returns.columns]
+    require(not missing, "asset returns are missing for some holdings", missing=missing)
+    rets = asset_returns[symbols].dropna()
+    require(len(rets) >= 60, "at least 60 return observations are required")
+    w = portfolio.weight_vector(symbols) * portfolio.invested_value / portfolio.total_value
+    port_ret = rets.to_numpy() @ w
+    nav = portfolio.total_value
+    cov = np.cov(rets.to_numpy(), rowvar=False) * TRADING_DAYS_PER_YEAR
+    cov = np.atleast_2d(cov)
+    vol = portfolio_volatility(w, cov)
+    var95 = historical_var(port_ret, 0.95, 1, nav)
+    var99 = historical_var(port_ret, 0.99, 1, nav)
+    pvar99 = parametric_var(port_ret, 0.99, 1, nav)
+    dd = drawdown_statistics(port_ret)
+    exposures = exposure_summary(portfolio)
+    conc = concentration_report(portfolio, single_name_limit=lim.single_name, sector_limit=lim.sector)
+    stress = stress_test_suite(portfolio)[:5]
+    liq = liquidity_profile(portfolio) if any(h.adv for h in portfolio.holdings) else None
+    try:
+        rc = risk_contributions(w, cov)["percent"]
+        rc_map = {s: float(v) for s, v in zip(symbols, rc)}
+    except ValidationError:
+        rc_map = {}
+    breaches = list(conc["limit_breaches"])
+    if var99.var > lim.var_99_pct:
+        breaches.append({"type": "var_99", "value": var99.var, "limit": lim.var_99_pct})
+    if abs(dd["max_drawdown"]) > lim.max_drawdown:
+        breaches.append({"type": "max_drawdown", "value": dd["max_drawdown"], "limit": -lim.max_drawdown})
+    if exposures["gross_exposure"] > lim.gross_exposure:
+        breaches.append({"type": "gross_exposure", "value": exposures["gross_exposure"], "limit": lim.gross_exposure})
+    commentary: list[str] = []
+    if benchmark_returns is not None:
+        b = as_array(benchmark_returns, "benchmark_returns")
+        b = b[-len(port_ret):]
+        te = tracking_error(port_ret[-len(b):], b)
+        beta = estimate_beta(port_ret[-len(b):], b)["beta"]
+        if te > lim.tracking_error:
+            breaches.append({"type": "tracking_error", "value": te, "limit": lim.tracking_error})
+        if not lim.beta_range[0] <= beta <= lim.beta_range[1]:
+            breaches.append({"type": "beta", "value": beta, "limit": list(lim.beta_range)})
+        commentary.append(f"Ex-post tracking error is {te:.1%} with a beta of {beta:.2f}.")
+    # Composite 0-100 score: volatility, tail risk, drawdown and concentration.
+    score = (
+        clamp(vol / 0.40, 0, 1) * 35
+        + clamp(var99.expected_shortfall / 0.08, 0, 1) * 25
+        + clamp(abs(dd["max_drawdown"]) / 0.5, 0, 1) * 20
+        + clamp(conc["hhi"] / 0.3, 0, 1) * 20
+    )
+    commentary.insert(0, f"Annualised volatility is {vol:.1%}; 1-day 99% VaR is {var99.var:.2%} of NAV "
+                         f"({var99.var_amount:,.0f}).")
+    worst = stress[0] if stress else None
+    if worst:
+        commentary.append(f"The worst stress scenario is '{worst['scenario']}' with a {worst['return']:.1%} loss.")
+    if conc["limit_breaches"]:
+        commentary.append(f"{len(conc['limit_breaches'])} concentration limit(s) are breached.")
+    if rc_map:
+        top = max(rc_map.items(), key=lambda kv: kv[1])
+        commentary.append(f"{top[0]} contributes the most risk ({top[1]:.0%} of volatility).")
+    return RiskReport(
+        portfolio=portfolio.name,
+        as_of=as_of or _dt.date.today().isoformat(),
+        nav=nav,
+        volatility=vol,
+        var={"historical_95": var95, "historical_99": var99, "parametric_99": pvar99},
+        expected_shortfall_99=var99.expected_shortfall,
+        drawdown=dd,
+        exposures=exposures,
+        concentration=conc,
+        stress_tests=[{k: v for k, v in s.items() if k != "positions"} for s in stress],
+        liquidity=liq,
+        risk_contributions=rc_map,
+        limit_breaches=breaches,
+        risk_score=float(score),
+        risk_rating=_risk_rating(score),
+        commentary=commentary,
+    )
+
+
+def risk_dashboard_payload(report: RiskReport) -> dict[str, Any]:
+    """Compact JSON payload for the risk dashboard cards and charts."""
+    return {
+        "headline": {
+            "nav": report.nav,
+            "volatility": report.volatility,
+            "var_99": report.var["historical_99"].var,
+            "es_99": report.expected_shortfall_99,
+            "max_drawdown": report.drawdown["max_drawdown"],
+            "risk_score": report.risk_score,
+            "risk_rating": report.risk_rating,
+        },
+        "risk_contributions": [{"symbol": k, "share": v} for k, v in report.risk_contributions.items()],
+        "stress": [{"scenario": s["scenario"], "return": s["return"]} for s in report.stress_tests],
+        "sectors": [{"sector": k, "weight": v} for k, v in report.concentration["sector_weights"].items()],
+        "breaches": report.limit_breaches,
+        "commentary": report.commentary,
+    }
