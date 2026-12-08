@@ -1589,3 +1589,171 @@ def validate_statements(period: FinancialPeriod) -> list[str]:
     if period.income.effective_tax_rate > 0.6:
         warnings.append("effective tax rate above 60%")
     return warnings
+
+
+# =============================================================================
+# SECTION 5. HORIZONTAL AND VERTICAL ANALYSIS
+# =============================================================================
+
+
+def _statement_items(statement: Any) -> dict[str, float]:
+    """Raw and derived line items of a statement as a flat dict."""
+    items = {
+        f.name: float(getattr(statement, f.name))
+        for f in dataclasses.fields(statement)
+        if f.name != "period"
+    }
+    if hasattr(statement, "derived"):
+        items.update(statement.derived())
+    return items
+
+
+@dataclass
+class HorizontalLine(ResultBase):
+    item: str
+    previous: float
+    current: float
+    change: float
+    change_pct: float
+
+
+def horizontal_analysis(previous: Any, current: Any, *, include_zero: bool = False) -> list[HorizontalLine]:
+    """Period-over-period change of every line item of two statements."""
+    require(type(previous) is type(current), "statements must be of the same type")
+    prev_items = _statement_items(previous)
+    curr_items = _statement_items(current)
+    out: list[HorizontalLine] = []
+    for key, curr in curr_items.items():
+        prev = prev_items.get(key, 0.0)
+        if not include_zero and prev == 0 and curr == 0:
+            continue
+        out.append(
+            HorizontalLine(
+                item=key,
+                previous=prev,
+                current=curr,
+                change=curr - prev,
+                change_pct=pct_change(curr, prev),
+            )
+        )
+    return out
+
+
+def trend_analysis(values: Sequence[float], base_index: int = 0) -> list[float]:
+    """Index a series to 100 at ``base_index`` (trend percentages)."""
+    require(len(values) > base_index, "base_index out of range")
+    base = values[base_index]
+    require(base != 0, "base value cannot be zero")
+    return [100.0 * v / base for v in values]
+
+
+def multi_period_growth(company: CompanyFinancials, statement: str, item: str) -> dict[str, Any]:
+    """Growth profile of a line item across all periods of a company."""
+    values = company.series(statement, item)
+    labels = [p.period for p in company.periods]
+    growth = [float("nan")] + [pct_change(values[i], values[i - 1]) for i in range(1, len(values))]
+    years = len(values) - 1
+    try:
+        compound = cagr(values[0], values[-1], years) if years > 0 else float("nan")
+    except ValidationError:
+        compound = float("nan")
+    finite = [g for g in growth if math.isfinite(g)]
+    return {
+        "item": item,
+        "periods": labels,
+        "values": values,
+        "growth": growth,
+        "cagr": compound,
+        "average_growth": float(np.mean(finite)) if finite else float("nan"),
+        "growth_volatility": float(np.std(finite, ddof=1)) if len(finite) > 1 else float("nan"),
+    }
+
+
+@dataclass
+class VerticalLine(ResultBase):
+    item: str
+    amount: float
+    percent_of_base: float
+
+
+def vertical_analysis(statement: Any, base_item: Optional[str] = None) -> list[VerticalLine]:
+    """Common-size analysis.
+
+    Income statements default to revenue as base, balance sheets to total
+    assets and cash flow statements to operating cash flow.
+    """
+    if base_item is None:
+        if isinstance(statement, IncomeStatement):
+            base_item = "revenue"
+        elif isinstance(statement, BalanceSheet):
+            base_item = "total_assets"
+        elif isinstance(statement, CashFlowStatement):
+            base_item = "operating_cash_flow"
+        else:
+            raise ValidationError("base_item is required for unknown statement types")
+    items = _statement_items(statement)
+    require(base_item in items, f"unknown base item '{base_item}'")
+    base = items[base_item]
+    require(abs(base) > EPSILON, f"base item '{base_item}' is zero")
+    return [
+        VerticalLine(item=k, amount=v, percent_of_base=v / base)
+        for k, v in items.items()
+        if v != 0
+    ]
+
+
+def common_size_table(company: CompanyFinancials, statement: str = "income") -> pd.DataFrame:
+    """Common-size percentages for every period as a DataFrame."""
+    columns: dict[str, dict[str, float]] = {}
+    for period in company.periods:
+        stmt = {"income": period.income, "balance": period.balance, "cash_flow": period.cash_flow}[statement]
+        columns[period.period] = {line.item: line.percent_of_base for line in vertical_analysis(stmt)}
+    return pd.DataFrame(columns).fillna(0.0)
+
+
+def balance_sheet_structure(balance: BalanceSheet) -> dict[str, float]:
+    """Key structural proportions of the balance sheet."""
+    ta = balance.total_assets
+    return {
+        "current_assets_share": safe_divide(balance.current_assets, ta),
+        "fixed_assets_share": safe_divide(balance.ppe_net, ta),
+        "intangible_share": safe_divide(balance.goodwill + balance.intangibles, ta),
+        "cash_share": safe_divide(balance.cash + balance.short_term_investments, ta),
+        "liabilities_share": safe_divide(balance.total_liabilities, ta),
+        "equity_share": safe_divide(balance.total_equity, ta),
+        "debt_share": safe_divide(balance.total_debt, ta),
+        "short_term_debt_share_of_debt": safe_divide(balance.short_term_debt, balance.total_debt),
+    }
+
+
+def income_statement_structure(income: IncomeStatement) -> dict[str, float]:
+    """Margin cascade of an income statement."""
+    rev = income.revenue
+    return {
+        "gross_margin": safe_divide(income.gross_profit, rev),
+        "sga_ratio": safe_divide(income.selling_general_admin, rev),
+        "rd_ratio": safe_divide(income.research_development, rev),
+        "ebitda_margin": safe_divide(income.ebitda, rev),
+        "operating_margin": safe_divide(income.operating_income, rev),
+        "pretax_margin": safe_divide(income.pretax_income, rev),
+        "net_margin": safe_divide(income.net_income, rev),
+        "tax_burden": safe_divide(income.income_tax, income.pretax_income),
+    }
+
+
+def cash_flow_structure(cash_flow: CashFlowStatement) -> dict[str, float]:
+    """Composition of the sources and uses of cash."""
+    ocf = cash_flow.operating_cash_flow
+    return {
+        "net_income_share_of_ocf": safe_divide(cash_flow.net_income, ocf),
+        "non_cash_addbacks_share": safe_divide(
+            cash_flow.depreciation_amortization + cash_flow.stock_based_compensation + cash_flow.deferred_taxes,
+            ocf,
+        ),
+        "working_capital_share": safe_divide(cash_flow.change_in_working_capital, ocf),
+        "capex_to_ocf": safe_divide(abs(cash_flow.capital_expenditure), ocf),
+        "shareholder_returns_to_ocf": safe_divide(
+            abs(cash_flow.dividends_paid) + abs(cash_flow.share_buybacks), ocf
+        ),
+        "fcf_conversion": safe_divide(cash_flow.free_cash_flow, cash_flow.net_income),
+    }
