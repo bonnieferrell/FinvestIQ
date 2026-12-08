@@ -6674,3 +6674,202 @@ def cointegration_test(y: ArrayLike, x: ArrayLike, alpha: float = 0.05) -> dict[
         pass
     return {"test": test, "hedge_ratio": reg.coefficients["x"], "intercept": reg.coefficients["const"],
             "spread_zscore": float(zscore(spread)[-1]), "half_life": half_life}
+
+
+# =============================================================================
+# SECTION 30. SCENARIO AND SENSITIVITY ANALYSIS
+# =============================================================================
+
+
+@dataclass
+class Scenario(ResultBase):
+    """A named set of input overrides with an optional probability."""
+
+    name: str
+    overrides: dict[str, Any]
+    probability: Optional[float] = None
+    description: str = ""
+
+
+def run_scenarios(
+    model: Callable[..., float],
+    base_inputs: Mapping[str, Any],
+    scenarios: Sequence[Scenario],
+) -> dict[str, Any]:
+    """Evaluate a model under each scenario and compute the probability-weighted value."""
+    require(len(scenarios) >= 1, "at least one scenario is required")
+    base_value = float(model(**base_inputs))
+    rows = []
+    for sc in scenarios:
+        unknown = set(sc.overrides) - set(base_inputs)
+        require(not unknown, f"scenario '{sc.name}' overrides unknown inputs", unknown=sorted(unknown))
+        value = float(model(**{**base_inputs, **sc.overrides}))
+        rows.append({"scenario": sc.name, "value": value, "change": value - base_value,
+                     "change_pct": pct_change(value, base_value), "probability": sc.probability})
+    probs = [sc.probability for sc in scenarios]
+    expected = None
+    if all(p is not None for p in probs):
+        total = float(sum(probs))  # type: ignore[arg-type]
+        require(abs(total - 1.0) < 1e-6, "scenario probabilities must sum to 1", total=total)
+        expected = float(sum(r["value"] * r["probability"] for r in rows))
+    values = [r["value"] for r in rows]
+    return {"base_value": base_value, "scenarios": rows, "expected_value": expected,
+            "range": [min(values), max(values)]}
+
+
+def one_way_sensitivity(
+    model: Callable[..., float],
+    base_inputs: Mapping[str, Any],
+    variable: str,
+    values: Sequence[float],
+) -> list[dict[str, float]]:
+    """Model output as a single input varies."""
+    require(variable in base_inputs, f"unknown input '{variable}'")
+    base = float(model(**base_inputs))
+    out = []
+    for v in values:
+        result = float(model(**{**base_inputs, variable: v}))
+        out.append({"input": float(v), "output": result, "change_pct": pct_change(result, base)})
+    return out
+
+
+def two_way_sensitivity(
+    model: Callable[..., float],
+    base_inputs: Mapping[str, Any],
+    row_variable: str,
+    row_values: Sequence[float],
+    col_variable: str,
+    col_values: Sequence[float],
+) -> pd.DataFrame:
+    """Output grid across two inputs (data table)."""
+    for name in (row_variable, col_variable):
+        require(name in base_inputs, f"unknown input '{name}'")
+    data = {}
+    for cv in col_values:
+        col = {}
+        for rv in row_values:
+            try:
+                col[rv] = float(model(**{**base_inputs, row_variable: rv, col_variable: cv}))
+            except (ValidationError, ZeroDivisionError):
+                col[rv] = float("nan")
+        data[cv] = col
+    frame = pd.DataFrame(data)
+    frame.index.name = row_variable
+    frame.columns.name = col_variable
+    return frame
+
+
+def tornado_analysis(
+    model: Callable[..., float],
+    base_inputs: Mapping[str, Any],
+    ranges: Mapping[str, tuple[float, float]],
+) -> list[dict[str, float]]:
+    """Low/high swings for each input, sorted by impact (tornado chart data)."""
+    base = float(model(**base_inputs))
+    rows = []
+    for name, (low, high) in ranges.items():
+        require(name in base_inputs, f"unknown input '{name}'")
+        lo_val = float(model(**{**base_inputs, name: low}))
+        hi_val = float(model(**{**base_inputs, name: high}))
+        rows.append({"variable": name, "low_input": low, "high_input": high, "low_output": lo_val,
+                     "high_output": hi_val, "swing": abs(hi_val - lo_val), "base": base})
+    return sorted(rows, key=lambda r: r["swing"], reverse=True)
+
+
+def elasticity(model: Callable[..., float], base_inputs: Mapping[str, Any], variable: str, bump: float = 0.01) -> float:
+    """Percentage change in output for a 1% change in an input (arc elasticity)."""
+    x0 = float(base_inputs[variable])
+    require(x0 != 0, "cannot compute elasticity around a zero input")
+    up = float(model(**{**base_inputs, variable: x0 * (1 + bump)}))
+    down = float(model(**{**base_inputs, variable: x0 * (1 - bump)}))
+    base = float(model(**base_inputs))
+    require(base != 0, "cannot compute elasticity around a zero output")
+    return (up - down) / (2 * bump * base)
+
+
+def breakeven_input(
+    model: Callable[..., float],
+    base_inputs: Mapping[str, Any],
+    variable: str,
+    target: float = 0.0,
+    bounds: tuple[float, float] = (-1e6, 1e6),
+) -> float:
+    """Value of ``variable`` at which model output equals ``target``."""
+    func = lambda v: float(model(**{**base_inputs, variable: v})) - target  # noqa: E731
+    lo, hi = bounds
+    grid = np.linspace(lo, hi, 2001)
+    vals = [func(g) for g in grid]
+    for i in range(len(grid) - 1):
+        if vals[i] == 0:
+            return float(grid[i])
+        if vals[i] * vals[i + 1] < 0:
+            return float(sopt.brentq(func, grid[i], grid[i + 1]))
+    raise ConvergenceError("no breakeven found within the bounds", details={"bounds": list(bounds)})
+
+
+def monte_carlo_sensitivity(
+    model: Callable[..., float],
+    base_inputs: Mapping[str, Any],
+    distributions: Mapping[str, Mapping[str, Any]],
+    trials: int = 5_000,
+    seed: Optional[int] = None,
+) -> dict[str, Any]:
+    """Propagate input uncertainty through a model.
+
+    ``distributions`` maps input names to specs such as
+    ``{"dist": "normal", "mean": .., "std": ..}``, ``{"dist": "uniform",
+    "low": .., "high": ..}`` or ``{"dist": "triangular", "low", "mode", "high"}``.
+    Returns output percentiles and Spearman rank correlations of each input
+    with the output (a global sensitivity measure).
+    """
+    rng = np.random.default_rng(seed)
+    samples: dict[str, np.ndarray] = {}
+    for name, spec in distributions.items():
+        require(name in base_inputs, f"unknown input '{name}'")
+        kind = spec.get("dist", "normal")
+        if kind == "normal":
+            samples[name] = rng.normal(spec["mean"], spec["std"], trials)
+        elif kind == "uniform":
+            samples[name] = rng.uniform(spec["low"], spec["high"], trials)
+        elif kind == "triangular":
+            samples[name] = rng.triangular(spec["low"], spec["mode"], spec["high"], trials)
+        elif kind == "lognormal":
+            samples[name] = rng.lognormal(spec["mean"], spec["sigma"], trials)
+        else:
+            raise ValidationError(f"unknown distribution '{kind}' for '{name}'")
+    outputs = np.empty(trials)
+    for i in range(trials):
+        inputs = dict(base_inputs)
+        for name in samples:
+            inputs[name] = float(samples[name][i])
+        try:
+            outputs[i] = float(model(**inputs))
+        except (ValidationError, ZeroDivisionError, ConvergenceError):
+            outputs[i] = np.nan
+    valid = np.isfinite(outputs)
+    out_v = outputs[valid]
+    require(out_v.size > 10, "too few valid simulation trials")
+    importance = {
+        name: float(sstats.spearmanr(arr[valid], out_v)[0]) for name, arr in samples.items()
+    }
+    return {
+        "trials": int(valid.sum()),
+        "mean": float(out_v.mean()),
+        "std": float(out_v.std(ddof=1)),
+        "percentiles": {f"p{p}": float(np.percentile(out_v, p)) for p in (5, 25, 50, 75, 95)},
+        "rank_correlations": dict(sorted(importance.items(), key=lambda kv: -abs(kv[1]))),
+        "failed_trials": int((~valid).sum()),
+    }
+
+
+def macro_scenario_library() -> list[Scenario]:
+    """Standard macroeconomic scenarios used across the platform."""
+    return [
+        Scenario("base", {}, 0.5, "Consensus growth and inflation path."),
+        Scenario("bull", {"revenue_growth": 0.12, "margin": 0.22, "discount_rate": 0.085}, 0.2,
+                 "Strong demand, operating leverage and easing rates."),
+        Scenario("bear", {"revenue_growth": 0.02, "margin": 0.15, "discount_rate": 0.10}, 0.2,
+                 "Demand slowdown with margin compression."),
+        Scenario("stagflation", {"revenue_growth": 0.01, "margin": 0.12, "discount_rate": 0.12}, 0.1,
+                 "Weak growth combined with sticky inflation and higher rates."),
+    ]
