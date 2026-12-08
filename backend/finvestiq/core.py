@@ -7371,3 +7371,143 @@ def run_strategy_backtest(
         out["benchmark_metrics"] = backtest_metrics(bench_ret)
         out["excess_return"] = result.metrics["annual_return"] - out["benchmark_metrics"]["annual_return"]
     return out
+
+
+# =============================================================================
+# SECTION 33. WALK-FORWARD OPTIMISATION
+# =============================================================================
+
+
+def parameter_grid(space: Mapping[str, Sequence[Any]]) -> list[dict[str, Any]]:
+    """Cartesian product of parameter values."""
+    keys = list(space)
+    return [dict(zip(keys, combo)) for combo in itertools.product(*(space[k] for k in keys))]
+
+
+def grid_search_strategy(
+    name: str,
+    prices: pd.DataFrame,
+    space: Mapping[str, Sequence[Any]],
+    *,
+    objective: str = "sharpe_ratio",
+    cost_model: Optional[TransactionCostModel] = None,
+    skip_invalid: bool = True,
+) -> list[dict[str, Any]]:
+    """Backtest every parameter combination and rank by an objective metric."""
+    results = []
+    for params in parameter_grid(space):
+        try:
+            res = run_strategy_backtest(name, prices, parameters=params, cost_model=cost_model)["result"]
+        except ValidationError:
+            if skip_invalid:
+                continue
+            raise
+        score = res.metrics.get(objective, float("nan"))
+        results.append({"parameters": params, "score": float(score) if math.isfinite(score) else float("-inf"),
+                        "metrics": res.metrics})
+    require(bool(results), "no valid parameter combinations")
+    return sorted(results, key=lambda r: r["score"], reverse=True)
+
+
+def walk_forward(
+    name: str,
+    prices: pd.DataFrame,
+    space: Mapping[str, Sequence[Any]],
+    *,
+    train_size: int = 504,
+    test_size: int = 126,
+    objective: str = "sharpe_ratio",
+    anchored: bool = False,
+    cost_model: Optional[TransactionCostModel] = None,
+) -> dict[str, Any]:
+    """Walk-forward optimisation with rolling (or anchored) in-sample windows.
+
+    For each fold the best parameters on the training window are applied
+    out-of-sample on the following test window; the out-of-sample returns
+    are stitched together.  Warm-up history from the training window is
+    passed to the strategy so indicators are defined on the first test day.
+    """
+    n = len(prices)
+    require(n >= train_size + test_size, "not enough data for one walk-forward fold")
+    folds = []
+    oos_returns: list[float] = []
+    start = 0
+    while start + train_size + test_size <= n:
+        train_start = 0 if anchored else start
+        train = prices.iloc[train_start : start + train_size]
+        test_end = start + train_size + test_size
+        ranking = grid_search_strategy(name, train, space, objective=objective, cost_model=cost_model)
+        best = ranking[0]["parameters"]
+        window = prices.iloc[train_start:test_end]
+        weights = build_strategy(name, **best).generate_weights(window)
+        bt = Backtester(window, cost_model=cost_model, allow_short=bool((weights < 0).any().any()),
+                        max_leverage=max(1.0, float(weights.abs().sum(axis=1).max())))
+        res = bt.run(weights)
+        test_returns = res.returns[-test_size:]
+        oos_returns.extend(test_returns)
+        folds.append({
+            "train_start": str(prices.index[train_start]),
+            "test_start": str(prices.index[start + train_size]),
+            "test_end": str(prices.index[test_end - 1]),
+            "best_parameters": best,
+            "in_sample_score": ranking[0]["score"],
+            "out_of_sample_return": float(np.prod(1 + np.asarray(test_returns)) - 1),
+        })
+        start += test_size
+    oos = np.asarray(oos_returns)
+    in_scores = [f["in_sample_score"] for f in folds]
+    oos_metrics = backtest_metrics(oos) if len(oos) > 2 else {}
+    efficiency = safe_divide(oos_metrics.get("sharpe_ratio", float("nan")), float(np.mean(in_scores)))
+    return {"folds": folds, "out_of_sample_metrics": oos_metrics, "walk_forward_efficiency": efficiency,
+            "out_of_sample_returns": oos.tolist()}
+
+
+def probability_of_backtest_overfitting(performance_matrix: Any, n_splits: int = 8) -> dict[str, float]:
+    """Combinatorially symmetric cross-validation (Bailey et al.) estimate of PBO.
+
+    ``performance_matrix`` has periods as rows and strategy configurations as
+    columns (per-period returns).  Returns the probability that the in-sample
+    best configuration underperforms the median out of sample.
+    """
+    m = as_matrix(performance_matrix, "performance_matrix", min_rows=n_splits * 2)
+    require(m.shape[1] >= 2, "need at least two configurations")
+    require(n_splits % 2 == 0, "n_splits must be even")
+    blocks = np.array_split(np.arange(m.shape[0]), n_splits)
+    logits = []
+    for combo in itertools.combinations(range(n_splits), n_splits // 2):
+        is_idx = np.concatenate([blocks[i] for i in combo])
+        oos_idx = np.concatenate([blocks[i] for i in range(n_splits) if i not in combo])
+
+        def sharpe(idx: np.ndarray) -> np.ndarray:
+            sub = m[idx]
+            sd = sub.std(axis=0, ddof=1)
+            return np.divide(sub.mean(axis=0), sd, out=np.zeros(m.shape[1]), where=sd > 0)
+
+        best = int(np.argmax(sharpe(is_idx)))
+        oos_sr = sharpe(oos_idx)
+        rank = sstats.rankdata(oos_sr)[best] / (m.shape[1] + 1)
+        logits.append(math.log(rank / (1 - rank)))
+    logits_arr = np.array(logits)
+    return {"pbo": float((logits_arr <= 0).mean()), "combinations": len(logits),
+            "median_logit": float(np.median(logits_arr))}
+
+
+def deflated_sharpe_ratio(observed_sharpe: float, n_trials: int, n_obs: int, skew: float = 0.0,
+                          kurtosis: float = 3.0, sharpe_variance: Optional[float] = None) -> dict[str, float]:
+    """Bailey & Lopez de Prado deflated Sharpe ratio for multiple testing.
+
+    Sharpe inputs are per-period (not annualised).
+    """
+    ensure_int(n_trials, "n_trials", minimum=1)
+    ensure_int(n_obs, "n_obs", minimum=2)
+    var_sr = sharpe_variance if sharpe_variance is not None else 1.0 / n_obs
+    euler = 0.5772156649
+    if n_trials > 1:
+        expected_max = math.sqrt(var_sr) * ((1 - euler) * sstats.norm.ppf(1 - 1 / n_trials)
+                                            + euler * sstats.norm.ppf(1 - 1 / (n_trials * math.e)))
+    else:
+        expected_max = 0.0
+    denom = math.sqrt(max(1 - skew * observed_sharpe + (kurtosis - 1) / 4 * observed_sharpe**2, EPSILON))
+    z = (observed_sharpe - expected_max) * math.sqrt(n_obs - 1) / denom
+    return {"deflated_sharpe_probability": float(sstats.norm.cdf(z)), "expected_max_sharpe": float(expected_max),
+            "z_score": float(z)}
