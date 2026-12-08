@@ -2312,3 +2312,252 @@ def indirect_cash_flow_bridge(
         steps.append((f"change_in_{name}", effect))
         total += effect
     return {"steps": [{"item": k, "amount": v} for k, v in steps], "operating_cash_flow": total}
+
+
+# =============================================================================
+# SECTION 9. EARNINGS QUALITY AND DISTRESS MODELS
+# =============================================================================
+
+
+@dataclass
+class AltmanZScore(ResultBase):
+    score: float
+    zone: str
+    components: dict[str, float]
+    model: str
+
+
+def altman_z_score(
+    period: FinancialPeriod,
+    *,
+    model: str = "public_manufacturing",
+    market_value_equity: Optional[float] = None,
+) -> AltmanZScore:
+    """Altman Z-score bankruptcy predictor.
+
+    Models: ``public_manufacturing`` (original 1968), ``private`` (Z') and
+    ``non_manufacturing`` (Z'' for services / emerging markets).
+    """
+    inc, bal = period.income, period.balance
+    ta = bal.total_assets
+    require(ta > 0, "total assets must be positive for the Z-score")
+    retained = bal.common_equity  # retained earnings proxy when not reported separately
+    x1 = bal.working_capital / ta
+    x2 = retained / ta
+    x3 = inc.operating_income / ta
+    mve = market_value_equity if market_value_equity is not None else period.market_cap
+    tl = max(bal.total_liabilities, EPSILON)
+    x5 = inc.revenue / ta
+    if model == "public_manufacturing":
+        x4 = mve / tl
+        score = 1.2 * x1 + 1.4 * x2 + 3.3 * x3 + 0.6 * x4 + 1.0 * x5
+        zone = "safe" if score > 2.99 else "grey" if score >= 1.81 else "distress"
+    elif model == "private":
+        x4 = bal.total_equity / tl
+        score = 0.717 * x1 + 0.847 * x2 + 3.107 * x3 + 0.420 * x4 + 0.998 * x5
+        zone = "safe" if score > 2.9 else "grey" if score >= 1.23 else "distress"
+    elif model == "non_manufacturing":
+        x4 = bal.total_equity / tl
+        score = 6.56 * x1 + 3.26 * x2 + 6.72 * x3 + 1.05 * x4
+        zone = "safe" if score > 2.6 else "grey" if score >= 1.1 else "distress"
+    else:
+        raise ValidationError(f"unknown Altman model '{model}'")
+    return AltmanZScore(
+        score=score,
+        zone=zone,
+        components={"x1": x1, "x2": x2, "x3": x3, "x4": x4, "x5": x5},
+        model=model,
+    )
+
+
+@dataclass
+class PiotroskiFScore(ResultBase):
+    score: int
+    signals: dict[str, int]
+    strength: str
+
+
+def piotroski_f_score(current: FinancialPeriod, previous: FinancialPeriod) -> PiotroskiFScore:
+    """Piotroski nine-point fundamental strength score."""
+    ci, cb, cc = current.income, current.balance, current.cash_flow
+    pi, pb = previous.income, previous.balance
+    roa_c = safe_divide(ci.net_income, pb.total_assets or cb.total_assets, 0.0)
+    roa_p = safe_divide(pi.net_income, pb.total_assets, 0.0)
+    cfo_ta = safe_divide(cc.operating_cash_flow, pb.total_assets or cb.total_assets, 0.0)
+    lev_c = safe_divide(cb.long_term_debt, cb.total_assets, 0.0)
+    lev_p = safe_divide(pb.long_term_debt, pb.total_assets, 0.0)
+    cr_c = safe_divide(cb.current_assets, cb.current_liabilities, 0.0)
+    cr_p = safe_divide(pb.current_assets, pb.current_liabilities, 0.0)
+    gm_c = safe_divide(ci.gross_profit, ci.revenue, 0.0)
+    gm_p = safe_divide(pi.gross_profit, pi.revenue, 0.0)
+    at_c = safe_divide(ci.revenue, pb.total_assets or cb.total_assets, 0.0)
+    at_p = safe_divide(pi.revenue, pb.total_assets, 0.0)
+    shares_c = ci.shares_diluted or ci.shares_basic
+    shares_p = pi.shares_diluted or pi.shares_basic
+    signals = {
+        "positive_roa": int(roa_c > 0),
+        "positive_cfo": int(cc.operating_cash_flow > 0),
+        "improving_roa": int(roa_c > roa_p),
+        "accruals": int(cfo_ta > roa_c),
+        "lower_leverage": int(lev_c <= lev_p),
+        "higher_current_ratio": int(cr_c > cr_p),
+        "no_dilution": int(shares_c <= shares_p),
+        "higher_gross_margin": int(gm_c > gm_p),
+        "higher_asset_turnover": int(at_c > at_p),
+    }
+    score = sum(signals.values())
+    strength = "strong" if score >= 7 else "average" if score >= 4 else "weak"
+    return PiotroskiFScore(score=score, signals=signals, strength=strength)
+
+
+@dataclass
+class BeneishMScore(ResultBase):
+    score: float
+    likely_manipulator: bool
+    indices: dict[str, float]
+
+
+def beneish_m_score(current: FinancialPeriod, previous: FinancialPeriod) -> BeneishMScore:
+    """Beneish eight-variable earnings manipulation model.
+
+    A score above -1.78 flags a likely manipulator (the threshold used in
+    the original paper).
+    """
+    ci, cb, cc = current.income, current.balance, current.cash_flow
+    pi, pb = previous.income, previous.balance
+
+    def ratio(a: float, b: float) -> float:
+        val = safe_divide(a, b, 1.0)
+        return val if math.isfinite(val) else 1.0
+
+    dsri = ratio(safe_divide(cb.receivables, ci.revenue, 0.0), safe_divide(pb.receivables, pi.revenue, 0.0))
+    gm_p = safe_divide(pi.gross_profit, pi.revenue, 0.0)
+    gm_c = safe_divide(ci.gross_profit, ci.revenue, 0.0)
+    gmi = ratio(gm_p, gm_c)
+    aq_c = 1 - safe_divide(cb.current_assets + cb.ppe_net, cb.total_assets, 0.0)
+    aq_p = 1 - safe_divide(pb.current_assets + pb.ppe_net, pb.total_assets, 0.0)
+    aqi = ratio(aq_c, aq_p)
+    sgi = ratio(ci.revenue, pi.revenue)
+    dep_p = safe_divide(pi.depreciation_amortization, pi.depreciation_amortization + pb.ppe_net, 0.0)
+    dep_c = safe_divide(ci.depreciation_amortization, ci.depreciation_amortization + cb.ppe_net, 0.0)
+    depi = ratio(dep_p, dep_c)
+    sgai = ratio(safe_divide(ci.selling_general_admin, ci.revenue, 0.0),
+                 safe_divide(pi.selling_general_admin, pi.revenue, 0.0))
+    lvgi = ratio(safe_divide(cb.total_liabilities, cb.total_assets, 0.0),
+                 safe_divide(pb.total_liabilities, pb.total_assets, 0.0))
+    tata = safe_divide(ci.operating_income - cc.operating_cash_flow, cb.total_assets, 0.0)
+    score = (
+        -4.84
+        + 0.920 * dsri
+        + 0.528 * gmi
+        + 0.404 * aqi
+        + 0.892 * sgi
+        + 0.115 * depi
+        - 0.172 * sgai
+        + 4.679 * tata
+        - 0.327 * lvgi
+    )
+    return BeneishMScore(
+        score=score,
+        likely_manipulator=score > -1.78,
+        indices={"dsri": dsri, "gmi": gmi, "aqi": aqi, "sgi": sgi, "depi": depi,
+                 "sgai": sgai, "lvgi": lvgi, "tata": tata},
+    )
+
+
+def sloan_accrual_ratio(period: FinancialPeriod, previous: Optional[FinancialPeriod] = None) -> float:
+    """Balance-sheet-free accrual ratio: (NI - CFO - CFI) / average assets.
+
+    Values beyond +/-10% are associated with low earnings persistence.
+    """
+    inc, cf = period.income, period.cash_flow
+    avg_assets = _avg(period.balance.total_assets, previous.balance.total_assets if previous else None)
+    return safe_divide(inc.net_income - cf.operating_cash_flow - cf.investing_cash_flow, avg_assets)
+
+
+def cash_flow_accrual_ratio(period: FinancialPeriod, previous: FinancialPeriod) -> float:
+    """Balance-sheet accrual ratio based on change in net operating assets."""
+    def noa(b: BalanceSheet) -> float:
+        operating_assets = b.total_assets - b.cash - b.short_term_investments
+        operating_liabilities = b.total_liabilities - b.total_debt
+        return operating_assets - operating_liabilities
+
+    n1, n0 = noa(period.balance), noa(previous.balance)
+    return safe_divide(n1 - n0, (n1 + n0) / 2.0)
+
+
+@dataclass
+class EarningsQualityReport(ResultBase):
+    score: float
+    grade: str
+    sloan_accrual_ratio: float
+    cash_conversion: float
+    beneish: Optional[BeneishMScore]
+    piotroski: Optional[PiotroskiFScore]
+    altman: Optional[AltmanZScore]
+    red_flags: list[str]
+    strengths: list[str]
+
+
+def earnings_quality(period: FinancialPeriod, previous: Optional[FinancialPeriod] = None) -> EarningsQualityReport:
+    """Aggregate earnings-quality assessment on a 0-100 scale."""
+    red: list[str] = []
+    good: list[str] = []
+    score = 50.0
+    sloan = sloan_accrual_ratio(period, previous)
+    conversion = safe_divide(period.cash_flow.operating_cash_flow, period.income.net_income)
+    if math.isfinite(sloan):
+        if abs(sloan) > 0.10:
+            score -= 15
+            red.append(f"Sloan accrual ratio of {sloan:.1%} is outside the +/-10% safe band.")
+        else:
+            score += 10
+            good.append("Accruals are within a normal range.")
+    if math.isfinite(conversion):
+        if conversion >= 1.0:
+            score += 15
+            good.append("Earnings are fully backed by operating cash flow.")
+        elif conversion < 0.7:
+            score -= 15
+            red.append("Less than 70% of net income converts into operating cash flow.")
+    beneish = piotroski = None
+    if previous is not None:
+        beneish = beneish_m_score(period, previous)
+        if beneish.likely_manipulator:
+            score -= 20
+            red.append(f"Beneish M-score of {beneish.score:.2f} exceeds the -1.78 threshold.")
+        else:
+            score += 10
+            good.append("Beneish M-score does not indicate manipulation.")
+        piotroski = piotroski_f_score(period, previous)
+        score += (piotroski.score - 4.5) * 3
+        dso_now = efficiency_ratios(period.balance, period.income)["days_sales_outstanding"]
+        dso_prev = efficiency_ratios(previous.balance, previous.income)["days_sales_outstanding"]
+        if math.isfinite(dso_now) and math.isfinite(dso_prev) and dso_now > dso_prev * 1.2:
+            score -= 5
+            red.append("Days sales outstanding rose by more than 20%, a possible revenue recognition concern.")
+    altman: Optional[AltmanZScore] = None
+    if period.balance.total_assets > 0:
+        try:
+            altman = altman_z_score(period, model="public_manufacturing" if period.share_price else "private")
+            if altman.zone == "distress":
+                score -= 10
+                red.append("Altman Z-score places the company in the distress zone.")
+        except ValidationError:
+            altman = None
+    if period.cash_flow.stock_based_compensation > 0.1 * max(period.cash_flow.operating_cash_flow, EPSILON):
+        score -= 5
+        red.append("Stock-based compensation exceeds 10% of operating cash flow.")
+    score = clamp(score, 0.0, 100.0)
+    grade = "A" if score >= 80 else "B" if score >= 65 else "C" if score >= 50 else "D" if score >= 35 else "F"
+    return EarningsQualityReport(
+        score=score,
+        grade=grade,
+        sloan_accrual_ratio=sloan,
+        cash_conversion=conversion,
+        beneish=beneish,
+        piotroski=piotroski,
+        altman=altman,
+        red_flags=red,
+        strengths=good,
+    )
