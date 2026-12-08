@@ -11401,3 +11401,260 @@ def event_study(asset_returns: ArrayLike, market_returns: ArrayLike, event_indic
     return {"events": len(ars), "offsets": list(range(lo_, hi_ + 1)), "average_abnormal_returns": aar.tolist(),
             "cumulative_abnormal_returns": car.tolist(), "t_statistics": t.tolist(),
             "total_car": float(total_car.mean()), "car_t_statistic": car_t}
+
+
+# =============================================================================
+# SECTION 56. FOREIGN EXCHANGE ANALYSIS
+# =============================================================================
+
+
+def parse_currency_pair(pair: str) -> tuple[str, str]:
+    """Split 'EURUSD', 'EUR/USD' or 'eur-usd' into (base, quote)."""
+    cleaned = re.sub(r"[^A-Za-z]", "", pair).upper()
+    require(len(cleaned) == 6, f"invalid currency pair '{pair}'")
+    return cleaned[:3], cleaned[3:]
+
+
+def cross_rate(rate_a: float, pair_a: str, rate_b: float, pair_b: str, target: str) -> float:
+    """Derive a cross rate from two quotes sharing a common currency.
+
+    Example: EURUSD 1.10 and USDJPY 150 give EURJPY 165.
+    """
+    graph: dict[str, dict[str, float]] = defaultdict(dict)
+    for rate, pair in ((rate_a, pair_a), (rate_b, pair_b)):
+        ensure_positive(rate, "rate")
+        b, q = parse_currency_pair(pair)
+        graph[b][q] = rate
+        graph[q][b] = 1.0 / rate
+    base, quote = parse_currency_pair(target)
+    if quote in graph[base]:
+        return graph[base][quote]
+    for mid in graph[base]:
+        if quote in graph[mid]:
+            return graph[base][mid] * graph[mid][quote]
+    raise ValidationError(f"cannot derive {target} from {pair_a} and {pair_b}")
+
+
+def triangular_arbitrage(rates: Mapping[str, float], fee: float = 0.0) -> list[dict[str, Any]]:
+    """Search all currency triangles for arbitrage after a proportional fee per leg."""
+    graph: dict[str, dict[str, float]] = defaultdict(dict)
+    for pair, rate in rates.items():
+        b, q = parse_currency_pair(pair)
+        graph[b][q] = rate * (1 - fee)
+        graph[q][b] = (1.0 / rate) * (1 - fee)
+    found = []
+    currencies = sorted(graph)
+    for a, b, c in itertools.permutations(currencies, 3):
+        if b in graph[a] and c in graph[b] and a in graph[c]:
+            gross = graph[a][b] * graph[b][c] * graph[c][a]
+            if gross > 1 + 1e-12 and a == min(a, b, c):
+                found.append({"path": [a, b, c, a], "gross_return": gross - 1})
+    return sorted(found, key=lambda r: -r["gross_return"])
+
+
+def forward_rate_irp(spot: float, domestic_rate: float, foreign_rate: float, years: float,
+                     *, continuous: bool = False) -> float:
+    """Covered interest parity forward (spot quoted as domestic per unit of foreign)."""
+    ensure_positive(spot, "spot")
+    if continuous:
+        return spot * math.exp((domestic_rate - foreign_rate) * years)
+    return spot * ((1 + domestic_rate) / (1 + foreign_rate)) ** years
+
+
+def forward_points(spot: float, forward: float, pip_factor: float = 1e4) -> float:
+    """Forward premium or discount expressed in pips."""
+    return (forward - spot) * pip_factor
+
+
+def covered_interest_deviation(spot: float, forward: float, domestic_rate: float, foreign_rate: float,
+                               years: float) -> dict[str, float]:
+    """Cross-currency basis: deviation of the market forward from CIP."""
+    theoretical = forward_rate_irp(spot, domestic_rate, foreign_rate, years)
+    implied_domestic = (forward / spot) ** (1 / years) * (1 + foreign_rate) - 1
+    return {"theoretical_forward": theoretical, "market_forward": forward,
+            "mispricing_pct": forward / theoretical - 1, "basis_bp": (implied_domestic - domestic_rate) * 1e4}
+
+
+def uncovered_interest_parity_expectation(spot: float, domestic_rate: float, foreign_rate: float, years: float = 1.0) -> float:
+    """Expected future spot implied by uncovered interest parity."""
+    return forward_rate_irp(spot, domestic_rate, foreign_rate, years)
+
+
+def purchasing_power_parity(spot: float, domestic_inflation: float, foreign_inflation: float, years: float = 1.0) -> dict[str, float]:
+    """Relative PPP expected spot and the implied over/undervaluation."""
+    expected = spot * ((1 + domestic_inflation) / (1 + foreign_inflation)) ** years
+    return {"ppp_expected_spot": expected, "expected_change": expected / spot - 1}
+
+
+def real_exchange_rate(spot: float, domestic_price_index: float, foreign_price_index: float) -> float:
+    """Real exchange rate = S * P_foreign / P_domestic."""
+    return spot * foreign_price_index / domestic_price_index
+
+
+def carry_trade_return(spot_start: float, spot_end: float, funding_rate: float, investment_rate: float,
+                       years: float = 1.0, *, invest_in_base: bool = True) -> dict[str, float]:
+    """Return of borrowing the funding currency to invest in the high-yield currency.
+
+    With ``invest_in_base`` the investment currency is the pair's base
+    currency (a rise in the quote rate is a gain).
+    """
+    fx = spot_end / spot_start - 1 if invest_in_base else spot_start / spot_end - 1
+    carry = (investment_rate - funding_rate) * years
+    total = (1 + investment_rate * years) * (1 + fx) - (1 + funding_rate * years)
+    return {"carry": carry, "fx_return": fx, "total_return": total}
+
+
+def fx_volatility_analysis(rates: ArrayLike, periods: Union[int, str] = "daily") -> dict[str, float]:
+    """Volatility profile of an exchange rate series."""
+    r = log_returns(rates)
+    n = periods_per_year(periods)
+    return {"realized_vol": float(r.std(ddof=1) * math.sqrt(n)),
+            "vol_1m": float(r[-21:].std(ddof=1) * math.sqrt(n)) if len(r) >= 21 else float("nan"),
+            "vol_3m": float(r[-63:].std(ddof=1) * math.sqrt(n)) if len(r) >= 63 else float("nan"),
+            "skewness": float(sstats.skew(r)), "kurtosis": float(sstats.kurtosis(r)),
+            "max_daily_move": float(np.abs(r).max())}
+
+
+def currency_strength_index(pair_closes: Mapping[str, ArrayLike], window: int = 21) -> dict[str, float]:
+    """Average performance of each currency against all others over a window."""
+    scores: dict[str, list[float]] = defaultdict(list)
+    for pair, closes in pair_closes.items():
+        c = as_array(closes, pair, min_length=window + 1)
+        change = float(c[-1] / c[-window - 1] - 1)
+        base, quote = parse_currency_pair(pair)
+        scores[base].append(change)
+        scores[quote].append(-change)
+    return dict(sorted(((ccy, float(np.mean(v))) for ccy, v in scores.items()), key=lambda kv: -kv[1]))
+
+
+def fx_hedge_analysis(foreign_asset_returns: ArrayLike, fx_returns: ArrayLike, hedge_cost_annual: float = 0.0,
+                      periods: Union[int, str] = "monthly") -> dict[str, Any]:
+    """Compare unhedged, fully hedged and optimally hedged foreign returns."""
+    a = as_array(foreign_asset_returns, "foreign_asset_returns", min_length=12)
+    f = as_array(fx_returns, "fx_returns", min_length=12)
+    ensure_same_length(a, f, names=["asset", "fx"])
+    n = periods_per_year(periods)
+    cost = hedge_cost_annual / n
+    unhedged = (1 + a) * (1 + f) - 1
+    hedged = a - cost
+    combined = unhedged
+    h_opt = float(np.cov(combined, f, ddof=1)[0, 1] / np.var(f, ddof=1))
+    h_opt = clamp(h_opt, 0.0, 1.0)
+    optimal = unhedged - h_opt * f - h_opt * cost
+    vol = lambda x: float(np.std(x, ddof=1) * math.sqrt(n))  # noqa: E731
+    return {"unhedged_vol": vol(unhedged), "hedged_vol": vol(hedged), "optimal_hedge_ratio": h_opt,
+            "optimal_vol": vol(optimal), "unhedged_return": annualized_return(unhedged, n),
+            "hedged_return": annualized_return(hedged, n), "optimal_return": annualized_return(optimal, n)}
+
+
+def garman_kohlhagen_price(spot: float, strike: float, t: float, domestic_rate: float, foreign_rate: float,
+                           vol: float, option_type: Union[OptionType, str] = OptionType.CALL) -> float:
+    """FX option price (Black-Scholes with the foreign rate as dividend yield)."""
+    return black_scholes_price(spot, strike, t, domestic_rate, vol, option_type, dividend=foreign_rate)
+
+
+# =============================================================================
+# SECTION 57. CRYPTOCURRENCY ANALYSIS
+# =============================================================================
+
+
+def crypto_volatility(prices: ArrayLike) -> dict[str, float]:
+    """Volatility metrics annualised on 365 trading days."""
+    r = log_returns(prices)
+    n = CRYPTO_DAYS_PER_YEAR
+    return {"annualized_vol": float(r.std(ddof=1) * math.sqrt(n)),
+            "vol_7d": float(r[-7:].std(ddof=1) * math.sqrt(n)) if len(r) >= 7 else float("nan"),
+            "vol_30d": float(r[-30:].std(ddof=1) * math.sqrt(n)) if len(r) >= 30 else float("nan"),
+            "downside_vol": float(np.sqrt(np.mean(np.minimum(r, 0) ** 2)) * math.sqrt(n)),
+            "largest_daily_drop": float(r.min()), "largest_daily_gain": float(r.max())}
+
+
+def nvt_ratio(market_cap: float, daily_onchain_volume: ArrayLike, window: int = 28) -> float:
+    """Network Value to Transactions ratio using a smoothed transaction volume."""
+    v = as_array(daily_onchain_volume, "daily_onchain_volume", min_length=window)
+    return safe_divide(market_cap, float(v[-window:].mean()))
+
+
+def mvrv_ratio(market_cap: float, realized_cap: float) -> dict[str, Any]:
+    """Market value to realised value with a valuation zone."""
+    ratio = safe_divide(market_cap, realized_cap)
+    zone = "overheated" if ratio > 3.5 else "elevated" if ratio > 2.0 else "undervalued" if ratio < 1.0 else "fair"
+    return {"mvrv": ratio, "zone": zone}
+
+
+def stock_to_flow(circulating_supply: float, annual_issuance: float) -> float:
+    """Stock-to-flow scarcity ratio."""
+    ensure_positive(annual_issuance, "annual_issuance")
+    return circulating_supply / annual_issuance
+
+
+def halving_schedule(block_height: int, initial_reward: float = 50.0, interval: int = 210_000,
+                     blocks_per_day: float = 144.0) -> dict[str, Any]:
+    """Current block reward, next halving height and estimated days remaining."""
+    ensure_int(block_height, "block_height", minimum=0)
+    era = block_height // interval
+    next_height = (era + 1) * interval
+    return {"era": era, "current_reward": initial_reward / 2**era, "next_halving_height": next_height,
+            "blocks_remaining": next_height - block_height,
+            "estimated_days_remaining": (next_height - block_height) / blocks_per_day}
+
+
+def funding_rate_carry(funding_rates: ArrayLike, periods_per_day: int = 3) -> dict[str, float]:
+    """Annualised perpetual swap funding (positive means longs pay shorts)."""
+    f = as_array(funding_rates, "funding_rates")
+    annual = float(f.mean() * periods_per_day * 365)
+    return {"average_rate": float(f.mean()), "annualized": annual,
+            "positive_share": float((f > 0).mean()), "basis_trade_yield": annual}
+
+
+def futures_basis(spot: float, futures_price: float, days_to_expiry: float) -> dict[str, float]:
+    """Annualised futures basis (cash-and-carry yield)."""
+    ensure_positive(spot, "spot")
+    ensure_positive(days_to_expiry, "days_to_expiry")
+    basis = futures_price / spot - 1
+    return {"basis": basis, "annualized_basis": (1 + basis) ** (365 / days_to_expiry) - 1,
+            "structure": "contango" if basis > 0 else "backwardation"}
+
+
+def crypto_correlation_regime(crypto_returns: ArrayLike, equity_returns: ArrayLike, window: int = 30) -> dict[str, Any]:
+    """Rolling correlation of a crypto asset with equities and its current regime."""
+    rc = rolling_correlation(crypto_returns, equity_returns, window)
+    current = float(rc[-1])
+    label = "risk-on (highly correlated)" if current > 0.5 else "decoupled" if abs(current) < 0.2 else "moderately correlated"
+    return {"current": current, "average": float(np.nanmean(rc)), "regime": label, "series": rc.tolist()}
+
+
+def onchain_activity_score(active_addresses: ArrayLike, transactions: ArrayLike, window: int = 30) -> dict[str, float]:
+    """Growth of network activity versus its trailing average."""
+    a = as_array(active_addresses, "active_addresses", min_length=2 * window)
+    t = as_array(transactions, "transactions", min_length=2 * window)
+    a_g = float(a[-window:].mean() / a[-2 * window : -window].mean() - 1)
+    t_g = float(t[-window:].mean() / t[-2 * window : -window].mean() - 1)
+    return {"address_growth": a_g, "transaction_growth": t_g, "activity_score": 50 + 50 * math.tanh((a_g + t_g) * 2)}
+
+
+def analyze_crypto(symbol: str, prices: ArrayLike, *, equity_prices: Optional[ArrayLike] = None,
+                   market_cap: Optional[float] = None, realized_cap: Optional[float] = None) -> dict[str, Any]:
+    """Combined crypto asset dashboard."""
+    p = as_array(prices, "prices", min_length=60)
+    r = simple_returns(p)
+    out: dict[str, Any] = {
+        "symbol": symbol.upper(),
+        "price": float(p[-1]),
+        "change_24h": float(p[-1] / p[-2] - 1),
+        "change_7d": float(p[-1] / p[-8] - 1),
+        "change_30d": float(p[-1] / p[-31] - 1),
+        "volatility": crypto_volatility(p),
+        "max_drawdown": max_drawdown(r)["max_drawdown"],
+        "rsi_14": float(rsi(p)[-1]),
+        "trend": detect_trend(p).direction.value,
+        "sharpe_ratio": sharpe_ratio(r, periods="crypto_daily"),
+    }
+    if equity_prices is not None:
+        e = as_array(equity_prices, "equity_prices")
+        n = min(len(e), len(p))
+        out["equity_correlation"] = crypto_correlation_regime(simple_returns(p[-n:]), simple_returns(e[-n:]))
+        out["equity_correlation"].pop("series", None)
+    if market_cap is not None and realized_cap is not None:
+        out["mvrv"] = mvrv_ratio(market_cap, realized_cap)
+    return out
