@@ -22753,8 +22753,9 @@ def risk_neutral_density(strikes: ArrayLike, call_prices: ArrayLike, rate: float
 def implied_move(straddle_price: float, spot: float) -> dict[str, float]:
     """Market-implied expected absolute move from an ATM straddle (~0.8 x straddle / spot)."""
     ensure_positive(spot, "spot")
+    # For a normal move, E|X| = sigma * sqrt(2/pi), and an ATM straddle prices E|X|.
     expected_abs = straddle_price / spot
-    return {"expected_move_pct": expected_abs * math.sqrt(math.pi / 2) * math.sqrt(2 / math.pi),
+    return {"expected_move_pct": expected_abs,
             "one_sd_move_pct": expected_abs * math.sqrt(math.pi / 2), "breakeven_up": spot + straddle_price,
             "breakeven_down": spot - straddle_price}
 
@@ -22800,3 +22801,321 @@ def bootstrap_hazard_rates(cds_spreads: Mapping[float, float], recovery: float =
     return {"tenors": tenors, "hazard_rates": hazards,
             "survival": {t: survival(t) for t in tenors},
             "cumulative_pd": {t: 1 - survival(t) for t in tenors}}
+
+
+# =============================================================================
+# SECTION 161. PRIVATE CREDIT AND PROJECT FINANCE
+# =============================================================================
+
+
+def yield_to_three_year(price: float, coupon_rate: float, upfront_fee: float, maturity_years: float,
+                        frequency: int = 4) -> float:
+    """Private credit convention: yield assuming repayment at par after three years (fees amortised)."""
+    horizon = min(3.0, maturity_years)
+    effective_price = price - upfront_fee
+    return bond_ytm(effective_price, 100.0, coupon_rate, horizon, frequency)
+
+
+def floating_rate_coupon(base_rate: float, spread: float, floor: float = 0.0) -> float:
+    """All-in coupon of a floating rate loan with a base-rate floor."""
+    return max(base_rate, floor) + spread
+
+
+def covenant_headroom(actual: Mapping[str, float], covenants: Mapping[str, tuple[str, float]]) -> list[dict[str, Any]]:
+    """Distance to each financial covenant. ``covenants`` map metric -> ("max"|"min", threshold)."""
+    rows = []
+    for metric, (kind, limit) in covenants.items():
+        value = actual.get(metric)
+        if value is None:
+            continue
+        if kind == "max":
+            headroom = (limit - value) / limit
+            ebitda_cushion = 1 - value / limit if metric.endswith("ebitda") else None
+        else:
+            headroom = (value - limit) / limit
+            ebitda_cushion = 1 - limit / value if value else None
+        rows.append({"metric": metric, "value": value, "limit": limit, "type": kind, "headroom": headroom,
+                     "breached": headroom < 0, "ebitda_cushion": ebitda_cushion,
+                     "status": "breach" if headroom < 0 else "tight" if headroom < 0.15 else "comfortable"})
+    return rows
+
+
+def unitranche_returns(principal: float, spread: float, base_rates: Sequence[float], oid: float, years: int,
+                       *, default_probability: float = 0.02, recovery: float = 0.7) -> dict[str, float]:
+    """Expected annual return of a unitranche loan after expected losses."""
+    coupons = [floating_rate_coupon(b, spread) for b in base_rates[:years]]
+    gross = float(np.mean(coupons)) + oid / years
+    loss = default_probability * (1 - recovery)
+    return {"gross_yield": gross, "expected_loss_rate": loss, "net_expected_return": gross - loss}
+
+
+def cfads_sculpting(cfads: ArrayLike, target_dscr: float, debt_rate: float) -> dict[str, Any]:
+    """Debt sculpting: debt service = CFADS / target DSCR; debt sized as the PV of that service."""
+    c = as_array(cfads, "cfads", min_length=1)
+    ensure_positive(target_dscr, "target_dscr")
+    service = c / target_dscr
+    debt = float(np.sum(service / (1 + debt_rate) ** np.arange(1, len(c) + 1)))
+    bal = debt
+    rows = []
+    for t, s in enumerate(service, start=1):
+        interest = bal * debt_rate
+        principal = s - interest
+        bal -= principal
+        rows.append({"year": t, "cfads": float(c[t - 1]), "debt_service": float(s), "interest": interest,
+                     "principal": principal, "balance": max(bal, 0.0), "dscr": target_dscr})
+    return {"debt_capacity": debt, "schedule": rows}
+
+
+def project_finance_ratios(cfads: ArrayLike, debt_service: ArrayLike, debt_outstanding: float, discount_rate: float) -> dict[str, float]:
+    """Minimum/average DSCR, LLCR and PLCR of a project."""
+    c = as_array(cfads, "cfads")
+    s = as_array(debt_service, "debt_service")
+    ensure_same_length(c, s, names=["cfads", "debt_service"])
+    dscr = c / np.where(s == 0, np.nan, s)
+    disc = (1 + discount_rate) ** -np.arange(1, len(c) + 1)
+    pv_cfads = float(np.sum(c * disc))
+    return {"minimum_dscr": float(np.nanmin(dscr)), "average_dscr": float(np.nanmean(dscr)),
+            "llcr": pv_cfads / debt_outstanding, "plcr": pv_cfads / debt_outstanding}
+
+
+# =============================================================================
+# SECTION 162. CORPORATE CREDIT RATING MODEL
+# =============================================================================
+
+
+RATING_SCALE: list[str] = ["AAA", "AA+", "AA", "AA-", "A+", "A", "A-", "BBB+", "BBB", "BBB-", "BB+", "BB", "BB-",
+                           "B+", "B", "B-", "CCC+", "CCC", "CCC-", "CC", "C", "D"]
+
+_RATING_GRID: dict[str, list[tuple[float, int]]] = {
+    # metric -> list of (threshold, notch) checked in order; higher_is_better implied by ordering.
+    "debt_to_ebitda": [(1.0, 1), (1.5, 3), (2.0, 5), (3.0, 8), (4.0, 11), (5.0, 13), (6.0, 15), (1e9, 17)],
+    "ebitda_interest_coverage": [(-1e9, 17), (1.5, 15), (2.5, 13), (4.0, 11), (6.0, 8), (9.0, 5), (13.0, 3), (20.0, 1)],
+    "ffo_to_debt": [(-1e9, 17), (0.06, 15), (0.12, 13), (0.20, 11), (0.30, 8), (0.45, 5), (0.60, 3), (0.80, 1)],
+    "ebitda_margin": [(-1e9, 15), (0.05, 13), (0.10, 11), (0.15, 9), (0.20, 7), (0.30, 5), (0.40, 3)],
+}
+
+
+def _notch_for(metric: str, value: float) -> int:
+    grid = _RATING_GRID[metric]
+    if metric == "debt_to_ebitda":
+        for threshold, notch in grid:
+            if value <= threshold:
+                return notch
+        return grid[-1][1]
+    notch = grid[0][1]
+    for threshold, n in grid:
+        if value >= threshold:
+            notch = n
+    return notch
+
+
+def credit_rating_model(metrics: Mapping[str, float], *, business_risk: str = "satisfactory",
+                        size_revenue: Optional[float] = None) -> dict[str, Any]:
+    """Indicative issuer rating from financial ratios and a business risk anchor."""
+    notches = {}
+    for m in _RATING_GRID:
+        if m in metrics and metrics[m] is not None and math.isfinite(metrics[m]):
+            notches[m] = _notch_for(m, metrics[m])
+    require(bool(notches), "at least one rating metric is required", allowed=sorted(_RATING_GRID))
+    weights = {"debt_to_ebitda": 0.35, "ebitda_interest_coverage": 0.25, "ffo_to_debt": 0.25, "ebitda_margin": 0.15}
+    total_w = sum(weights[m] for m in notches)
+    financial = sum(notches[m] * weights[m] for m in notches) / total_w
+    adj = {"excellent": -2, "strong": -1, "satisfactory": 0, "fair": 1, "weak": 2, "vulnerable": 3}[business_risk]
+    if size_revenue is not None:
+        adj += -1 if size_revenue > 10e9 else 1 if size_revenue < 500e6 else 0
+    idx = int(round(clamp(financial + adj, 0, len(RATING_SCALE) - 2)))
+    rating = RATING_SCALE[idx]
+    return {"rating": rating, "investment_grade": idx <= RATING_SCALE.index("BBB-"), "notch_index": idx,
+            "metric_notches": {m: RATING_SCALE[n] for m, n in notches.items()}, "business_risk": business_risk}
+
+
+# =============================================================================
+# SECTION 163. EARNINGS ESTIMATES AND CONSENSUS
+# =============================================================================
+
+
+def earnings_surprise(actual: float, consensus: float, estimates: Optional[ArrayLike] = None) -> dict[str, float]:
+    """Surprise in percent and in units of estimate dispersion."""
+    pct = safe_divide(actual - consensus, abs(consensus))
+    out = {"surprise": actual - consensus, "surprise_pct": pct}
+    if estimates is not None:
+        e = as_array(estimates, "estimates", min_length=2)
+        sd = float(e.std(ddof=1))
+        out["dispersion"] = sd
+        out["surprise_zscore"] = safe_divide(actual - consensus, sd)
+    return out
+
+
+def standardized_unexpected_earnings(eps_history: ArrayLike, seasonal_lag: int = 4) -> float:
+    """SUE: (EPS_t - EPS_{t-4}) / std of past seasonal differences."""
+    e = as_array(eps_history, "eps_history", min_length=seasonal_lag + 5)
+    diffs = e[seasonal_lag:] - e[:-seasonal_lag]
+    sd = float(diffs[:-1].std(ddof=1))
+    return safe_divide(float(diffs[-1]), sd)
+
+
+def estimate_revision_momentum(estimate_history: ArrayLike, window: int = 3) -> dict[str, Any]:
+    """Direction and breadth of consensus revisions over recent snapshots."""
+    e = as_array(estimate_history, "estimate_history", min_length=window + 1)
+    changes = np.diff(e[-(window + 1):])
+    return {"net_revision_pct": float(e[-1] / e[-(window + 1)] - 1), "up_revisions": int((changes > 0).sum()),
+            "down_revisions": int((changes < 0).sum()),
+            "signal": "positive" if changes.sum() > 0 and (changes > 0).sum() >= window - 1 else
+            "negative" if changes.sum() < 0 and (changes < 0).sum() >= window - 1 else "mixed"}
+
+
+def beat_rate(actuals: ArrayLike, consensus: ArrayLike) -> dict[str, float]:
+    a = as_array(actuals, "actuals")
+    c = as_array(consensus, "consensus")
+    ensure_same_length(a, c, names=["actuals", "consensus"])
+    surprise = (a - c) / np.abs(np.where(c == 0, np.nan, c))
+    return {"beat_rate": float((a > c).mean()), "average_surprise": float(np.nanmean(surprise)),
+            "median_surprise": float(np.nanmedian(surprise))}
+
+
+# =============================================================================
+# SECTION 164. VALUATION HISTORY
+# =============================================================================
+
+
+def multiple_history_analysis(multiple_series: ArrayLike) -> dict[str, Any]:
+    """Where today's multiple sits versus its own history, with a mean-reversion half-life."""
+    m = as_array(multiple_series, "multiple_series", min_length=24)
+    current = float(m[-1])
+    z = float((current - m.mean()) / m.std(ddof=1)) if m.std() > 0 else 0.0
+    try:
+        hl = fit_ornstein_uhlenbeck(m, dt=1.0)["half_life_periods"]
+    except ValidationError:
+        hl = float("inf")
+    return {"current": current, "mean": float(m.mean()), "median": float(np.median(m)),
+            "percentile": float((m < current).mean() * 100), "zscore": z, "half_life_periods": hl,
+            "assessment": "expensive vs history" if z > 1 else "cheap vs history" if z < -1 else "near historical average"}
+
+
+def implied_return_from_multiple_reversion(current_multiple: float, target_multiple: float, earnings_growth: float,
+                                           dividend_yield: float, years: int = 5) -> float:
+    """Annual return if the multiple reverts to target over the horizon (growth + yield + re-rating)."""
+    rerating = (target_multiple / current_multiple) ** (1 / years) - 1
+    return (1 + earnings_growth) * (1 + rerating) - 1 + dividend_yield
+
+
+# =============================================================================
+# SECTION 165. PORTFOLIO HEALTH CHECK
+# =============================================================================
+
+
+def portfolio_health_check(portfolio: Portfolio, returns: pd.DataFrame, *, risk_profile: str = "balanced",
+                           expense_ratios: Optional[Mapping[str, float]] = None) -> dict[str, Any]:
+    """Composite 0-100 health score across diversification, risk fit, costs and cash drag."""
+    target_vol = {"conservative": 0.06, "moderate": 0.09, "balanced": 0.11, "growth": 0.14, "aggressive": 0.18}[risk_profile]
+    syms = [s for s in portfolio.symbols if s in returns.columns]
+    require(bool(syms), "no return data for holdings")
+    w = np.array([portfolio.get(s).market_value for s in syms]) / portfolio.total_value
+    cov = np.atleast_2d(np.cov(returns[syms].dropna().to_numpy(), rowvar=False)) * TRADING_DAYS_PER_YEAR
+    vol = portfolio_volatility(w, cov)
+    hhi = herfindahl_index(w)
+    cash_share = portfolio.cash / portfolio.total_value
+    fees = sum(w_ * (expense_ratios or {}).get(s, 0.0) for s, w_ in zip(syms, w))
+    scores = {
+        "diversification": clamp(100 * (1 - (hhi - 0.05) / 0.45), 0, 100),
+        "risk_fit": clamp(100 - abs(vol - target_vol) / target_vol * 100, 0, 100),
+        "costs": clamp(100 - fees * 10_000 / 1.0, 0, 100),
+        "cash_drag": clamp(100 - max(cash_share - 0.05, 0) * 400, 0, 100),
+    }
+    overall = 0.35 * scores["diversification"] + 0.35 * scores["risk_fit"] + 0.15 * scores["costs"] + 0.15 * scores["cash_drag"]
+    tips = []
+    if scores["diversification"] < 60:
+        tips.append("Holdings are concentrated; consider broadening exposure.")
+    if vol > target_vol * 1.25:
+        tips.append(f"Volatility of {vol:.1%} is above the {risk_profile} target of {target_vol:.0%}.")
+    elif vol < target_vol * 0.75:
+        tips.append(f"Volatility of {vol:.1%} is below what a {risk_profile} profile can accept.")
+    if fees > 0.0075:
+        tips.append(f"Weighted expense ratio of {fees:.2%} is high; lower-cost funds may be available.")
+    if cash_share > 0.1:
+        tips.append(f"Cash is {cash_share:.0%} of the portfolio and may drag on returns.")
+    return {"score": overall, "components": scores, "volatility": vol, "target_volatility": target_vol,
+            "weighted_expense_ratio": fees, "tips": tips}
+
+
+# =============================================================================
+# SECTION 166. DEFINED BENEFIT PENSION PROJECTION
+# =============================================================================
+
+
+def db_pension_projection(salary: float, salary_growth: float, years_of_service: int, years_to_retirement: int,
+                          accrual_rate: float = 0.015, discount_rate: float = 0.05, *, retirement_age: int = 65,
+                          table: Optional[pd.DataFrame] = None, indexation: float = 0.0) -> dict[str, float]:
+    """Projected final-salary benefit and its present value (projected unit credit)."""
+    final_salary = salary * (1 + salary_growth) ** years_to_retirement
+    total_service = years_of_service + years_to_retirement
+    annual_benefit = final_salary * accrual_rate * total_service
+    accrued_benefit = final_salary * accrual_rate * years_of_service
+    lt = table if table is not None else life_table()
+    eff = (1 + discount_rate) / (1 + indexation) - 1
+    annuity = life_annuity_value(lt, retirement_age, eff, 1.0, due=True)
+    pv_factor = (1 + discount_rate) ** -years_to_retirement
+    survival_to_retirement = 1.0
+    return {"projected_final_salary": final_salary, "projected_annual_benefit": annual_benefit,
+            "accrued_annual_benefit": accrued_benefit, "annuity_factor": annuity,
+            "projected_benefit_obligation": accrued_benefit * annuity * pv_factor * survival_to_retirement,
+            "service_cost": final_salary * accrual_rate * annuity * pv_factor}
+
+
+# =============================================================================
+# SECTION 167. VENTURE PORTFOLIO SIMULATION
+# =============================================================================
+
+
+def venture_portfolio_simulation(n_companies: int, check_size: float, *, loss_rate: float = 0.5, alpha: float = 1.9,
+                                 min_multiple: float = 1.0, simulations: int = 10_000, seed: Optional[int] = None) -> dict[str, float]:
+    """Power-law outcomes: a share of companies return zero, survivors draw Pareto multiples."""
+    rng = np.random.default_rng(seed)
+    alive = rng.random((simulations, n_companies)) > loss_rate
+    multiples = min_multiple * (1 - rng.random((simulations, n_companies))) ** (-1 / alpha)
+    multiples = np.minimum(multiples, 500.0)
+    fund_multiple = (alive * multiples).sum(axis=1) / n_companies
+    return {"median_multiple": float(np.median(fund_multiple)), "mean_multiple": float(fund_multiple.mean()),
+            "probability_lose_money": float((fund_multiple < 1).mean()),
+            "probability_3x": float((fund_multiple >= 3).mean()), "p90_multiple": float(np.quantile(fund_multiple, 0.9)),
+            "invested": n_companies * check_size}
+
+
+# =============================================================================
+# SECTION 168. NEXT BEST ANALYSIS
+# =============================================================================
+
+
+ANALYSIS_FOLLOW_UPS: dict[str, list[tuple[str, str]]] = {
+    "ratios": [("dupont", "Decompose ROE with DuPont analysis"), ("earnings_quality", "Check earnings quality"),
+               ("dcf", "Value the company with a DCF")],
+    "dcf": [("sensitivity", "Run a WACC / terminal growth sensitivity grid"), ("comparables", "Cross-check with peer multiples"),
+            ("reverse_dcf", "Find the growth the market price implies")],
+    "optimization": [("frontier", "Plot the efficient frontier"), ("var", "Measure VaR of the optimised portfolio"),
+                     ("backtest", "Backtest the allocation with rebalancing")],
+    "var": [("stress_test", "Run historical stress scenarios"), ("var_backtest", "Backtest the VaR model"),
+            ("component_var", "Decompose VaR by position")],
+    "backtest": [("walk_forward", "Validate with walk-forward optimisation"), ("pbo", "Estimate the probability of overfitting"),
+                 ("performance", "Generate a full performance report")],
+    "technical": [("support_resistance", "Find support and resistance levels"), ("backtest", "Backtest a trend strategy"),
+                  ("regime", "Detect the market regime")],
+    "research_report": [("compare", "Compare against peers"), ("alerts", "Set price and RSI alerts")],
+}
+
+
+def suggest_next_analyses(last_kind: str, context: Optional[Mapping[str, Any]] = None) -> list[dict[str, str]]:
+    """Contextual follow-up suggestions after an analysis completes."""
+    out = [{"kind": k, "label": label} for k, label in ANALYSIS_FOLLOW_UPS.get(last_kind, [])]
+    ctx = context or {}
+    if ctx.get("terminal_value_share", 0) > 0.75:
+        out.insert(0, {"kind": "sensitivity", "label": "Terminal value dominates; stress test the terminal assumptions"})
+    if ctx.get("limit_breaches"):
+        out.insert(0, {"kind": "rebalance", "label": "Generate rebalancing orders to clear limit breaches"})
+    if ctx.get("sharpe_ratio") is not None and ctx["sharpe_ratio"] < 0:
+        out.append({"kind": "attribution", "label": "Attribute the negative risk-adjusted return"})
+    seen, unique = set(), []
+    for item in out:
+        if item["kind"] not in seen:
+            seen.add(item["kind"])
+            unique.append(item)
+    return unique[:5]
