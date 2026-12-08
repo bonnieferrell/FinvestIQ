@@ -209,8 +209,11 @@ keeps the dependency graph acyclic and makes the file navigable:
     193. Credit scorecard development
     194. Journal entry testing and forensic analytics
     195. Cost-volume-profit and pricing analytics
-    196. Operation registry
-    197. Platform facade
+    196. Inventory planning
+    197. Probabilistic customer lifetime value
+    198. Debt refinancing and consolidation
+    199. Operation registry
+    200. Platform facade
 
 All monetary quantities are plain floats in a single currency unless a
 function documents otherwise.  Rates are decimals (0.05 means 5%).
@@ -26005,7 +26008,408 @@ def special_order_decision(units: float, offered_price: float, variable_cost: fl
 
 
 # =============================================================================
-# SECTION 196. OPERATION REGISTRY
+# SECTION 196. INVENTORY PLANNING
+# =============================================================================
+
+
+def order_quantity_plan(annual_demand: float, order_cost: float, holding_cost_per_unit: float, *,
+                            price_breaks: Optional[Sequence[tuple[float, float]]] = None,
+                            holding_rate: Optional[float] = None) -> dict[str, Any]:
+    """Classic EOQ, optionally with all-units quantity discounts.
+
+    ``price_breaks`` is a list of (minimum quantity, unit price).  With discounts, holding cost is
+    ``holding_rate`` times the unit price, and the best feasible quantity at each break is compared on
+    total annual cost (purchase + ordering + holding).
+    """
+    D = ensure_positive(annual_demand, "annual_demand")
+    S = ensure_positive(order_cost, "order_cost")
+    if not price_breaks:
+        H = ensure_positive(holding_cost_per_unit, "holding_cost_per_unit")
+        q = math.sqrt(2 * D * S / H)
+        return {"eoq": q, "orders_per_year": D / q, "cycle_days": 365 * q / D, "ordering_cost": D / q * S,
+                "holding_cost": q / 2 * H, "total_relevant_cost": math.sqrt(2 * D * S * H)}
+    require(holding_rate is not None and holding_rate > 0, "holding_rate is required with price breaks")
+    breaks = sorted((float(q), float(p)) for q, p in price_breaks)
+    candidates = []
+    for i, (min_q, price) in enumerate(breaks):
+        max_q = breaks[i + 1][0] - 1e-9 if i + 1 < len(breaks) else float("inf")
+        h = holding_rate * price
+        q = min(max(math.sqrt(2 * D * S / h), min_q), max_q)
+        total = D * price + D / q * S + q / 2 * h
+        candidates.append({"min_quantity": min_q, "unit_price": price, "order_quantity": q, "total_annual_cost": total})
+    best = min(candidates, key=lambda c: c["total_annual_cost"])
+    return {"eoq": best["order_quantity"], "unit_price": best["unit_price"], "total_annual_cost": best["total_annual_cost"],
+            "candidates": candidates}
+
+
+def safety_stock(*, service_level: float, demand_std_per_period: float, lead_time_periods: float,
+                 mean_demand_per_period: float = 0.0, lead_time_std: float = 0.0) -> dict[str, float]:
+    """Safety stock and reorder point for a cycle service level with demand and lead-time uncertainty."""
+    z = float(sstats.norm.ppf(ensure_probability(service_level, "service_level")))
+    sigma_ltd = math.sqrt(lead_time_periods * demand_std_per_period ** 2 + (mean_demand_per_period * lead_time_std) ** 2)
+    ss = z * sigma_ltd
+    rop = mean_demand_per_period * lead_time_periods + ss
+    return {"z": z, "lead_time_demand_std": sigma_ltd, "safety_stock": ss, "reorder_point": rop}
+
+
+def fill_rate_safety_stock(*, target_fill_rate: float, order_quantity: float, demand_std_per_period: float,
+                           lead_time_periods: float) -> dict[str, float]:
+    """Safety stock for a fill-rate (type II service) target using the standard normal loss function."""
+    ensure_probability(target_fill_rate, "target_fill_rate")
+    sigma = demand_std_per_period * math.sqrt(lead_time_periods)
+    target_loss = (1 - target_fill_rate) * order_quantity / sigma
+
+    def loss(z: float) -> float:
+        return float(sstats.norm.pdf(z) - z * (1 - sstats.norm.cdf(z)))
+
+    z = float(sopt.brentq(lambda k: loss(k) - target_loss, -5, 6))
+    return {"z": z, "safety_stock": z * sigma, "expected_units_short_per_cycle": target_loss * sigma,
+            "implied_cycle_service_level": float(sstats.norm.cdf(z))}
+
+
+def abc_xyz_classification(items: Mapping[str, ArrayLike], unit_costs: Mapping[str, float], *,
+                           a_share: float = 0.8, b_share: float = 0.95, x_cv: float = 0.5, y_cv: float = 1.0) -> list[dict[str, Any]]:
+    """ABC by annual consumption value and XYZ by demand variability (coefficient of variation)."""
+    rows = []
+    for sku, demand in items.items():
+        d = as_array(demand, f"demand[{sku}]")
+        value = float(d.sum()) * float(unit_costs.get(sku, 0.0))
+        cv = safe_divide(float(d.std(ddof=1)) if len(d) > 1 else 0.0, float(d.mean()), float("inf"))
+        rows.append({"sku": sku, "annual_value": value, "cv": cv})
+    rows.sort(key=lambda r: -r["annual_value"])
+    total = sum(r["annual_value"] for r in rows) or 1.0
+    cum = 0.0
+    for r in rows:
+        cum += r["annual_value"]
+        r["cumulative_share"] = cum / total
+        r["abc"] = "A" if cum / total <= a_share or r is rows[0] else "B" if cum / total <= b_share else "C"
+        r["xyz"] = "X" if r["cv"] <= x_cv else "Y" if r["cv"] <= y_cv else "Z"
+        r["class"] = r["abc"] + r["xyz"]
+    return rows
+
+
+def croston_forecast(demand: ArrayLike, *, alpha: float = 0.1, variant: str = "sba") -> dict[str, Any]:
+    """Croston's method for intermittent demand; ``sba`` applies the Syntetos-Boylan bias correction."""
+    d = as_array(demand, "demand", min_length=2)
+    require(np.all(d >= 0), "demand must be non-negative")
+    nz = np.flatnonzero(d > 0)
+    require(len(nz) >= 2, "need at least two non-zero demands")
+    z = d[nz[0]]
+    p = float(nz[0] + 1)
+    q = 1
+    fitted = np.full(len(d), np.nan)
+    for t in range(nz[0] + 1, len(d)):
+        fitted[t] = z / p
+        if d[t] > 0:
+            z = alpha * d[t] + (1 - alpha) * z
+            p = alpha * q + (1 - alpha) * p
+            q = 1
+        else:
+            q += 1
+    rate = z / p
+    if variant == "sba":
+        rate *= 1 - alpha / 2
+    elif variant != "classic":
+        raise ValidationError("variant must be 'classic' or 'sba'")
+    adi = float(np.mean(np.diff(nz))) if len(nz) > 1 else float(len(d))
+    cv2 = float((d[nz].std(ddof=1) / d[nz].mean()) ** 2) if len(nz) > 1 else 0.0
+    pattern = ("smooth" if adi < 1.32 and cv2 < 0.49 else "erratic" if adi < 1.32 else
+               "intermittent" if cv2 < 0.49 else "lumpy")
+    return {"forecast_per_period": rate, "demand_size": float(z), "interval": float(p), "fitted": fitted.tolist(),
+            "average_demand_interval": adi, "cv_squared": cv2, "demand_pattern": pattern}
+
+
+def inventory_simulation(demand: ArrayLike, *, reorder_point: float, order_quantity: float, lead_time: int,
+                         initial_stock: float, backorders: bool = True, unit_holding_cost: float = 0.0,
+                         stockout_cost: float = 0.0, order_cost: float = 0.0) -> dict[str, Any]:
+    """Simulate an (s, Q) continuous-review policy over a demand path."""
+    d = as_array(demand, "demand")
+    lead_time = ensure_int(lead_time, "lead_time", minimum=0)
+    on_hand, backlog = float(initial_stock), 0.0
+    pipeline: deque = deque()
+    served = short = holding = orders = 0.0
+    trace = []
+    for t, demand_t in enumerate(d):
+        while pipeline and pipeline[0][0] <= t:
+            on_hand += pipeline.popleft()[1]
+        if backorders and backlog > 0:
+            fill = min(backlog, on_hand)
+            on_hand -= fill
+            backlog -= fill
+        filled = min(demand_t, on_hand)
+        on_hand -= filled
+        served += filled
+        unmet = demand_t - filled
+        short += unmet
+        if backorders:
+            backlog += unmet
+        position = on_hand - backlog + sum(q for _, q in pipeline)
+        if position <= reorder_point:
+            pipeline.append((t + lead_time + 1, order_quantity))
+            orders += 1
+        holding += on_hand
+        trace.append({"period": t, "demand": float(demand_t), "on_hand": on_hand, "backlog": backlog, "position": position})
+    total_demand = float(d.sum())
+    cost = holding * unit_holding_cost + short * stockout_cost + orders * order_cost
+    return {"fill_rate": safe_divide(served, total_demand, 1.0), "units_short": short, "orders_placed": int(orders),
+            "average_on_hand": holding / len(d), "total_cost": cost,
+            "stockout_periods": int(sum(1 for r in trace if r["on_hand"] <= 0 and r["demand"] > 0)), "trace": trace}
+
+
+def inventory_turnover_metrics(cogs: float, average_inventory: float, *, obsolete_inventory: float = 0.0,
+                               days: int = 365) -> dict[str, float]:
+    """Turns, days on hand and the share of inventory that is obsolete."""
+    turns = safe_divide(cogs, average_inventory)
+    return {"turnover": turns, "days_inventory_outstanding": safe_divide(days, turns), "obsolete_share": safe_divide(obsolete_inventory, average_inventory, 0.0)}
+
+
+# =============================================================================
+# SECTION 197. PROBABILISTIC CUSTOMER LIFETIME VALUE
+# =============================================================================
+
+
+def rfm_summary(transactions: Union[pd.DataFrame, Sequence[Mapping[str, Any]]], *, observation_end: Optional[str] = None,
+                time_unit_days: float = 7.0) -> pd.DataFrame:
+    """Frequency (repeat purchases), recency and tenure T per customer, plus mean repeat order value."""
+    df = transactions.copy() if isinstance(transactions, pd.DataFrame) else pd.DataFrame(list(transactions))
+    for col in ("customer_id", "date", "amount"):
+        require(col in df.columns, f"transactions need a '{col}' column")
+    df["date"] = pd.to_datetime(df["date"]).dt.normalize()
+    end = pd.Timestamp(observation_end) if observation_end else df["date"].max()
+    daily = df.groupby(["customer_id", "date"], as_index=False)["amount"].sum()
+    rows = []
+    for cid, g in daily.groupby("customer_id"):
+        g = g.sort_values("date")
+        first, last = g["date"].iloc[0], g["date"].iloc[-1]
+        repeat = g.iloc[1:]
+        rows.append({"customer_id": cid, "frequency": int(len(repeat)),
+                     "recency": (last - first).days / time_unit_days, "T": (end - first).days / time_unit_days,
+                     "monetary_value": float(repeat["amount"].mean()) if len(repeat) else 0.0})
+    return pd.DataFrame(rows).set_index("customer_id")
+
+
+def fit_bg_nbd(summary: pd.DataFrame) -> dict[str, float]:
+    """Maximum-likelihood BG/NBD (Fader, Hardie and Lee 2005) parameters r, alpha, a, b."""
+    from scipy.special import gammaln
+    x = summary["frequency"].to_numpy(dtype=float)
+    tx = summary["recency"].to_numpy(dtype=float)
+    T = summary["T"].to_numpy(dtype=float)
+    require(len(x) >= 10, "need at least ten customers to fit BG/NBD")
+
+    def nll(theta: np.ndarray) -> float:
+        r, alpha, a, b = np.exp(theta)
+        a1 = gammaln(r + x) - gammaln(r) + r * np.log(alpha)
+        a2 = gammaln(a + b) + gammaln(b + x) - gammaln(b) - gammaln(a + b + x)
+        a3 = -(r + x) * np.log(alpha + T)
+        a4 = np.where(x > 0, np.log(a) - np.log(np.maximum(b + x - 1, 1e-12)) - (r + x) * np.log(alpha + tx), -np.inf)
+        ll = a1 + a2 + np.logaddexp(a3, a4)
+        return float(-ll.sum())
+
+    best = None
+    for start in ([0.5, 5.0, 0.5, 2.0], [1.0, 1.0, 1.0, 1.0], [0.2, 10.0, 0.8, 3.0]):
+        res = sopt.minimize(nll, np.log(start), method="Nelder-Mead", options={"maxiter": 8000, "xatol": 1e-7, "fatol": 1e-9})
+        if best is None or res.fun < best.fun:
+            best = res
+    r, alpha, a, b = np.exp(best.x)
+    return {"r": float(r), "alpha": float(alpha), "a": float(a), "b": float(b), "log_likelihood": float(-best.fun)}
+
+
+def bg_nbd_probability_alive(params: Mapping[str, float], frequency: ArrayLike, recency: ArrayLike, T: ArrayLike) -> np.ndarray:
+    """P(customer still active | x, t_x, T)."""
+    x = as_array(frequency, "frequency")
+    tx = as_array(recency, "recency")
+    t_ = as_array(T, "T")
+    r, alpha, a, b = params["r"], params["alpha"], params["a"], params["b"]
+    ratio = (a / (b + np.maximum(x, 1) - 1)) * ((alpha + t_) / (alpha + tx)) ** (r + x)
+    return np.where(x == 0, 1.0, 1.0 / (1.0 + ratio))
+
+
+def bg_nbd_expected_purchases(params: Mapping[str, float], t: float, frequency: ArrayLike, recency: ArrayLike, T: ArrayLike) -> np.ndarray:
+    """Expected number of purchases in the next ``t`` periods for each customer."""
+    from scipy.special import hyp2f1
+    x = as_array(frequency, "frequency")
+    tx = as_array(recency, "recency")
+    t_ = as_array(T, "T")
+    r, alpha, a, b = params["r"], params["alpha"], params["a"], params["b"]
+    hyp = hyp2f1(r + x, b + x, a + b + x - 1, t / (alpha + t_ + t))
+    num = (a + b + x - 1) / (a - 1) * (1 - ((alpha + t_) / (alpha + t_ + t)) ** (r + x) * hyp)
+    den = 1 + np.where(x > 0, a / (b + x - 1) * ((alpha + t_) / (alpha + tx)) ** (r + x), 0.0)
+    return num / den
+
+
+def fit_gamma_gamma(frequency: ArrayLike, monetary_value: ArrayLike) -> dict[str, float]:
+    """Gamma-gamma spend model (Fader and Hardie) fitted on repeat customers: p, q, v."""
+    from scipy.special import gammaln
+    x = as_array(frequency, "frequency")
+    m = as_array(monetary_value, "monetary_value")
+    keep = (x > 0) & (m > 0)
+    x, m = x[keep], m[keep]
+    require(len(x) >= 10, "need at least ten repeat customers to fit gamma-gamma")
+
+    def nll(theta: np.ndarray) -> float:
+        p, q, v = np.exp(theta)
+        ll = (gammaln(p * x + q) - gammaln(p * x) - gammaln(q) + q * np.log(v) + (p * x - 1) * np.log(m)
+              + (p * x) * np.log(x) - (p * x + q) * np.log(x * m + v))
+        return float(-ll.sum())
+
+    res = sopt.minimize(nll, np.log([2.0, 3.0, float(np.mean(m))]), method="Nelder-Mead", options={"maxiter": 8000})
+    p, q, v = np.exp(res.x)
+    return {"p": float(p), "q": float(q), "v": float(v), "log_likelihood": float(-res.fun)}
+
+
+def gamma_gamma_expected_spend(params: Mapping[str, float], frequency: ArrayLike, monetary_value: ArrayLike) -> np.ndarray:
+    """Posterior mean order value, shrinking observed averages toward the population mean."""
+    p, q, v = params["p"], params["q"], params["v"]
+    x = as_array(frequency, "frequency")
+    m = as_array(monetary_value, "monetary_value")
+    require(q > 1, "gamma-gamma q must exceed 1 for a finite mean")
+    pop_mean = p * v / (q - 1)
+    weight = (q - 1) / (p * x + q - 1)
+    return weight * pop_mean + (1 - weight) * m
+
+
+def customer_lifetime_values(transactions: Union[pd.DataFrame, Sequence[Mapping[str, Any]]], *, horizon_periods: float = 52.0,
+                             margin: float = 0.3, discount_rate_per_period: float = 0.0019, observation_end: Optional[str] = None,
+                             time_unit_days: float = 7.0) -> dict[str, Any]:
+    """End-to-end CLV: RFM summary, BG/NBD + gamma-gamma fits, discounted margin over the horizon."""
+    summary = rfm_summary(transactions, observation_end=observation_end, time_unit_days=time_unit_days)
+    bg = fit_bg_nbd(summary)
+    gg = fit_gamma_gamma(summary["frequency"], summary["monetary_value"])
+    x, tx, T = summary["frequency"], summary["recency"], summary["T"]
+    alive = bg_nbd_probability_alive(bg, x, tx, T)
+    spend = gamma_gamma_expected_spend(gg, x, summary["monetary_value"].where(x > 0, 0.0))
+    # Discount by splitting the horizon into steps and differencing cumulative expected purchases.
+    steps = max(int(round(horizon_periods)), 1)
+    prev = np.zeros(len(summary))
+    clv = np.zeros(len(summary))
+    for k in range(1, steps + 1):
+        cum = bg_nbd_expected_purchases(bg, k * horizon_periods / steps, x, tx, T)
+        clv += (cum - prev) * spend * margin / (1 + discount_rate_per_period) ** k
+        prev = cum
+    out = summary.copy()
+    out["probability_alive"] = alive
+    out["expected_purchases"] = prev
+    out["expected_order_value"] = spend
+    out["clv"] = clv
+    ranked = out.sort_values("clv", ascending=False)
+    return {"bg_nbd": bg, "gamma_gamma": gg, "customers": ranked.reset_index().to_dict(orient="records"),
+            "total_clv": float(clv.sum()), "top_decile_share": safe_divide(float(ranked["clv"].head(max(len(ranked) // 10, 1)).sum()),
+                                                                          float(clv.sum()), 0.0)}
+
+
+# =============================================================================
+# SECTION 198. DEBT REFINANCING AND CONSOLIDATION
+# =============================================================================
+
+
+def refinance_analysis(balance: float, current_rate: float, remaining_months: int, new_rate: float, *, new_term_months: Optional[int] = None,
+                       closing_costs: float = 0.0, points: float = 0.0, finance_costs: bool = False,
+                       investment_rate: float = 0.0, months_staying: Optional[int] = None) -> dict[str, Any]:
+    """Compare keeping a loan with refinancing: payment change, break-even month and NPV of savings."""
+    ensure_positive(balance, "balance")
+    remaining_months = ensure_int(remaining_months, "remaining_months", minimum=1)
+    term = ensure_int(new_term_months or remaining_months, "new_term_months", minimum=1)
+    upfront = closing_costs + points * balance
+    new_balance = balance + upfront if finance_costs else balance
+    cash_upfront = 0.0 if finance_costs else upfront
+    old_pmt = annuity_payment(balance, current_rate / 12, remaining_months)
+    new_pmt = annuity_payment(new_balance, new_rate / 12, term)
+    monthly_saving = old_pmt - new_pmt
+    horizon = min(months_staying or max(remaining_months, term), max(remaining_months, term))
+    r = investment_rate / 12
+
+    def remaining_balance(principal: float, rate: float, pmt: float, months: int) -> float:
+        rr = rate / 12
+        if rr == 0:
+            return max(principal - pmt * months, 0.0)
+        return max(principal * (1 + rr) ** months - pmt * ((1 + rr) ** months - 1) / rr, 0.0)
+
+    npv_savings = -cash_upfront
+    cumulative, breakeven = -cash_upfront, None
+    for m in range(1, horizon + 1):
+        old = old_pmt if m <= remaining_months else 0.0
+        new = new_pmt if m <= term else 0.0
+        diff = old - new
+        npv_savings += diff / (1 + r) ** m
+        cumulative += diff
+        if breakeven is None and cumulative >= 0 and m > 0 and cash_upfront > 0:
+            breakeven = m
+    # At the horizon, the borrower also owes the difference in outstanding balances.
+    bal_old = remaining_balance(balance, current_rate, old_pmt, min(horizon, remaining_months))
+    bal_new = remaining_balance(new_balance, new_rate, new_pmt, min(horizon, term))
+    npv_savings += (bal_old - bal_new) / (1 + r) ** horizon
+    total_old = old_pmt * remaining_months
+    total_new = new_pmt * term + cash_upfront
+    return {"current_payment": old_pmt, "new_payment": new_pmt, "monthly_saving": monthly_saving, "upfront_costs": upfront,
+            "breakeven_month": breakeven if cash_upfront > 0 else (0 if monthly_saving > 0 else None),
+            "total_paid_current": total_old, "total_paid_new": total_new, "lifetime_interest_saving": total_old - total_new,
+            "npv_of_refinancing": npv_savings, "horizon_months": horizon,
+            "recommendation": "refinance" if npv_savings > 0 else "keep current loan"}
+
+
+def debt_consolidation_analysis(debts: Sequence[Mapping[str, float]], consolidation_rate: float, consolidation_term_months: int, *,
+                                origination_fee: float = 0.0) -> dict[str, Any]:
+    """Compare paying each debt on its own schedule with a single consolidation loan."""
+    require(len(debts) > 0, "at least one debt is required")
+    current_payment = total_current_cost = total_balance = 0.0
+    lines = []
+    for d in debts:
+        bal = ensure_positive(d["balance"], "balance")
+        rate = float(d["rate"])
+        pmt = float(d.get("payment") or annuity_payment(bal, rate / 12, int(d.get("months", 60))))
+        months = number_of_payments(bal, rate / 12, pmt)
+        cost = pmt * months
+        lines.append({"name": d.get("name", f"debt_{len(lines) + 1}"), "balance": bal, "rate": rate, "payment": pmt,
+                      "months_to_payoff": months, "total_cost": cost})
+        current_payment += pmt
+        total_current_cost += cost
+        total_balance += bal
+    loan_amount = total_balance * (1 + origination_fee)
+    new_pmt = annuity_payment(loan_amount, consolidation_rate / 12, consolidation_term_months)
+    total_new = new_pmt * consolidation_term_months
+    weighted_rate = sum(l["balance"] * l["rate"] for l in lines) / total_balance
+    return {"debts": lines, "total_balance": total_balance, "weighted_average_rate": weighted_rate,
+            "current_monthly_payment": current_payment, "consolidated_payment": new_pmt,
+            "current_total_cost": total_current_cost, "consolidated_total_cost": total_new,
+            "lifetime_saving": total_current_cost - total_new, "payment_change": new_pmt - current_payment,
+            "longest_current_payoff_months": max(l["months_to_payoff"] for l in lines),
+            "verdict": "consolidate" if total_new < total_current_cost else "keep separate debts"}
+
+
+def number_of_payments(principal: float, rate_per_period: float, payment: float) -> float:
+    """Periods needed to repay ``principal`` with a level payment (infinite if the payment only covers interest)."""
+    ensure_positive(principal, "principal")
+    ensure_positive(payment, "payment")
+    if rate_per_period == 0:
+        return principal / payment
+    interest = principal * rate_per_period
+    if payment <= interest:
+        return float("inf")
+    return -math.log(1 - interest / payment) / math.log(1 + rate_per_period)
+
+
+def balance_transfer_value(balance: float, current_apr: float, *, promo_apr: float, promo_months: int, transfer_fee: float,
+                           revert_apr: float, monthly_payment: float) -> dict[str, Any]:
+    """Interest cost of a card balance transfer versus staying on the current card."""
+    def run(start: float, schedule: Callable[[int], float]) -> tuple[float, int]:
+        bal, interest, m = start, 0.0, 0
+        while bal > 0.005 and m < 600:
+            m += 1
+            charge = bal * schedule(m) / 12
+            interest += charge
+            bal = bal + charge - min(monthly_payment, bal + charge)
+        return interest, m
+    stay_interest, stay_months = run(balance, lambda m: current_apr)
+    fee = balance * transfer_fee
+    move_interest, move_months = run(balance + fee, lambda m: promo_apr if m <= promo_months else revert_apr)
+    return {"stay_interest": stay_interest, "stay_months": stay_months, "transfer_fee": fee,
+            "transfer_interest": move_interest, "transfer_months": move_months,
+            "saving": stay_interest - (move_interest + fee), "worth_it": stay_interest > move_interest + fee,
+            "payment_to_clear_in_promo": (balance + fee) / promo_months if promo_months else float("nan")}
+
+
+# =============================================================================
+# SECTION 199. OPERATION REGISTRY
 # =============================================================================
 
 
@@ -26959,6 +27363,24 @@ def _op_social_security(p: Mapping[str, Any]) -> Any:
             **claiming_breakeven_curves(_p_float(p, "full_benefit"), fra, discount_rate=_p_float(p, "discount_rate", 0.0))}
 
 
+@operation("planning.refinance", "planning", required=("balance", "current_rate", "remaining_months", "new_rate"),
+           optional=("new_term_months", "closing_costs", "points", "finance_costs", "investment_rate", "months_staying"),
+           description="Mortgage or loan refinancing break-even and NPV")
+def _op_refinance(p: Mapping[str, Any]) -> Any:
+    return refinance_analysis(_p_float(p, "balance"), _p_float(p, "current_rate"), _p_int(p, "remaining_months", 360, 1),
+                              _p_float(p, "new_rate"), new_term_months=p.get("new_term_months"),
+                              closing_costs=_p_float(p, "closing_costs", 0.0), points=_p_float(p, "points", 0.0),
+                              finance_costs=bool(p.get("finance_costs", False)), investment_rate=_p_float(p, "investment_rate", 0.0),
+                              months_staying=p.get("months_staying"))
+
+
+@operation("planning.debt_consolidation", "planning", required=("debts", "rate", "term_months"), optional=("origination_fee",),
+           description="Compare separate debts with a consolidation loan")
+def _op_consolidation(p: Mapping[str, Any]) -> Any:
+    return debt_consolidation_analysis(_p_list(p, "debts"), _p_float(p, "rate"), _p_int(p, "term_months", 60, 1),
+                                       origination_fee=_p_float(p, "origination_fee", 0.0))
+
+
 @operation("corporate.receivables_aging", "corporate", required=("invoices", "as_of"), optional=("loss_rates", "forward_looking_adjustment"),
            description="Receivables aging, counterparty exposure and expected credit loss")
 def _op_aging(p: Mapping[str, Any]) -> Any:
@@ -27043,6 +27465,35 @@ def _op_elasticity(p: Mapping[str, Any]) -> Any:
     return est
 
 
+@operation("corporate.inventory_policy", "corporate", required=("annual_demand", "order_cost", "holding_cost_per_unit"),
+           optional=("service_level", "demand_std_per_period", "lead_time_periods", "mean_demand_per_period", "price_breaks", "holding_rate"),
+           description="Economic order quantity, safety stock and reorder point")
+def _op_inventory(p: Mapping[str, Any]) -> Any:
+    out: dict[str, Any] = {"eoq": order_quantity_plan(_p_float(p, "annual_demand"), _p_float(p, "order_cost"),
+                                                           _p_float(p, "holding_cost_per_unit"),
+                                                           price_breaks=p.get("price_breaks"), holding_rate=p.get("holding_rate"))}
+    if p.get("demand_std_per_period") is not None:
+        out["safety_stock"] = safety_stock(service_level=_p_float(p, "service_level", 0.95),
+                                           demand_std_per_period=_p_float(p, "demand_std_per_period"),
+                                           lead_time_periods=_p_float(p, "lead_time_periods", 1.0),
+                                           mean_demand_per_period=_p_float(p, "mean_demand_per_period", 0.0))
+    return out
+
+
+@operation("corporate.intermittent_demand", "corporate", required=("demand",), optional=("alpha", "variant"),
+           description="Croston forecast and demand pattern classification")
+def _op_croston(p: Mapping[str, Any]) -> Any:
+    return croston_forecast(p["demand"], alpha=_p_float(p, "alpha", 0.1), variant=str(p.get("variant", "sba")))
+
+
+@operation("corporate.customer_lifetime_value", "corporate", required=("transactions",),
+           optional=("horizon_periods", "margin", "observation_end"), heavy=True,
+           description="BG/NBD and gamma-gamma customer lifetime value")
+def _op_clv(p: Mapping[str, Any]) -> Any:
+    return customer_lifetime_values(_p_list(p, "transactions"), horizon_periods=_p_float(p, "horizon_periods", 52.0),
+                                    margin=_p_float(p, "margin", 0.3), observation_end=p.get("observation_end"))
+
+
 @operation("financial.journal_entry_testing", "financial", required=("entries",), optional=("approval_threshold", "top"),
            description="Forensic journal entry tests and risk-ranked audit sample")
 def _op_je(p: Mapping[str, Any]) -> Any:
@@ -27088,7 +27539,7 @@ def _op_list(p: Mapping[str, Any]) -> Any:
 
 
 # =============================================================================
-# SECTION 197. PLATFORM FACADE
+# SECTION 200. PLATFORM FACADE
 # =============================================================================
 
 
