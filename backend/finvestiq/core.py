@@ -15639,3 +15639,423 @@ def debt_payoff_plan(debts: Sequence[Mapping[str, float]], monthly_budget: float
                 payoff_order.append(d["name"])
     return {"months_to_debt_free": month, "total_interest": interest_paid, "payoff_order": payoff_order,
             "method": method, "completed": all(d["balance"] <= 0.005 for d in book)}
+
+
+# =============================================================================
+# SECTION 79. PRIVATE EQUITY, LBO AND VENTURE VALUATION
+# =============================================================================
+
+
+@dataclass
+class LBOAssumptions(ResultBase):
+    entry_ebitda: float
+    entry_multiple: float
+    exit_multiple: float
+    holding_years: int
+    ebitda_growth: float
+    senior_debt_multiple: float = 4.0
+    subordinated_debt_multiple: float = 1.0
+    senior_rate: float = 0.07
+    subordinated_rate: float = 0.11
+    tax_rate: float = 0.25
+    capex_pct_ebitda: float = 0.2
+    nwc_pct_ebitda: float = 0.05
+    da_pct_ebitda: float = 0.15
+    transaction_fees_pct: float = 0.02
+    cash_sweep: float = 1.0
+    management_rollover: float = 0.0
+
+
+@dataclass
+class LBOResult(ResultBase):
+    entry_enterprise_value: float
+    equity_invested: float
+    debt_schedule: list[dict[str, float]]
+    exit_enterprise_value: float
+    exit_net_debt: float
+    exit_equity_value: float
+    moic: float
+    irr: float
+    value_creation: dict[str, float]
+
+
+def lbo_model(a: LBOAssumptions) -> LBOResult:
+    """Simplified leveraged buyout with cash sweep of senior debt.
+
+    Value creation is split into EBITDA growth, multiple expansion and
+    deleveraging so investment committees can see what drives returns.
+    """
+    ensure_positive(a.entry_ebitda, "entry_ebitda")
+    ensure_int(a.holding_years, "holding_years", minimum=1)
+    ev = a.entry_ebitda * a.entry_multiple
+    fees = ev * a.transaction_fees_pct
+    senior = a.entry_ebitda * a.senior_debt_multiple
+    sub = a.entry_ebitda * a.subordinated_debt_multiple
+    equity = ev + fees - senior - sub
+    require(equity > 0, "debt exceeds the purchase price")
+    ebitda = a.entry_ebitda
+    prev_nwc = ebitda * a.nwc_pct_ebitda
+    schedule = []
+    cash = 0.0
+    for year in range(1, a.holding_years + 1):
+        ebitda *= 1 + a.ebitda_growth
+        da = ebitda * a.da_pct_ebitda
+        interest = senior * a.senior_rate + sub * a.subordinated_rate
+        taxes = max(ebitda - da - interest, 0.0) * a.tax_rate
+        nwc = ebitda * a.nwc_pct_ebitda
+        fcf = ebitda - interest - taxes - ebitda * a.capex_pct_ebitda - (nwc - prev_nwc)
+        prev_nwc = nwc
+        repay = min(senior, max(fcf, 0.0) * a.cash_sweep)
+        senior -= repay
+        cash += fcf - repay
+        schedule.append({"year": year, "ebitda": ebitda, "interest": interest, "taxes": taxes, "free_cash_flow": fcf,
+                         "senior_repaid": repay, "senior_debt": senior, "subordinated_debt": sub, "cash": cash,
+                         "leverage": (senior + sub - cash) / ebitda})
+    exit_ev = ebitda * a.exit_multiple
+    net_debt = senior + sub - cash
+    exit_equity = exit_ev - net_debt
+    moic = exit_equity / equity
+    irr_val = moic ** (1 / a.holding_years) - 1 if moic > 0 else -1.0
+    growth_part = (ebitda - a.entry_ebitda) * a.entry_multiple
+    multiple_part = (a.exit_multiple - a.entry_multiple) * ebitda
+    debt_part = (a.entry_ebitda * (a.senior_debt_multiple + a.subordinated_debt_multiple)) - net_debt
+    total_gain = exit_equity - equity
+    return LBOResult(entry_enterprise_value=ev, equity_invested=equity, debt_schedule=schedule,
+                     exit_enterprise_value=exit_ev, exit_net_debt=net_debt, exit_equity_value=exit_equity, moic=moic,
+                     irr=irr_val, value_creation={"ebitda_growth": growth_part, "multiple_expansion": multiple_part,
+                                                  "deleveraging": debt_part, "fees_and_other": total_gain - growth_part
+                                                  - multiple_part - debt_part, "total": total_gain})
+
+
+def lbo_sensitivity(a: LBOAssumptions, exit_multiples: Sequence[float], growth_rates: Sequence[float]) -> pd.DataFrame:
+    """IRR grid across exit multiples (rows) and EBITDA growth (columns)."""
+    data = {g: {m: lbo_model(dataclasses.replace(a, exit_multiple=m, ebitda_growth=g)).irr for m in exit_multiples}
+            for g in growth_rates}
+    frame = pd.DataFrame(data)
+    frame.index.name, frame.columns.name = "exit_multiple", "ebitda_growth"
+    return frame
+
+
+def fund_performance_metrics(contributions: ArrayLike, distributions: ArrayLike, nav: float,
+                             dates: Optional[Sequence[Union[str, _dt.date]]] = None) -> dict[str, float]:
+    """Private fund TVPI, DPI, RVPI and IRR (cash flows per period, nav at the end)."""
+    c = np.abs(as_array(contributions, "contributions"))
+    d = as_array(distributions, "distributions")
+    ensure_same_length(c, d, names=["contributions", "distributions"])
+    paid_in = float(c.sum())
+    require(paid_in > 0, "no capital has been called")
+    flows = d - c
+    flows = flows.copy()
+    flows[-1] += nav
+    if dates is not None:
+        fund_irr = xirr(flows, dates)
+    else:
+        fund_irr = irr(flows)
+    return {"paid_in": paid_in, "distributed": float(d.sum()), "nav": nav, "dpi": float(d.sum()) / paid_in,
+            "rvpi": nav / paid_in, "tvpi": (float(d.sum()) + nav) / paid_in, "irr": fund_irr}
+
+
+def kaplan_schoar_pme(fund_contributions: ArrayLike, fund_distributions: ArrayLike, nav: float,
+                      index_levels: ArrayLike) -> float:
+    """Kaplan-Schoar public market equivalent (>1 means the fund beat the index)."""
+    c = np.abs(as_array(fund_contributions, "contributions"))
+    d = as_array(fund_distributions, "distributions")
+    idx = as_array(index_levels, "index_levels")
+    ensure_same_length(c, d, idx, names=["contributions", "distributions", "index"])
+    growth = idx[-1] / idx
+    return float((np.sum(d * growth) + nav) / np.sum(c * growth))
+
+
+def waterfall_distribution(proceeds: float, contributed: float, *, hurdle: float = 0.08, years: float = 5.0,
+                           carry: float = 0.2, catch_up: float = 1.0) -> dict[str, float]:
+    """European waterfall: return of capital, preferred return, GP catch-up and carried interest split."""
+    remaining = proceeds
+    lp = gp = 0.0
+    roc = min(remaining, contributed)
+    lp += roc
+    remaining -= roc
+    pref_amount = contributed * ((1 + hurdle) ** years - 1)
+    pref = min(remaining, pref_amount)
+    lp += pref
+    remaining -= pref
+    target_gp = pref * carry / (1 - carry)
+    cu = min(remaining, target_gp / catch_up if catch_up > 0 else 0.0)
+    gp += cu * catch_up
+    lp += cu * (1 - catch_up)
+    remaining -= cu
+    gp += remaining * carry
+    lp += remaining * (1 - carry)
+    return {"lp_total": lp, "gp_total": gp, "gp_share_of_profit": safe_divide(gp, proceeds - contributed, 0.0),
+            "lp_multiple": safe_divide(lp, contributed, 0.0)}
+
+
+def venture_capital_method(exit_value: float, target_multiple: float, investment: float,
+                           dilution_per_round: Sequence[float] = ()) -> dict[str, float]:
+    """VC method: post-money = exit value / target multiple, adjusted for future dilution."""
+    ensure_positive(target_multiple, "target_multiple")
+    retention = math.prod(1 - d for d in dilution_per_round) if dilution_per_round else 1.0
+    post_money = exit_value / target_multiple
+    ownership_needed = investment / post_money / retention
+    require(ownership_needed < 1, "investment cannot buy enough ownership at this valuation")
+    adjusted_post = investment / ownership_needed
+    return {"post_money": adjusted_post, "pre_money": adjusted_post - investment,
+            "ownership_at_close": ownership_needed, "ownership_at_exit": ownership_needed * retention,
+            "retention_ratio": retention}
+
+
+def cap_table_round(cap_table: Mapping[str, float], new_investor: str, investment: float, pre_money: float,
+                    option_pool_top_up: float = 0.0) -> dict[str, Any]:
+    """Pro forma cap table after a priced round (option pool created pre-money)."""
+    shares_pre = float(sum(cap_table.values()))
+    require(shares_pre > 0 and pre_money > 0, "cap table and pre-money valuation must be positive")
+    price_per_share_naive = pre_money / shares_pre
+    pool_shares = 0.0
+    if option_pool_top_up > 0:
+        # Pool target is a share of the post-money fully diluted capitalisation.
+        post_money = pre_money + investment
+        total_post = shares_pre / (1 - option_pool_top_up - investment / post_money)
+        pool_shares = option_pool_top_up * total_post
+    price = pre_money / (shares_pre + pool_shares)
+    new_shares = investment / price
+    table = dict(cap_table)
+    if pool_shares:
+        table["option_pool"] = table.get("option_pool", 0.0) + pool_shares
+    table[new_investor] = table.get(new_investor, 0.0) + new_shares
+    total = sum(table.values())
+    return {"price_per_share": price, "naive_price_per_share": price_per_share_naive, "new_shares": new_shares,
+            "ownership": {k: v / total for k, v in table.items()}, "shares": table,
+            "post_money": price * total}
+
+
+def saas_metrics(mrr: ArrayLike, new_customers: ArrayLike, churned_customers: ArrayLike, customers: ArrayLike,
+                 sales_marketing_spend: ArrayLike, gross_margin: float = 0.75) -> dict[str, float]:
+    """Unit economics for subscription businesses (monthly series)."""
+    m = as_array(mrr, "mrr", min_length=2)
+    new = as_array(new_customers, "new_customers")
+    churn = as_array(churned_customers, "churned_customers")
+    cust = as_array(customers, "customers")
+    sm = as_array(sales_marketing_spend, "sales_marketing_spend")
+    monthly_churn = float(np.mean(churn[1:] / np.maximum(cust[:-1], 1)))
+    arpa = float(m[-1] / max(cust[-1], 1))
+    cac = float(sm.sum() / max(new.sum(), 1))
+    lifetime = 1 / monthly_churn if monthly_churn > 0 else float("inf")
+    ltv = arpa * gross_margin * lifetime
+    growth = float(m[-1] / m[-13] - 1) if len(m) >= 13 else float((m[-1] / m[0]) ** (12 / (len(m) - 1)) - 1)
+    return {"arr": float(m[-1] * 12), "arpa": arpa, "monthly_churn": monthly_churn, "cac": cac, "ltv": ltv,
+            "ltv_to_cac": safe_divide(ltv, cac), "cac_payback_months": safe_divide(cac, arpa * gross_margin),
+            "annual_growth": growth, "rule_of_40": growth * 100 + 0.0}
+
+
+# =============================================================================
+# SECTION 80. REAL ESTATE ANALYTICS
+# =============================================================================
+
+
+@dataclass
+class PropertyAssumptions(ResultBase):
+    purchase_price: float
+    gross_rent: float
+    vacancy_rate: float = 0.05
+    operating_expense_ratio: float = 0.35
+    rent_growth: float = 0.025
+    expense_growth: float = 0.025
+    exit_cap_rate: float = 0.06
+    holding_years: int = 10
+    loan_to_value: float = 0.65
+    interest_rate: float = 0.06
+    amortization_years: int = 30
+    closing_costs_pct: float = 0.02
+    selling_costs_pct: float = 0.03
+    capex_reserve_pct: float = 0.02
+
+
+def net_operating_income(gross_rent: float, vacancy_rate: float, operating_expense_ratio: float,
+                         other_income: float = 0.0) -> dict[str, float]:
+    egi = gross_rent * (1 - vacancy_rate) + other_income
+    opex = egi * operating_expense_ratio
+    return {"effective_gross_income": egi, "operating_expenses": opex, "noi": egi - opex}
+
+
+def cap_rate_valuation(noi: float, cap_rate: float) -> float:
+    ensure_positive(cap_rate, "cap_rate")
+    return noi / cap_rate
+
+
+def property_investment_analysis(a: PropertyAssumptions) -> dict[str, Any]:
+    """Levered and unlevered returns of a property investment with annual projections."""
+    loan = a.purchase_price * a.loan_to_value
+    equity = a.purchase_price * (1 - a.loan_to_value) + a.purchase_price * a.closing_costs_pct
+    debt_service = annuity_payment(loan, a.interest_rate, a.amortization_years) if loan > 0 else 0.0
+    balance = loan
+    rent = a.gross_rent
+    rows = []
+    unlevered = [-(a.purchase_price * (1 + a.closing_costs_pct))]
+    levered = [-equity]
+    noi_first = None
+    for year in range(1, a.holding_years + 1):
+        if year > 1:
+            rent *= 1 + a.rent_growth
+        n = net_operating_income(rent, a.vacancy_rate, a.operating_expense_ratio)
+        noi = n["noi"]
+        noi_first = noi_first if noi_first is not None else noi
+        reserve = n["effective_gross_income"] * a.capex_reserve_pct
+        interest = balance * a.interest_rate
+        principal = min(debt_service - interest, balance) if loan > 0 else 0.0
+        balance -= principal
+        cfads = noi - reserve
+        cash_flow = cfads - debt_service
+        rows.append({"year": year, "noi": noi, "debt_service": debt_service, "cash_flow": cash_flow,
+                     "dscr": safe_divide(noi, debt_service, float("inf")), "loan_balance": balance})
+        unlevered.append(cfads)
+        levered.append(cash_flow)
+    exit_noi = rows[-1]["noi"] * (1 + a.rent_growth)
+    sale = exit_noi / a.exit_cap_rate
+    net_sale = sale * (1 - a.selling_costs_pct)
+    unlevered[-1] += net_sale
+    levered[-1] += net_sale - balance
+    return {
+        "going_in_cap_rate": noi_first / a.purchase_price,
+        "cash_on_cash_year1": rows[0]["cash_flow"] / equity,
+        "minimum_dscr": min(r["dscr"] for r in rows),
+        "unlevered_irr": irr(unlevered),
+        "levered_irr": irr(levered),
+        "equity_multiple": sum(levered[1:]) / equity,
+        "sale_price": sale,
+        "equity_invested": equity,
+        "projections": rows,
+    }
+
+
+def debt_yield(noi: float, loan_amount: float) -> float:
+    return safe_divide(noi, loan_amount)
+
+
+def max_loan_by_constraints(noi: float, value: float, rate: float, years: int = 30, *, max_ltv: float = 0.75,
+                            min_dscr: float = 1.25, min_debt_yield: float = 0.08) -> dict[str, float]:
+    """Largest loan satisfying LTV, DSCR and debt yield tests."""
+    by_ltv = value * max_ltv
+    pmt_factor = annuity_payment(1.0, rate, years)
+    by_dscr = noi / min_dscr / pmt_factor
+    by_dy = noi / min_debt_yield
+    loan = min(by_ltv, by_dscr, by_dy)
+    binding = min((("ltv", by_ltv), ("dscr", by_dscr), ("debt_yield", by_dy)), key=lambda kv: kv[1])[0]
+    return {"max_loan": loan, "binding_constraint": binding, "by_ltv": by_ltv, "by_dscr": by_dscr, "by_debt_yield": by_dy}
+
+
+def rent_vs_buy(home_price: float, monthly_rent: float, years: int, *, down_payment_pct: float = 0.2,
+                mortgage_rate: float = 0.065, appreciation: float = 0.03, rent_growth: float = 0.03,
+                investment_return: float = 0.06, ownership_cost_pct: float = 0.02, selling_cost_pct: float = 0.06) -> dict[str, float]:
+    """Compare net worth after renting (investing the difference) versus buying."""
+    down = home_price * down_payment_pct
+    loan = home_price - down
+    pmt = annuity_payment(loan, mortgage_rate / 12, 360)
+    balance = loan
+    renter_portfolio = down
+    rent = monthly_rent
+    mr = (1 + investment_return) ** (1 / 12) - 1
+    for month in range(1, years * 12 + 1):
+        interest = balance * mortgage_rate / 12
+        balance -= pmt - interest
+        owner_cost = pmt + home_price * (1 + appreciation) ** (month / 12) * ownership_cost_pct / 12
+        renter_portfolio = renter_portfolio * (1 + mr) + (owner_cost - rent)
+        if month % 12 == 0:
+            rent *= 1 + rent_growth
+    home_value = home_price * (1 + appreciation) ** years
+    owner_equity = home_value * (1 - selling_cost_pct) - balance
+    return {"owner_net_worth": owner_equity, "renter_net_worth": renter_portfolio,
+            "advantage": "buy" if owner_equity > renter_portfolio else "rent",
+            "difference": owner_equity - renter_portfolio}
+
+
+# =============================================================================
+# SECTION 81. BANKING AND FINANCIAL INSTITUTION METRICS
+# =============================================================================
+
+
+def net_interest_margin(interest_income: float, interest_expense: float, average_earning_assets: float) -> float:
+    ensure_positive(average_earning_assets, "average_earning_assets")
+    return (interest_income - interest_expense) / average_earning_assets
+
+
+def efficiency_ratio_bank(noninterest_expense: float, net_interest_income: float, noninterest_income: float) -> float:
+    """Cost-to-income ratio (lower is better)."""
+    return safe_divide(noninterest_expense, net_interest_income + noninterest_income)
+
+
+def capital_ratios(cet1: float, additional_tier1: float, tier2: float, risk_weighted_assets: float,
+                   total_exposure: float) -> dict[str, Any]:
+    """Basel III capital and leverage ratios with minimum requirement checks."""
+    ensure_positive(risk_weighted_assets, "risk_weighted_assets")
+    cet1_r = cet1 / risk_weighted_assets
+    t1_r = (cet1 + additional_tier1) / risk_weighted_assets
+    total_r = (cet1 + additional_tier1 + tier2) / risk_weighted_assets
+    lev = (cet1 + additional_tier1) / total_exposure
+    return {"cet1_ratio": cet1_r, "tier1_ratio": t1_r, "total_capital_ratio": total_r, "leverage_ratio": lev,
+            "meets_minimums": cet1_r >= 0.07 and t1_r >= 0.085 and total_r >= 0.105 and lev >= 0.03,
+            "cet1_buffer": cet1_r - 0.07}
+
+
+def risk_weighted_assets(exposures: Mapping[str, float], weights: Optional[Mapping[str, float]] = None) -> float:
+    """Standardised approach RWA from exposure classes."""
+    default = {"sovereign": 0.0, "bank": 0.2, "mortgage": 0.35, "retail": 0.75, "corporate": 1.0,
+               "past_due": 1.5, "equity": 2.5}
+    w = {**default, **(weights or {})}
+    unknown = set(exposures) - set(w)
+    require(not unknown, "unknown exposure classes", classes=sorted(unknown))
+    return float(sum(v * w[k] for k, v in exposures.items()))
+
+
+def liquidity_coverage_ratio(hqla_level1: float, hqla_level2a: float, hqla_level2b: float,
+                             net_outflows_30d: float) -> dict[str, float]:
+    """LCR with level 2 haircuts and caps."""
+    l2a = hqla_level2a * 0.85
+    l2b = hqla_level2b * 0.5
+    l2b = min(l2b, 15 / 85 * (hqla_level1 + l2a + l2b))
+    l2 = min(l2a + l2b, 40 / 60 * hqla_level1)
+    hqla = hqla_level1 + l2
+    ensure_positive(net_outflows_30d, "net_outflows_30d")
+    return {"hqla": hqla, "lcr": hqla / net_outflows_30d, "compliant": hqla / net_outflows_30d >= 1.0}
+
+
+def loan_book_quality(gross_loans: float, nonperforming: float, allowance: float, net_charge_offs: float,
+                      average_loans: float) -> dict[str, float]:
+    return {"npl_ratio": safe_divide(nonperforming, gross_loans), "coverage_ratio": safe_divide(allowance, nonperforming),
+            "allowance_to_loans": safe_divide(allowance, gross_loans),
+            "net_charge_off_rate": safe_divide(net_charge_offs, average_loans)}
+
+
+def repricing_gap_analysis(assets_by_bucket: Mapping[str, float], liabilities_by_bucket: Mapping[str, float],
+                           rate_shock: float = 0.01, bucket_midpoints: Optional[Mapping[str, float]] = None) -> dict[str, Any]:
+    """Interest rate repricing gap and earnings-at-risk over one year."""
+    buckets = list(dict.fromkeys(list(assets_by_bucket) + list(liabilities_by_bucket)))
+    mids = bucket_midpoints or {}
+    rows = []
+    cumulative = 0.0
+    nii_change = 0.0
+    for b in buckets:
+        gap = assets_by_bucket.get(b, 0.0) - liabilities_by_bucket.get(b, 0.0)
+        cumulative += gap
+        mid = mids.get(b)
+        if mid is not None and mid < 1.0:
+            nii_change += gap * rate_shock * (1 - mid)
+        rows.append({"bucket": b, "gap": gap, "cumulative_gap": cumulative})
+    return {"buckets": rows, "one_year_nii_change": nii_change}
+
+
+def camels_style_score(capital_ratio: float, npl_ratio: float, efficiency: float, roa: float,
+                       lcr: float, rate_sensitivity: float) -> dict[str, Any]:
+    """Indicative 1 (strong) to 5 (weak) composite in the spirit of supervisory ratings."""
+    def band(value: float, cuts: Sequence[float], higher_better: bool) -> int:
+        for i, c in enumerate(cuts, start=1):
+            if (value >= c) if higher_better else (value <= c):
+                return i
+        return 5
+
+    scores = {"capital": band(capital_ratio, [0.14, 0.12, 0.10, 0.08], True),
+              "asset_quality": band(npl_ratio, [0.01, 0.02, 0.04, 0.07], False),
+              "management_efficiency": band(efficiency, [0.5, 0.6, 0.7, 0.8], False),
+              "earnings": band(roa, [0.013, 0.01, 0.006, 0.002], True),
+              "liquidity": band(lcr, [1.5, 1.25, 1.1, 1.0], True),
+              "sensitivity": band(abs(rate_sensitivity), [0.02, 0.05, 0.1, 0.15], False)}
+    composite = round(float(np.mean(list(scores.values()))))
+    return {"components": scores, "composite": composite}
