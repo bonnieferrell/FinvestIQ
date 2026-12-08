@@ -7511,3 +7511,271 @@ def deflated_sharpe_ratio(observed_sharpe: float, n_trials: int, n_obs: int, ske
     z = (observed_sharpe - expected_max) * math.sqrt(n_obs - 1) / denom
     return {"deflated_sharpe_probability": float(sstats.norm.cdf(z)), "expected_max_sharpe": float(expected_max),
             "z_score": float(z)}
+
+
+# =============================================================================
+# SECTION 34. PORTFOLIO FOUNDATIONS
+# =============================================================================
+
+
+@dataclass
+class Holding(ResultBase):
+    """A position in a portfolio."""
+
+    symbol: str
+    quantity: float
+    price: float
+    asset_class: str = "equity"
+    sector: str = "unclassified"
+    country: str = "US"
+    currency: str = "USD"
+    cost_basis: Optional[float] = None
+    beta: Optional[float] = None
+    adv: Optional[float] = None  # average daily volume in shares
+
+    @property
+    def market_value(self) -> float:
+        return self.quantity * self.price
+
+    @property
+    def unrealized_pnl(self) -> float:
+        if self.cost_basis is None:
+            return 0.0
+        return (self.price - self.cost_basis) * self.quantity
+
+    @property
+    def unrealized_return(self) -> float:
+        if not self.cost_basis:
+            return 0.0
+        return self.price / self.cost_basis - 1.0
+
+
+@dataclass
+class Portfolio(ResultBase):
+    """A collection of holdings plus cash."""
+
+    name: str
+    holdings: list[Holding] = field(default_factory=list)
+    cash: float = 0.0
+    base_currency: str = "USD"
+
+    def add(self, holding: Holding) -> None:
+        for existing in self.holdings:
+            if existing.symbol == holding.symbol:
+                total = existing.quantity + holding.quantity
+                if existing.cost_basis is not None and holding.cost_basis is not None and total:
+                    existing.cost_basis = (existing.cost_basis * existing.quantity
+                                           + holding.cost_basis * holding.quantity) / total
+                existing.quantity = total
+                existing.price = holding.price
+                return
+        self.holdings.append(holding)
+
+    def remove(self, symbol: str) -> None:
+        before = len(self.holdings)
+        self.holdings = [h for h in self.holdings if h.symbol != symbol]
+        if len(self.holdings) == before:
+            raise NotFoundError(f"holding '{symbol}' not found")
+
+    def get(self, symbol: str) -> Holding:
+        for h in self.holdings:
+            if h.symbol == symbol:
+                return h
+        raise NotFoundError(f"holding '{symbol}' not found")
+
+    @property
+    def symbols(self) -> list[str]:
+        return [h.symbol for h in self.holdings]
+
+    @property
+    def invested_value(self) -> float:
+        return float(sum(h.market_value for h in self.holdings))
+
+    @property
+    def total_value(self) -> float:
+        return self.invested_value + self.cash
+
+    @property
+    def gross_exposure(self) -> float:
+        return float(sum(abs(h.market_value) for h in self.holdings))
+
+    @property
+    def net_exposure(self) -> float:
+        return self.invested_value
+
+    def weights(self, *, include_cash: bool = False) -> dict[str, float]:
+        total = self.total_value if include_cash else self.invested_value
+        require(abs(total) > EPSILON, "portfolio value is zero")
+        out = {h.symbol: h.market_value / total for h in self.holdings}
+        if include_cash:
+            out["CASH"] = self.cash / total
+        return out
+
+    def weight_vector(self, order: Optional[Sequence[str]] = None) -> np.ndarray:
+        w = self.weights()
+        keys = order or self.symbols
+        return np.array([w.get(k, 0.0) for k in keys])
+
+    def update_prices(self, prices: Mapping[str, float]) -> None:
+        for h in self.holdings:
+            if h.symbol in prices:
+                h.price = ensure_positive(prices[h.symbol], f"price of {h.symbol}")
+
+    def group_weights(self, attribute: str) -> dict[str, float]:
+        """Weights aggregated by a holding attribute (sector, country, ...)."""
+        require(attribute in {"asset_class", "sector", "country", "currency"}, f"cannot group by '{attribute}'")
+        total = self.invested_value
+        out: dict[str, float] = defaultdict(float)
+        for h in self.holdings:
+            out[getattr(h, attribute)] += h.market_value / total
+        return dict(out)
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "holdings": len(self.holdings),
+            "invested_value": self.invested_value,
+            "cash": self.cash,
+            "total_value": self.total_value,
+            "gross_exposure": self.gross_exposure,
+            "unrealized_pnl": float(sum(h.unrealized_pnl for h in self.holdings)),
+            "weights": self.weights() if self.holdings else {},
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "Portfolio":
+        port = cls(name=str(payload.get("name", "portfolio")), cash=float(payload.get("cash", 0.0)),
+                   base_currency=str(payload.get("base_currency", "USD")))
+        names = {f.name for f in dataclasses.fields(Holding)}
+        for raw in payload.get("holdings", []):
+            port.add(Holding(**{k: v for k, v in raw.items() if k in names}))
+        return port
+
+
+def portfolio_return(weights: ArrayLike, expected_returns: ArrayLike) -> float:
+    """Expected portfolio return w' mu."""
+    w = as_array(weights, "weights")
+    mu = as_array(expected_returns, "expected_returns")
+    ensure_same_length(w, mu, names=["weights", "expected_returns"])
+    return float(w @ mu)
+
+
+def portfolio_variance(weights: ArrayLike, cov: np.ndarray) -> float:
+    """Portfolio variance w' Sigma w."""
+    w = as_array(weights, "weights")
+    c = as_matrix(cov, "cov", square=True)
+    require(c.shape[0] == len(w), "covariance dimension must match weights")
+    return float(w @ c @ w)
+
+
+def portfolio_volatility(weights: ArrayLike, cov: np.ndarray) -> float:
+    return math.sqrt(max(portfolio_variance(weights, cov), 0.0))
+
+
+def marginal_risk_contribution(weights: ArrayLike, cov: np.ndarray) -> np.ndarray:
+    """d sigma_p / d w_i = (Sigma w)_i / sigma_p."""
+    w = as_array(weights, "weights")
+    c = as_matrix(cov, "cov", square=True)
+    vol = portfolio_volatility(w, c)
+    require(vol > 0, "portfolio volatility is zero")
+    return c @ w / vol
+
+
+def risk_contributions(weights: ArrayLike, cov: np.ndarray) -> dict[str, np.ndarray]:
+    """Absolute and percentage contributions to portfolio volatility (Euler)."""
+    w = as_array(weights, "weights")
+    mrc = marginal_risk_contribution(w, cov)
+    absolute = w * mrc
+    return {"marginal": mrc, "absolute": absolute, "percent": absolute / absolute.sum()}
+
+
+def diversification_ratio(weights: ArrayLike, cov: np.ndarray) -> float:
+    """Weighted average volatility divided by portfolio volatility."""
+    w = as_array(weights, "weights")
+    c = as_matrix(cov, "cov", square=True)
+    vols = np.sqrt(np.diag(c))
+    return float(np.abs(w) @ vols / portfolio_volatility(w, c))
+
+
+def effective_number_of_bets(weights: ArrayLike, cov: np.ndarray) -> float:
+    """Meucci effective number of uncorrelated bets via PCA risk shares."""
+    w = as_array(weights, "weights")
+    c = as_matrix(cov, "cov", square=True)
+    vals, vecs = np.linalg.eigh(c)
+    exposures = vecs.T @ w
+    contrib = exposures**2 * vals
+    p = contrib / contrib.sum()
+    p = p[p > 0]
+    return float(math.exp(-np.sum(p * np.log(p))))
+
+
+def portfolio_beta(weights: ArrayLike, betas: ArrayLike) -> float:
+    """Weighted beta of a portfolio."""
+    return float(as_array(weights, "weights") @ as_array(betas, "betas"))
+
+
+def portfolio_statistics(weights: ArrayLike, expected_returns: ArrayLike, cov: np.ndarray,
+                         risk_free: float = DEFAULT_RISK_FREE_RATE) -> dict[str, Any]:
+    """Return, volatility, Sharpe and risk decomposition for a weight vector."""
+    w = as_array(weights, "weights")
+    ret = portfolio_return(w, expected_returns)
+    vol = portfolio_volatility(w, cov)
+    rc = risk_contributions(w, cov)
+    return {
+        "expected_return": ret,
+        "volatility": vol,
+        "sharpe_ratio": safe_divide(ret - risk_free, vol),
+        "diversification_ratio": diversification_ratio(w, cov),
+        "effective_bets": effective_number_of_bets(w, cov),
+        "risk_contribution_pct": rc["percent"].tolist(),
+        "weights": w.tolist(),
+    }
+
+
+def estimate_inputs(
+    returns: pd.DataFrame,
+    *,
+    periods: Union[int, str] = "daily",
+    mean_method: str = "historical",
+    cov_method: str = "sample",
+    ewma_lambda: float = 0.94,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Annualised expected returns and covariance from historical returns.
+
+    ``mean_method``: historical, geometric, ewma or shrinkage (James-Stein
+    towards the grand mean).  ``cov_method``: sample, ewma, ledoit_wolf,
+    constant_correlation or oas.
+    """
+    x = as_matrix(returns, "returns", min_rows=3)
+    n = periods_per_year(periods)
+    if mean_method == "historical":
+        mu = x.mean(axis=0) * n
+    elif mean_method == "geometric":
+        mu = np.prod(1 + x, axis=0) ** (n / x.shape[0]) - 1
+    elif mean_method == "ewma":
+        w = (1 - ewma_lambda) * ewma_lambda ** np.arange(x.shape[0] - 1, -1, -1)
+        mu = (w / w.sum()) @ x * n
+    elif mean_method == "shrinkage":
+        sample = x.mean(axis=0)
+        grand = sample.mean()
+        cov_s = np.cov(x, rowvar=False)
+        k = x.shape[1]
+        diff = sample - grand
+        denom = x.shape[0] * float(diff @ np.linalg.pinv(cov_s) @ diff)
+        shrink = clamp((k - 2) / denom, 0.0, 1.0) if denom > 0 and k > 2 else 0.0
+        mu = (shrink * grand + (1 - shrink) * sample) * n
+    else:
+        raise ValidationError(f"unknown mean method '{mean_method}'")
+    if cov_method == "sample":
+        cov = sample_covariance(x)
+    elif cov_method == "ewma":
+        cov = ewma_covariance(x, ewma_lambda)
+    elif cov_method == "ledoit_wolf":
+        cov = ledoit_wolf_shrinkage(x)[0]
+    elif cov_method == "constant_correlation":
+        cov = constant_correlation_shrinkage(x)[0]
+    elif cov_method == "oas":
+        cov = oracle_approximating_shrinkage(x)[0]
+    else:
+        raise ValidationError(f"unknown covariance method '{cov_method}'")
+    return np.asarray(mu, dtype=float), nearest_psd(cov * n)
