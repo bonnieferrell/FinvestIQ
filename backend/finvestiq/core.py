@@ -7779,3 +7779,260 @@ def estimate_inputs(
     else:
         raise ValidationError(f"unknown covariance method '{cov_method}'")
     return np.asarray(mu, dtype=float), nearest_psd(cov * n)
+
+
+# =============================================================================
+# SECTION 35. MEAN-VARIANCE OPTIMISATION
+# =============================================================================
+
+
+@dataclass
+class OptimizationConstraints(ResultBase):
+    """Constraint set shared by the optimisers."""
+
+    long_only: bool = True
+    min_weight: float = 0.0
+    max_weight: float = 1.0
+    budget: float = 1.0
+    max_gross_leverage: Optional[float] = None
+    group_limits: dict[str, tuple[float, float]] = field(default_factory=dict)
+    groups: dict[str, str] = field(default_factory=dict)  # asset -> group
+    target_return: Optional[float] = None
+    target_volatility: Optional[float] = None
+    max_turnover: Optional[float] = None
+    current_weights: Optional[list[float]] = None
+
+    def bounds(self, n: int) -> list[tuple[float, float]]:
+        low = max(self.min_weight, 0.0) if self.long_only else self.min_weight
+        require(low <= self.max_weight, "min_weight must not exceed max_weight")
+        require(n * self.max_weight >= self.budget - 1e-9, "max_weight is too small to reach the budget")
+        return [(low, self.max_weight)] * n
+
+
+@dataclass
+class OptimizationResult(ResultBase):
+    method: str
+    weights: dict[str, float]
+    expected_return: float
+    volatility: float
+    sharpe_ratio: float
+    risk_contributions: dict[str, float]
+    success: bool
+    message: str
+    diagnostics: dict[str, Any] = field(default_factory=dict)
+
+
+def _scipy_constraints(
+    constraints: OptimizationConstraints,
+    n: int,
+    names: Sequence[str],
+    mu: Optional[np.ndarray],
+    cov: Optional[np.ndarray],
+) -> list[dict]:
+    cons: list[dict] = [{"type": "eq", "fun": lambda w: np.sum(w) - constraints.budget}]
+    if constraints.target_return is not None and mu is not None:
+        cons.append({"type": "eq", "fun": lambda w: w @ mu - constraints.target_return})
+    if constraints.target_volatility is not None and cov is not None:
+        cons.append({"type": "ineq", "fun": lambda w: constraints.target_volatility**2 - w @ cov @ w})
+    if constraints.max_gross_leverage is not None:
+        cons.append({"type": "ineq", "fun": lambda w: constraints.max_gross_leverage - np.sum(np.abs(w))})
+    if constraints.max_turnover is not None and constraints.current_weights is not None:
+        cur = np.asarray(constraints.current_weights, dtype=float)
+        require(len(cur) == n, "current weights must match the number of assets")
+        cons.append({"type": "ineq", "fun": lambda w: constraints.max_turnover - np.sum(np.abs(w - cur))})
+    for group, (lo, hi) in constraints.group_limits.items():
+        mask = np.array([constraints.groups.get(a) == group for a in names], dtype=float)
+        if mask.sum() == 0:
+            continue
+        cons.append({"type": "ineq", "fun": lambda w, m=mask, h=hi: h - m @ w})
+        cons.append({"type": "ineq", "fun": lambda w, m=mask, lo_=lo: m @ w - lo_})
+    return cons
+
+
+def _finalise(method: str, names: Sequence[str], w: np.ndarray, mu: np.ndarray, cov: np.ndarray,
+              risk_free: float, success: bool, message: str, **diagnostics: Any) -> OptimizationResult:
+    w = np.where(np.abs(w) < 1e-10, 0.0, w)
+    vol = portfolio_volatility(w, cov)
+    ret = float(w @ mu)
+    try:
+        rc = risk_contributions(w, cov)["percent"]
+    except ValidationError:
+        rc = np.zeros(len(w))
+    return OptimizationResult(
+        method=method,
+        weights={str(k): float(v) for k, v in zip(names, w)},
+        expected_return=ret,
+        volatility=vol,
+        sharpe_ratio=safe_divide(ret - risk_free, vol),
+        risk_contributions={str(k): float(v) for k, v in zip(names, rc)},
+        success=success,
+        message=message,
+        diagnostics=diagnostics,
+    )
+
+
+def _validate_inputs(mu: ArrayLike, cov: Any, names: Optional[Sequence[str]]) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    m = as_array(mu, "expected_returns")
+    c = ensure_symmetric_psd(as_matrix(cov, "cov", square=True), tol=1e-6)
+    require(c.shape[0] == len(m), "covariance dimension must match expected returns")
+    labels = list(names) if names else [f"asset_{i + 1}" for i in range(len(m))]
+    require(len(labels) == len(m), "names must match the number of assets")
+    return m, c, labels
+
+
+def mean_variance_optimize(
+    expected_returns: ArrayLike,
+    cov: Any,
+    *,
+    names: Optional[Sequence[str]] = None,
+    risk_aversion: float = 3.0,
+    constraints: Optional[OptimizationConstraints] = None,
+    risk_free: float = DEFAULT_RISK_FREE_RATE,
+    transaction_cost: float = 0.0,
+) -> OptimizationResult:
+    """Maximise w'mu - (lambda / 2) w'Sigma w - tc * |w - w0| subject to constraints."""
+    mu, c, labels = _validate_inputs(expected_returns, cov, names)
+    cons = constraints or OptimizationConstraints()
+    n = len(mu)
+    w0 = np.asarray(cons.current_weights, dtype=float) if cons.current_weights is not None else np.full(n, cons.budget / n)
+
+    def objective(w: np.ndarray) -> float:
+        tc = transaction_cost * np.sum(np.sqrt((w - w0) ** 2 + 1e-12)) if transaction_cost else 0.0
+        return -(w @ mu - 0.5 * risk_aversion * w @ c @ w - tc)
+
+    res = sopt.minimize(objective, np.full(n, cons.budget / n), method="SLSQP", bounds=cons.bounds(n),
+                        constraints=_scipy_constraints(cons, n, labels, mu, c),
+                        options={"maxiter": 1000, "ftol": 1e-12})
+    if not res.success:
+        logger.warning("mean-variance optimisation: %s", res.message)
+    return _finalise("mean_variance", labels, res.x, mu, c, risk_free, bool(res.success), str(res.message),
+                     risk_aversion=risk_aversion)
+
+
+def unconstrained_mean_variance(expected_returns: ArrayLike, cov: Any, risk_aversion: float = 3.0) -> np.ndarray:
+    """Closed-form optimal weights (Sigma^-1 mu / lambda) with no budget constraint."""
+    mu = as_array(expected_returns, "expected_returns")
+    c = as_matrix(cov, "cov", square=True)
+    return np.linalg.solve(c, mu) / risk_aversion
+
+
+def global_minimum_variance_closed_form(cov: Any) -> np.ndarray:
+    """Analytical GMV weights Sigma^-1 1 / (1' Sigma^-1 1) (shorting allowed)."""
+    c = as_matrix(cov, "cov", square=True)
+    ones = np.ones(c.shape[0])
+    x = np.linalg.solve(c, ones)
+    return x / x.sum()
+
+
+def tangency_portfolio_closed_form(expected_returns: ArrayLike, cov: Any, risk_free: float = 0.0) -> np.ndarray:
+    """Analytical maximum Sharpe weights Sigma^-1 (mu - rf) normalised to sum to one."""
+    mu = as_array(expected_returns, "expected_returns")
+    c = as_matrix(cov, "cov", square=True)
+    x = np.linalg.solve(c, mu - risk_free)
+    require(abs(x.sum()) > EPSILON, "tangency portfolio is undefined (weights sum to zero)")
+    return x / x.sum()
+
+
+def minimum_variance_portfolio(
+    cov: Any,
+    *,
+    expected_returns: Optional[ArrayLike] = None,
+    names: Optional[Sequence[str]] = None,
+    constraints: Optional[OptimizationConstraints] = None,
+    risk_free: float = DEFAULT_RISK_FREE_RATE,
+) -> OptimizationResult:
+    """Constrained global minimum variance portfolio."""
+    c0 = as_matrix(cov, "cov", square=True)
+    mu_in = expected_returns if expected_returns is not None else np.zeros(c0.shape[0])
+    mu, c, labels = _validate_inputs(mu_in, c0, names)
+    cons = constraints or OptimizationConstraints()
+    n = len(mu)
+    res = sopt.minimize(lambda w: w @ c @ w, np.full(n, cons.budget / n), jac=lambda w: 2 * c @ w,
+                        method="SLSQP", bounds=cons.bounds(n),
+                        constraints=_scipy_constraints(cons, n, labels, mu, c),
+                        options={"maxiter": 1000, "ftol": 1e-14})
+    return _finalise("minimum_variance", labels, res.x, mu, c, risk_free, bool(res.success), str(res.message))
+
+
+def maximum_sharpe_portfolio(
+    expected_returns: ArrayLike,
+    cov: Any,
+    *,
+    names: Optional[Sequence[str]] = None,
+    constraints: Optional[OptimizationConstraints] = None,
+    risk_free: float = DEFAULT_RISK_FREE_RATE,
+) -> OptimizationResult:
+    """Constrained tangency (maximum Sharpe ratio) portfolio."""
+    mu, c, labels = _validate_inputs(expected_returns, cov, names)
+    require(bool(np.any(mu > risk_free)), "at least one asset must beat the risk-free rate")
+    cons = constraints or OptimizationConstraints()
+    n = len(mu)
+
+    def neg_sharpe(w: np.ndarray) -> float:
+        vol = math.sqrt(max(w @ c @ w, 1e-16))
+        return -(w @ mu - risk_free) / vol
+
+    best = None
+    starts = [np.full(n, cons.budget / n)]
+    rng = np.random.default_rng(0)
+    for _ in range(4):
+        x = rng.dirichlet(np.ones(n)) * cons.budget
+        starts.append(np.clip(x, *cons.bounds(n)[0]))
+    for x0 in starts:
+        res = sopt.minimize(neg_sharpe, x0, method="SLSQP", bounds=cons.bounds(n),
+                            constraints=_scipy_constraints(cons, n, labels, mu, c),
+                            options={"maxiter": 1000, "ftol": 1e-12})
+        if res.success and (best is None or res.fun < best.fun):
+            best = res
+    if best is None:
+        raise OptimizationError("maximum Sharpe optimisation failed for every starting point")
+    return _finalise("maximum_sharpe", labels, best.x, mu, c, risk_free, True, str(best.message))
+
+
+def target_return_portfolio(expected_returns: ArrayLike, cov: Any, target: float, **kwargs: Any) -> OptimizationResult:
+    """Minimum variance portfolio achieving a target expected return."""
+    cons = kwargs.pop("constraints", None) or OptimizationConstraints()
+    mu = as_array(expected_returns, "expected_returns")
+    if cons.long_only:
+        require(mu.min() - 1e-12 <= target <= mu.max() + 1e-12,
+                "target return outside the achievable long-only range", minimum=float(mu.min()),
+                maximum=float(mu.max()))
+    cons = dataclasses.replace(cons, target_return=target)
+    result = minimum_variance_portfolio(cov, expected_returns=mu, constraints=cons, **kwargs)
+    result.method = "target_return"
+    return result
+
+
+def target_volatility_portfolio(expected_returns: ArrayLike, cov: Any, target_vol: float,
+                                **kwargs: Any) -> OptimizationResult:
+    """Maximum expected return subject to a volatility ceiling."""
+    mu, c, labels = _validate_inputs(expected_returns, cov, kwargs.pop("names", None))
+    cons = dataclasses.replace(kwargs.pop("constraints", None) or OptimizationConstraints(), target_volatility=target_vol)
+    risk_free = kwargs.pop("risk_free", DEFAULT_RISK_FREE_RATE)
+    n = len(mu)
+    res = sopt.minimize(lambda w: -(w @ mu), np.full(n, cons.budget / n), method="SLSQP", bounds=cons.bounds(n),
+                        constraints=_scipy_constraints(cons, n, labels, mu, c),
+                        options={"maxiter": 1000, "ftol": 1e-12})
+    return _finalise("target_volatility", labels, res.x, mu, c, risk_free, bool(res.success), str(res.message))
+
+
+def resampled_efficient_weights(
+    expected_returns: ArrayLike,
+    cov: Any,
+    n_observations: int,
+    *,
+    simulations: int = 200,
+    risk_aversion: float = 3.0,
+    seed: Optional[int] = None,
+) -> np.ndarray:
+    """Michaud resampling: average optimal weights across bootstrapped inputs."""
+    mu = as_array(expected_returns, "expected_returns")
+    c = as_matrix(cov, "cov", square=True)
+    rng = np.random.default_rng(seed)
+    acc = np.zeros(len(mu))
+    for _ in range(simulations):
+        sample = rng.multivariate_normal(mu, c, n_observations)
+        mu_s = sample.mean(axis=0)
+        cov_s = nearest_psd(np.cov(sample, rowvar=False))
+        acc += np.array(list(mean_variance_optimize(mu_s, cov_s, risk_aversion=risk_aversion).weights.values()))
+    return acc / simulations
