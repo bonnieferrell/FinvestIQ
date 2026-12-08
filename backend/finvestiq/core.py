@@ -5753,3 +5753,245 @@ def brownian_bridge(start: float, end: float, steps: int, sigma: float = 1.0, *,
     t = np.linspace(0, 1, steps + 1)
     w = np.concatenate([[0.0], np.cumsum(rng.standard_normal(steps) * math.sqrt(1 / steps))])
     return start + (end - start) * t + sigma * (w - t * w[-1])
+
+
+# =============================================================================
+# SECTION 26. REGRESSION ANALYSIS
+# =============================================================================
+
+
+@dataclass
+class RegressionResult(ResultBase):
+    coefficients: dict[str, float]
+    std_errors: dict[str, float]
+    t_stats: dict[str, float]
+    p_values: dict[str, float]
+    r_squared: float
+    adj_r_squared: float
+    f_statistic: float
+    f_p_value: float
+    residual_std: float
+    observations: int
+    durbin_watson: float
+    aic: float
+    bic: float
+    covariance_type: str
+    residuals: list[float] = field(default_factory=list)
+    fitted: list[float] = field(default_factory=list)
+
+    def predict(self, x: Mapping[str, float]) -> float:
+        total = self.coefficients.get("const", 0.0)
+        for name, coef in self.coefficients.items():
+            if name != "const":
+                total += coef * float(x.get(name, 0.0))
+        return total
+
+
+def ols(
+    y: ArrayLike,
+    X: Any,
+    *,
+    names: Optional[Sequence[str]] = None,
+    add_constant: bool = True,
+    cov_type: str = "nonrobust",
+    hac_lags: Optional[int] = None,
+    keep_residuals: bool = True,
+) -> RegressionResult:
+    """Ordinary least squares with classical, White (HC1) or Newey-West (HAC) errors."""
+    yv = as_array(y, "y", min_length=3)
+    xm = as_matrix(X, "X", min_rows=3)
+    require(xm.shape[0] == len(yv), "X and y must have the same number of rows")
+    labels = list(names) if names else [f"x{i + 1}" for i in range(xm.shape[1])]
+    require(len(labels) == xm.shape[1], "names must match the number of regressors")
+    if add_constant:
+        xm = np.column_stack([np.ones(len(yv)), xm])
+        labels = ["const"] + labels
+    n, k = xm.shape
+    require(n > k, "more observations than regressors are required")
+    xtx_inv = np.linalg.pinv(xm.T @ xm)
+    beta = xtx_inv @ xm.T @ yv
+    fitted = xm @ beta
+    resid = yv - fitted
+    sse = float(resid @ resid)
+    dof = n - k
+    sigma2 = sse / dof
+    if cov_type == "nonrobust":
+        cov = sigma2 * xtx_inv
+    elif cov_type == "HC1":
+        meat = (xm * resid[:, None] ** 2).T @ xm
+        cov = n / dof * xtx_inv @ meat @ xtx_inv
+    elif cov_type == "HAC":
+        lags = hac_lags if hac_lags is not None else int(math.floor(4 * (n / 100) ** (2 / 9)))
+        u = xm * resid[:, None]
+        s = u.T @ u
+        for lag in range(1, lags + 1):
+            w = 1 - lag / (lags + 1)
+            gamma = u[lag:].T @ u[:-lag]
+            s += w * (gamma + gamma.T)
+        cov = xtx_inv @ s @ xtx_inv
+    else:
+        raise ValidationError(f"unknown covariance type '{cov_type}'")
+    se = np.sqrt(np.maximum(np.diag(cov), 0))
+    t = np.divide(beta, se, out=np.full_like(beta, np.nan), where=se > 0)
+    p = 2 * sstats.t.sf(np.abs(t), dof)
+    ss_tot = float(((yv - yv.mean()) ** 2).sum()) if add_constant else float(yv @ yv)
+    r2 = 1 - sse / ss_tot if ss_tot > 0 else float("nan")
+    adj = 1 - (1 - r2) * (n - 1) / dof if add_constant else 1 - (1 - r2) * n / dof
+    df_model = k - (1 if add_constant else 0)
+    if df_model > 0 and r2 < 1:
+        f = (r2 / df_model) / ((1 - r2) / dof)
+        f_p = float(sstats.f.sf(f, df_model, dof))
+    else:
+        f, f_p = float("nan"), float("nan")
+    dw = float(np.sum(np.diff(resid) ** 2) / sse) if sse > 0 else float("nan")
+    ll = -n / 2 * (math.log(2 * math.pi) + math.log(sse / n) + 1)
+    return RegressionResult(
+        coefficients=dict(zip(labels, beta.tolist())),
+        std_errors=dict(zip(labels, se.tolist())),
+        t_stats=dict(zip(labels, t.tolist())),
+        p_values=dict(zip(labels, p.tolist())),
+        r_squared=float(r2),
+        adj_r_squared=float(adj),
+        f_statistic=float(f),
+        f_p_value=f_p,
+        residual_std=math.sqrt(sigma2),
+        observations=n,
+        durbin_watson=dw,
+        aic=float(2 * k - 2 * ll),
+        bic=float(k * math.log(n) - 2 * ll),
+        covariance_type=cov_type,
+        residuals=resid.tolist() if keep_residuals else [],
+        fitted=fitted.tolist() if keep_residuals else [],
+    )
+
+
+def capm_regression(asset_excess: ArrayLike, market_excess: ArrayLike, *, cov_type: str = "HC1") -> RegressionResult:
+    """Single-index (CAPM) regression of excess returns."""
+    return ols(asset_excess, np.asarray(market_excess, dtype=float).reshape(-1, 1), names=["market"],
+               cov_type=cov_type)
+
+
+def factor_regression(
+    asset_excess: ArrayLike,
+    factors: Union[pd.DataFrame, Mapping[str, ArrayLike]],
+    *,
+    cov_type: str = "HAC",
+) -> RegressionResult:
+    """Multi-factor regression (e.g. Fama-French) with HAC errors by default."""
+    frame = pd.DataFrame(factors)
+    return ols(asset_excess, frame.to_numpy(dtype=float), names=list(frame.columns), cov_type=cov_type)
+
+
+def rolling_beta(asset: ArrayLike, market: ArrayLike, window: int = 60) -> np.ndarray:
+    """Rolling OLS beta of an asset on the market."""
+    a = pd.Series(as_array(asset, "asset", min_length=window))
+    m = pd.Series(as_array(market, "market", min_length=window))
+    require(len(a) == len(m), "series must have equal length")
+    cov = a.rolling(window).cov(m)
+    var = m.rolling(window).var()
+    return (cov / var).to_numpy()
+
+
+def ridge_regression(y: ArrayLike, X: Any, alpha: float = 1.0, *, names: Optional[Sequence[str]] = None) -> dict[str, Any]:
+    """Ridge regression on standardised regressors (intercept unpenalised)."""
+    yv = as_array(y, "y", min_length=3)
+    xm = as_matrix(X, "X", min_rows=3)
+    mu, sd = xm.mean(axis=0), xm.std(axis=0, ddof=0)
+    sd[sd == 0] = 1.0
+    z = (xm - mu) / sd
+    k = z.shape[1]
+    beta_z = np.linalg.solve(z.T @ z + alpha * np.eye(k), z.T @ (yv - yv.mean()))
+    beta = beta_z / sd
+    intercept = yv.mean() - mu @ beta
+    labels = list(names) if names else [f"x{i + 1}" for i in range(k)]
+    fitted = intercept + xm @ beta
+    r2 = 1 - np.sum((yv - fitted) ** 2) / np.sum((yv - yv.mean()) ** 2)
+    return {"intercept": float(intercept), "coefficients": dict(zip(labels, beta.tolist())), "r_squared": float(r2)}
+
+
+def lasso_regression(y: ArrayLike, X: Any, alpha: float = 0.01, *, names: Optional[Sequence[str]] = None,
+                     max_iter: int = 5_000, tol: float = 1e-8) -> dict[str, Any]:
+    """Lasso by cyclic coordinate descent on standardised regressors."""
+    yv = as_array(y, "y", min_length=3)
+    xm = as_matrix(X, "X", min_rows=3)
+    n, k = xm.shape
+    mu, sd = xm.mean(axis=0), xm.std(axis=0, ddof=0)
+    sd[sd == 0] = 1.0
+    z = (xm - mu) / sd
+    yc = yv - yv.mean()
+    b = np.zeros(k)
+    for _ in range(max_iter):
+        b_old = b.copy()
+        for j in range(k):
+            r = yc - z @ b + z[:, j] * b[j]
+            rho = z[:, j] @ r / n
+            b[j] = np.sign(rho) * max(abs(rho) - alpha, 0.0)
+        if np.max(np.abs(b - b_old)) < tol:
+            break
+    beta = b / sd
+    labels = list(names) if names else [f"x{i + 1}" for i in range(k)]
+    return {"intercept": float(yv.mean() - mu @ beta), "coefficients": dict(zip(labels, beta.tolist())),
+            "selected": [lab for lab, coef in zip(labels, beta) if abs(coef) > 1e-12]}
+
+
+def variance_inflation_factors(X: Any, names: Optional[Sequence[str]] = None) -> dict[str, float]:
+    """VIF for each regressor to diagnose multicollinearity."""
+    xm = as_matrix(X, "X", min_rows=4)
+    k = xm.shape[1]
+    require(k >= 2, "VIF requires at least two regressors")
+    labels = list(names) if names else [f"x{i + 1}" for i in range(k)]
+    out = {}
+    for j in range(k):
+        others = np.delete(xm, j, axis=1)
+        r2 = ols(xm[:, j], others, keep_residuals=False).r_squared
+        out[labels[j]] = float("inf") if r2 >= 1 else 1.0 / (1.0 - r2)
+    return out
+
+
+def breusch_pagan_test(result: RegressionResult, X: Any, alpha: float = 0.05) -> TestResult:
+    """Breusch-Pagan test for heteroskedastic residuals."""
+    resid = np.asarray(result.residuals)
+    require(resid.size > 0, "regression must keep residuals")
+    xm = as_matrix(X, "X")
+    aux = ols(resid**2, xm, keep_residuals=False)
+    lm = len(resid) * aux.r_squared
+    p = sstats.chi2.sf(lm, xm.shape[1])
+    return _decide("Breusch-Pagan", lm, p, alpha, "homoskedastic residuals",
+                   "residuals are heteroskedastic; use robust errors", "no evidence of heteroskedasticity")
+
+
+def polynomial_trend(values: ArrayLike, degree: int = 1) -> dict[str, Any]:
+    """Fit a polynomial time trend and report the next-period projection."""
+    y = as_array(values, "values", min_length=degree + 2)
+    t = np.arange(len(y), dtype=float)
+    coefs = np.polyfit(t, y, degree)
+    fitted = np.polyval(coefs, t)
+    r2 = 1 - np.sum((y - fitted) ** 2) / np.sum((y - y.mean()) ** 2)
+    return {"coefficients": coefs.tolist(), "r_squared": float(r2),
+            "next_value": float(np.polyval(coefs, len(y)))}
+
+
+def logistic_regression(y: ArrayLike, X: Any, *, names: Optional[Sequence[str]] = None,
+                        max_iter: int = 100) -> dict[str, Any]:
+    """Binary logistic regression by Newton-Raphson (IRLS)."""
+    yv = as_array(y, "y", min_length=5)
+    require(set(np.unique(yv)).issubset({0.0, 1.0}), "y must be binary 0/1")
+    xm = np.column_stack([np.ones(len(yv)), as_matrix(X, "X", min_rows=5)])
+    beta = np.zeros(xm.shape[1])
+    for _ in range(max_iter):
+        p = 1 / (1 + np.exp(-xm @ beta))
+        w = p * (1 - p)
+        hess = (xm * w[:, None]).T @ xm + 1e-9 * np.eye(xm.shape[1])
+        step = np.linalg.solve(hess, xm.T @ (yv - p))
+        beta += step
+        if np.max(np.abs(step)) < 1e-10:
+            break
+    p = 1 / (1 + np.exp(-xm @ beta))
+    cov = np.linalg.pinv((xm * (p * (1 - p))[:, None]).T @ xm)
+    se = np.sqrt(np.diag(cov))
+    labels = ["const"] + (list(names) if names else [f"x{i + 1}" for i in range(xm.shape[1] - 1)])
+    ll = float(np.sum(yv * np.log(p + 1e-15) + (1 - yv) * np.log(1 - p + 1e-15)))
+    ll0 = float(len(yv) * (yv.mean() * math.log(yv.mean() + 1e-15) + (1 - yv.mean()) * math.log(1 - yv.mean() + 1e-15)))
+    return {"coefficients": dict(zip(labels, beta.tolist())), "std_errors": dict(zip(labels, se.tolist())),
+            "pseudo_r_squared": 1 - ll / ll0 if ll0 else float("nan"),
+            "accuracy": float(((p > 0.5) == yv).mean())}
