@@ -10163,3 +10163,103 @@ def granularity_adjustment(exposures: ArrayLike, pd_: float = 0.02, lgd: float =
     """Simplified Gordy granularity add-on proportional to the exposure HHI."""
     hhi = herfindahl_index(exposures)
     return float(0.5 * hhi * lgd * (1 + pd_) * 4.83 * pd_ ** 0.5)
+
+
+# =============================================================================
+# SECTION 50. EXPOSURE ANALYSIS
+# =============================================================================
+
+
+def exposure_breakdown(portfolio: Portfolio, attribute: str) -> list[dict[str, float]]:
+    """Long, short, gross and net exposure by an attribute, as shares of NAV."""
+    require(attribute in {"asset_class", "sector", "country", "currency"}, f"cannot group by '{attribute}'")
+    nav = portfolio.total_value
+    require(nav > 0, "portfolio NAV must be positive")
+    groups: dict[str, dict[str, float]] = defaultdict(lambda: {"long": 0.0, "short": 0.0})
+    for h in portfolio.holdings:
+        key = getattr(h, attribute)
+        if h.market_value >= 0:
+            groups[key]["long"] += h.market_value
+        else:
+            groups[key]["short"] += h.market_value
+    rows = []
+    for key, g in groups.items():
+        rows.append({"group": key, "long": g["long"] / nav, "short": g["short"] / nav,
+                     "gross": (g["long"] - g["short"]) / nav, "net": (g["long"] + g["short"]) / nav})
+    return sorted(rows, key=lambda r: -r["gross"])
+
+
+def exposure_summary(portfolio: Portfolio) -> dict[str, Any]:
+    """Headline exposures used by the risk dashboard."""
+    nav = portfolio.total_value
+    require(nav > 0, "portfolio NAV must be positive")
+    longs = sum(h.market_value for h in portfolio.holdings if h.market_value > 0)
+    shorts = sum(h.market_value for h in portfolio.holdings if h.market_value < 0)
+    return {
+        "nav": nav,
+        "long_exposure": longs / nav,
+        "short_exposure": shorts / nav,
+        "gross_exposure": (longs - shorts) / nav,
+        "net_exposure": (longs + shorts) / nav,
+        "cash_share": portfolio.cash / nav,
+        "leverage": (longs - shorts) / nav,
+        "long_short_ratio": safe_divide(longs, abs(shorts), float("inf")),
+        "by_asset_class": exposure_breakdown(portfolio, "asset_class"),
+        "by_sector": exposure_breakdown(portfolio, "sector"),
+        "by_country": exposure_breakdown(portfolio, "country"),
+        "by_currency": exposure_breakdown(portfolio, "currency"),
+        **beta_adjusted_exposure(portfolio),
+    }
+
+
+def currency_exposure(portfolio: Portfolio, hedges: Optional[Mapping[str, float]] = None) -> list[dict[str, float]]:
+    """Unhedged and hedged currency exposure relative to the base currency."""
+    nav = portfolio.total_value
+    hedge = hedges or {}
+    gross: dict[str, float] = defaultdict(float)
+    for h in portfolio.holdings:
+        gross[h.currency] += h.market_value
+    gross[portfolio.base_currency] += portfolio.cash
+    rows = []
+    for ccy, value in gross.items():
+        hedged = hedge.get(ccy, 0.0)
+        rows.append({"currency": ccy, "exposure": value / nav, "hedge": hedged / nav,
+                     "net_exposure": (value - hedged) / nav, "is_base": ccy == portfolio.base_currency})
+    return sorted(rows, key=lambda r: -abs(r["net_exposure"]))
+
+
+def style_exposures(holdings_characteristics: pd.DataFrame, weights: Mapping[str, float],
+                    universe: Optional[pd.DataFrame] = None) -> dict[str, float]:
+    """Weighted z-score exposures to style characteristics (value, size, momentum...).
+
+    ``holdings_characteristics`` is indexed by symbol with one column per
+    characteristic; z-scores use ``universe`` statistics when provided.
+    """
+    ref = universe if universe is not None else holdings_characteristics
+    mu, sd = ref.mean(), ref.std(ddof=0).replace(0, 1.0)
+    z = (holdings_characteristics - mu) / sd
+    w = pd.Series(weights, dtype=float).reindex(z.index).fillna(0.0)
+    require(abs(w.sum()) > EPSILON, "weights do not cover any holding")
+    return {col: float((z[col] * w).sum() / w.abs().sum()) for col in z.columns}
+
+
+def look_through_exposure(fund_holdings: Mapping[str, Mapping[str, float]], fund_weights: Mapping[str, float]) -> dict[str, float]:
+    """Aggregate underlying exposures of funds-of-funds via look-through."""
+    out: dict[str, float] = defaultdict(float)
+    for fund, w in fund_weights.items():
+        require(fund in fund_holdings, f"no look-through data for fund '{fund}'")
+        for name, inner in fund_holdings[fund].items():
+            out[name] += w * inner
+    return dict(sorted(out.items(), key=lambda kv: -abs(kv[1])))
+
+
+def exposure_limits_check(summary: Mapping[str, Any], limits: Mapping[str, float]) -> list[dict[str, Any]]:
+    """Compare headline exposures with a limits dictionary (e.g. gross_exposure: 2.0)."""
+    breaches = []
+    for key, limit in limits.items():
+        value = summary.get(key)
+        if value is None:
+            continue
+        if abs(float(value)) > limit:
+            breaches.append({"metric": key, "value": float(value), "limit": float(limit)})
+    return breaches
