@@ -50,7 +50,7 @@ def create_portfolio(body: schemas.PortfolioIn, principal: Principal = Depends(r
                      db: Session = Depends(get_db)) -> models.PortfolioRecord:
     symbols = [h.symbol for h in body.holdings]
     if len(symbols) != len(set(symbols)):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "duplicate symbols in holdings")
+        raise HTTPException(422, "duplicate symbols in holdings")
     record = models.PortfolioRecord(name=body.name, description=body.description, base_currency=body.base_currency.upper(),
                                     cash=body.cash, benchmark=body.benchmark.upper(), owner_id=principal.user_id,
                                     organization_id=principal.organization_id,
@@ -99,7 +99,7 @@ def replace_holdings(portfolio_id: str, holdings: list[schemas.HoldingIn], princ
     record = _load(db, portfolio_id, principal, Permission.EDIT_PORTFOLIOS)
     symbols = [h.symbol for h in holdings]
     if len(symbols) != len(set(symbols)):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "duplicate symbols in holdings")
+        raise HTTPException(422, "duplicate symbols in holdings")
     record.holdings.clear()
     db.flush()
     record.holdings.extend(models.HoldingRecord(**h.model_dump()) for h in holdings)
@@ -114,9 +114,9 @@ def import_csv(portfolio_id: str, body: schemas.TextRequest, principal: Principa
     try:
         parsed = import_holdings_csv(body.text, record.name)
     except FinvestIQError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, exc.to_dict()) from exc
+        raise HTTPException(422, exc.to_dict()) from exc
     if parsed["errors"]:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {"row_errors": parsed["errors"]})
+        raise HTTPException(422, {"row_errors": parsed["errors"]})
     record.holdings.clear()
     db.flush()
     for h in parsed["portfolio"].holdings:
@@ -138,7 +138,7 @@ def export_csv(portfolio_id: str, principal: Principal = Depends(get_principal),
 def _run_on_portfolio(operation: str, record: models.PortfolioRecord, principal: Principal, extra: dict | None = None) -> dict:
     port = to_domain(record)
     if not port.holdings:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "portfolio has no holdings")
+        raise HTTPException(422, "portfolio has no holdings")
     payload = {"portfolio": port.to_dict(), **(extra or {})}
     return get_platform().run(operation, payload, principal).to_dict()
 

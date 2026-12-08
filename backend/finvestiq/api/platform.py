@@ -44,11 +44,11 @@ def list_alerts(principal: Principal = Depends(get_principal), db: Session = Dep
 def create_alert(body: schemas.AlertRuleIn, principal: Principal = Depends(require_permission(Permission.VIEW_MARKET_DATA)),
                  db: Session = Depends(get_db)) -> models.AlertRuleRecord:
     if body.metric not in ALERT_METRICS or (body.reference_metric and body.reference_metric not in ALERT_METRICS):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {"allowed_metrics": list(ALERT_METRICS)})
+        raise HTTPException(422, {"allowed_metrics": list(ALERT_METRICS)})
     try:
         AlertOperator(body.operator)
     except ValueError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {"allowed_operators": [o.value for o in AlertOperator]}) from exc
+        raise HTTPException(422, {"allowed_operators": [o.value for o in AlertOperator]}) from exc
     count = len(db.scalars(select(models.AlertRuleRecord.id).where(models.AlertRuleRecord.owner_id == principal.user_id)).all())
     if count >= 200:
         raise HTTPException(status.HTTP_409_CONFLICT, "alert rule limit reached")
@@ -104,7 +104,7 @@ def create_watchlist(body: schemas.WatchlistIn, principal: Principal = Depends(g
         for s in body.symbols:
             wl.add(s)
     except FinvestIQError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, exc.to_dict()) from exc
+        raise HTTPException(422, exc.to_dict()) from exc
     rec = models.WatchlistRecord(owner_id=principal.user_id, name=body.name, symbols=wl.symbols)
     db.add(rec)
     db.commit()
@@ -126,14 +126,14 @@ def generate_report(body: schemas.ReportRequest, principal: Principal = Depends(
                     db: Session = Depends(get_db)) -> Response:
     if body.report_type == "market":
         if not body.symbol:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "symbol is required for market reports")
+            raise HTTPException(422, "symbol is required for market reports")
         report = market_research_report(body.symbol)
     elif body.report_type == "portfolio":
         if not body.portfolio_id:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "portfolio_id is required for portfolio reports")
+            raise HTTPException(422, "portfolio_id is required for portfolio reports")
         report = portfolio_research_report(to_domain(_load(db, body.portfolio_id, principal, Permission.VIEW_PORTFOLIOS)))
     else:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "company reports are generated via /operations/ai.research_report")
+        raise HTTPException(422, "company reports are generated via /operations/ai.research_report")
     fmt = ReportFormat(body.format)
     media = {"json": "application/json", "markdown": "text/markdown", "html": "text/html", "csv": "text/csv"}[fmt.value]
     get_platform().audit.record("report.generate", "report", actor_id=principal.user_id, details={"type": body.report_type})
@@ -156,7 +156,7 @@ def create_schedule(body: schemas.ScheduleIn, principal: Principal = Depends(req
     try:
         CronSchedule(expr)
     except FinvestIQError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, exc.to_dict()) from exc
+        raise HTTPException(422, exc.to_dict()) from exc
     rec = models.ReportScheduleRecord(owner_id=principal.user_id, report_type=body.report_type, cron=expr,
                                       parameters=body.parameters, recipients=[str(r) for r in body.recipients], format=body.format)
     db.add(rec)

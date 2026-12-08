@@ -51,7 +51,7 @@ def job_status(job_id: str, principal: Principal = Depends(get_principal)) -> di
 def save_analysis(body: schemas.SaveAnalysisRequest, principal: Principal = Depends(require_permission(Permission.SAVE_ANALYSES)),
                   db: Session = Depends(get_db)) -> models.SavedAnalysisRecord:
     if body.kind not in ANALYSIS_KINDS:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"unknown analysis kind '{body.kind}'")
+        raise HTTPException(422, f"unknown analysis kind '{body.kind}'")
     result = get_platform().run(body.operation, body.parameters, principal)
     record = models.SavedAnalysisRecord(owner_id=principal.user_id, organization_id=principal.organization_id, kind=body.kind,
                                         operation=body.operation, title=body.title, parameters=body.parameters,

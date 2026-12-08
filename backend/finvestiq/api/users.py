@@ -44,7 +44,7 @@ def add_member(body: schemas.UserCreate, principal: Principal = Depends(require_
     try:
         role = Role(body.role)
     except ValueError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"unknown role '{body.role}'") from exc
+        raise HTTPException(422, f"unknown role '{body.role}'") from exc
     if not can_assign_role(principal, role):
         raise HTTPException(status.HTTP_403_FORBIDDEN, f"cannot assign role '{role.value}'")
     org = db.get(models.Organization, principal.organization_id)
@@ -58,7 +58,7 @@ def add_member(body: schemas.UserCreate, principal: Principal = Depends(require_
         raise HTTPException(status.HTTP_409_CONFLICT, "email is already registered")
     problems = validate_password(body.password, email=body.email, full_name=body.full_name)
     if problems:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {"password": problems})
+        raise HTTPException(422, {"password": problems})
     user = models.User(email=body.email.lower(), full_name=body.full_name, hashed_password=hash_password(body.password),
                        role=role.value, organization_id=org.id)
     db.add(user)
@@ -77,7 +77,7 @@ def change_role(user_id: str, body: schemas.RoleChange, principal: Principal = D
     try:
         role = Role(body.role)
     except ValueError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"unknown role '{body.role}'") from exc
+        raise HTTPException(422, f"unknown role '{body.role}'") from exc
     if target.id == principal.user_id or not can_assign_role(principal, role) or \
             ROLE_HIERARCHY[Role(target.role)] >= ROLE_HIERARCHY[principal.highest_role]:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "insufficient privileges to change this role")

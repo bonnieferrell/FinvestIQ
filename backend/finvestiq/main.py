@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -26,7 +27,14 @@ _STATUS = {ValidationError: 422, InsufficientDataError: 422, ConvergenceError: 4
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title="FinvestIQ API", version=__version__,
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if settings.environment != "production":
+            init_db()
+        yield
+
+    app = FastAPI(title="FinvestIQ API", version=__version__, lifespan=lifespan,
                   description="Advanced Financial Intelligence and Quantitative Analytics Platform",
                   docs_url="/docs", redoc_url="/redoc", openapi_url=f"{settings.api_prefix}/openapi.json")
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_credentials=True,
@@ -78,11 +86,6 @@ def create_app() -> FastAPI:
 
     for module in (auth, users, portfolios, analytics, platform):
         app.include_router(module.router, prefix=settings.api_prefix)
-
-    @app.on_event("startup")
-    def _startup() -> None:
-        if settings.environment != "production":
-            init_db()
 
     @app.get("/")
     def root() -> dict:

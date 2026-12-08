@@ -30,7 +30,7 @@ def register(body: schemas.RegisterRequest, request: Request, db: Session = Depe
     email = body.email.lower()
     problems = validate_password(body.password, email=email, full_name=body.full_name)
     if problems:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {"password": problems})
+        raise HTTPException(422, {"password": problems})
     if db.scalar(select(models.User).where(models.User.email == email)):
         raise HTTPException(status.HTTP_409_CONFLICT, "email is already registered")
     org = None
@@ -104,7 +104,7 @@ def change_password(body: schemas.PasswordChange, user: models.User = Depends(ge
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "current password is incorrect")
     problems = validate_password(body.new_password, email=user.email, full_name=user.full_name)
     if problems:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, {"password": problems})
+        raise HTTPException(422, {"password": problems})
     user.hashed_password = hash_password(body.new_password)
     db.commit()
     get_platform().audit.record("auth.change_password", "user", actor_id=user.id, resource_id=user.id)
