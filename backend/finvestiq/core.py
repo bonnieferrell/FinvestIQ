@@ -5995,3 +5995,239 @@ def logistic_regression(y: ArrayLike, X: Any, *, names: Optional[Sequence[str]] 
     return {"coefficients": dict(zip(labels, beta.tolist())), "std_errors": dict(zip(labels, se.tolist())),
             "pseudo_r_squared": 1 - ll / ll0 if ll0 else float("nan"),
             "accuracy": float(((p > 0.5) == yv).mean())}
+
+
+# =============================================================================
+# SECTION 27. ARIMA MODELLING
+# =============================================================================
+
+
+def difference(values: ArrayLike, d: int = 1) -> np.ndarray:
+    """Apply ``d`` rounds of first differencing."""
+    x = as_array(values, "values", min_length=d + 1)
+    for _ in range(d):
+        x = np.diff(x)
+    return x
+
+
+def undifference(forecast_diffs: ArrayLike, history: ArrayLike, d: int = 1) -> np.ndarray:
+    """Invert differencing for forecasts given the original history."""
+    f = as_array(forecast_diffs, "forecast")
+    h = as_array(history, "history", min_length=d)
+    levels = [h]
+    for _ in range(d - 1):
+        levels.append(np.diff(levels[-1]))
+    out = f
+    for level in reversed(levels):
+        out = level[-1] + np.cumsum(out)
+    return out
+
+
+def fit_ar_yule_walker(values: ArrayLike, p: int) -> dict[str, Any]:
+    """Fit an AR(p) model with the Yule-Walker equations."""
+    x = as_array(values, "values", min_length=p + 5)
+    mean = float(x.mean())
+    rho = autocorrelation(x, p)
+    r = sla.toeplitz(rho[:p])
+    phi = np.linalg.solve(r, rho[1 : p + 1])
+    sigma2 = float(np.var(x) * (1 - phi @ rho[1 : p + 1]))
+    roots = np.roots(np.concatenate([[1.0], -phi])[::-1]) if p > 0 else np.array([])
+    return {"phi": phi.tolist(), "mean": mean, "sigma2": sigma2,
+            "stationary": bool(np.all(np.abs(roots) > 1.0)) if p > 0 else True}
+
+
+def fit_ar_ols(values: ArrayLike, p: int) -> dict[str, Any]:
+    """Fit AR(p) with an intercept by conditional least squares."""
+    x = as_array(values, "values", min_length=p + 5)
+    y = x[p:]
+    lags = np.column_stack([x[p - k : len(x) - k] for k in range(1, p + 1)])
+    res = ols(y, lags, names=[f"ar{k}" for k in range(1, p + 1)], keep_residuals=True)
+    phi = np.array([res.coefficients[f"ar{k}"] for k in range(1, p + 1)])
+    c = res.coefficients["const"]
+    mean = c / (1 - phi.sum()) if abs(1 - phi.sum()) > EPSILON else float("nan")
+    return {"const": c, "phi": phi.tolist(), "mean": mean, "sigma2": res.residual_std**2,
+            "aic": res.aic, "bic": res.bic, "residuals": res.residuals}
+
+
+def ar_forecast(history: ArrayLike, const: float, phi: Sequence[float], steps: int) -> np.ndarray:
+    """Recursive multi-step AR forecast."""
+    x = list(as_array(history, "history", min_length=len(phi)))
+    out = []
+    for _ in range(steps):
+        value = const + sum(phi[k] * x[-1 - k] for k in range(len(phi)))
+        out.append(value)
+        x.append(value)
+    return np.array(out)
+
+
+@dataclass
+class ArimaResult(ResultBase):
+    order: tuple[int, int, int]
+    params: dict[str, float]
+    aic: float
+    bic: float
+    sigma2: float
+    forecast: list[float]
+    lower_95: list[float]
+    upper_95: list[float]
+    residual_ljung_box_p: float
+    engine: str
+
+
+def _arma_css_residuals(x: np.ndarray, const: float, phi: np.ndarray, theta: np.ndarray) -> np.ndarray:
+    p, q = len(phi), len(theta)
+    e = np.zeros(len(x))
+    for t in range(len(x)):
+        ar = sum(phi[i] * x[t - 1 - i] for i in range(p) if t - 1 - i >= 0)
+        ma = sum(theta[j] * e[t - 1 - j] for j in range(q) if t - 1 - j >= 0)
+        e[t] = x[t] - const - ar - ma
+    return e
+
+
+def fit_arima_css(values: ArrayLike, order: tuple[int, int, int] = (1, 0, 0), *, steps: int = 10) -> ArimaResult:
+    """ARIMA(p, d, q) by conditional sum of squares (pure NumPy / SciPy).
+
+    Provides a dependency-light estimator; :func:`fit_arima` prefers the
+    exact-likelihood statsmodels implementation when it is installed.
+    """
+    p, d, q = order
+    x_full = as_array(values, "values", min_length=p + q + d + 10)
+    x = difference(x_full, d) if d else x_full
+    n = len(x)
+
+    def css(params: np.ndarray) -> float:
+        const, phi, theta = params[0], params[1 : 1 + p], params[1 + p :]
+        e = _arma_css_residuals(x, const, phi, theta)
+        return float(np.sum(e[max(p, q):] ** 2))
+
+    x0 = np.concatenate([[x.mean()], np.full(p, 0.1), np.full(q, 0.1)])
+    res = sopt.minimize(css, x0, method="L-BFGS-B")
+    const, phi, theta = res.x[0], res.x[1 : 1 + p], res.x[1 + p :]
+    resid = _arma_css_residuals(x, const, phi, theta)[max(p, q):]
+    m = len(resid)
+    sigma2 = float(resid @ resid / m)
+    k = 1 + p + q
+    ll = -m / 2 * (math.log(2 * math.pi * sigma2) + 1)
+    # Forecast ARMA recursively, MA terms use in-sample residuals then zero.
+    hist = list(x)
+    errs = list(_arma_css_residuals(x, const, phi, theta))
+    fc = []
+    for _ in range(steps):
+        val = const + sum(phi[i] * hist[-1 - i] for i in range(p)) + sum(theta[j] * errs[-1 - j] for j in range(q))
+        fc.append(val)
+        hist.append(val)
+        errs.append(0.0)
+    # Psi weights for the forecast error variance.
+    psi = [1.0]
+    for h in range(1, steps):
+        val = (theta[h - 1] if h - 1 < q else 0.0) + sum(phi[i] * psi[h - 1 - i] for i in range(p) if h - 1 - i >= 0)
+        psi.append(val)
+    var_path = np.cumsum(np.array(psi) ** 2) * sigma2
+    fc_arr = np.array(fc)
+    if d:
+        fc_arr = undifference(fc_arr, x_full, d)
+        var_path = np.cumsum(var_path) if d == 1 else var_path * np.arange(1, steps + 1) ** 2
+    se = np.sqrt(var_path)
+    try:
+        lb_p = ljung_box_test(resid, lags=min(10, m // 5), fitted_params=p + q).p_value
+    except (ValidationError, InsufficientDataError):
+        lb_p = float("nan")
+    params = {"const": float(const)}
+    params.update({f"ar{i + 1}": float(v) for i, v in enumerate(phi)})
+    params.update({f"ma{j + 1}": float(v) for j, v in enumerate(theta)})
+    return ArimaResult(order=order, params=params, aic=2 * k - 2 * ll, bic=k * math.log(m) - 2 * ll,
+                       sigma2=sigma2, forecast=fc_arr.tolist(), lower_95=(fc_arr - 1.96 * se).tolist(),
+                       upper_95=(fc_arr + 1.96 * se).tolist(), residual_ljung_box_p=float(lb_p), engine="css")
+
+
+def fit_arima(values: ArrayLike, order: tuple[int, int, int] = (1, 0, 0), *, steps: int = 10,
+              trend: Optional[str] = None) -> ArimaResult:
+    """Fit an ARIMA model, preferring statsmodels' exact maximum likelihood."""
+    x = as_array(values, "values", min_length=sum(order) + 10)
+    try:
+        from statsmodels.tsa.arima.model import ARIMA  # type: ignore
+    except ImportError:  # pragma: no cover - optional dependency
+        return fit_arima_css(x, order, steps=steps)
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model = ARIMA(x, order=order, trend=trend or ("c" if order[1] == 0 else "n"))
+        fitted = model.fit()
+        fc = fitted.get_forecast(steps)
+        ci = fc.conf_int(alpha=0.05)
+    resid = np.asarray(fitted.resid)[max(order[0], order[2]) + order[1]:]
+    try:
+        lb_p = ljung_box_test(resid, lags=min(10, len(resid) // 5), fitted_params=order[0] + order[2]).p_value
+    except (ValidationError, InsufficientDataError):
+        lb_p = float("nan")
+    names = list(fitted.model.param_names)
+    return ArimaResult(
+        order=order,
+        params={n: float(v) for n, v in zip(names, np.asarray(fitted.params))},
+        aic=float(fitted.aic),
+        bic=float(fitted.bic),
+        sigma2=float(np.asarray(fitted.params)[-1]),
+        forecast=np.asarray(fc.predicted_mean).tolist(),
+        lower_95=np.asarray(ci)[:, 0].tolist(),
+        upper_95=np.asarray(ci)[:, 1].tolist(),
+        residual_ljung_box_p=float(lb_p),
+        engine="statsmodels",
+    )
+
+
+def auto_arima(values: ArrayLike, max_p: int = 3, max_d: int = 2, max_q: int = 3, *, steps: int = 10,
+               criterion: str = "aic") -> dict[str, Any]:
+    """Grid search ARIMA orders; d is chosen by the ADF test first."""
+    x = as_array(values, "values", min_length=30)
+    d = 0
+    series = x
+    while d < max_d and not adf_test(series).reject_null:
+        series = np.diff(series)
+        d += 1
+    candidates = []
+    for p, q in itertools.product(range(max_p + 1), range(max_q + 1)):
+        try:
+            res = fit_arima(x, (p, d, q), steps=steps)
+            candidates.append(res)
+        except Exception as exc:  # noqa: BLE001 - some orders legitimately fail
+            logger.debug("ARIMA(%s,%s,%s) failed: %s", p, d, q, exc)
+    require(bool(candidates), "no ARIMA model could be fitted")
+    candidates.sort(key=lambda r: getattr(r, criterion))
+    return {"best": candidates[0],
+            "ranking": [{"order": c.order, criterion: getattr(c, criterion)} for c in candidates[:10]]}
+
+
+def forecast_accuracy(actual: ArrayLike, predicted: ArrayLike, *, naive: Optional[ArrayLike] = None) -> dict[str, float]:
+    """MAE, RMSE, MAPE, sMAPE, directional accuracy and (optionally) MASE."""
+    a = as_array(actual, "actual")
+    f = as_array(predicted, "predicted")
+    ensure_same_length(a, f, names=["actual", "predicted"])
+    err = a - f
+    nonzero = a != 0
+    out = {
+        "mae": float(np.mean(np.abs(err))),
+        "rmse": float(math.sqrt(np.mean(err**2))),
+        "mape": float(np.mean(np.abs(err[nonzero] / a[nonzero]))) if nonzero.any() else float("nan"),
+        "smape": float(np.mean(2 * np.abs(err) / (np.abs(a) + np.abs(f) + EPSILON))),
+        "bias": float(np.mean(f - a)),
+    }
+    if len(a) > 1:
+        out["directional_accuracy"] = float(np.mean(np.sign(np.diff(a)) == np.sign(np.diff(f))))
+    if naive is not None:
+        nv = as_array(naive, "naive")
+        scale = np.mean(np.abs(np.diff(nv)))
+        out["mase"] = float(out["mae"] / scale) if scale > 0 else float("nan")
+    return out
+
+
+def rolling_origin_evaluation(values: ArrayLike, order: tuple[int, int, int], *, initial: int, horizon: int = 1,
+                              step: int = 1) -> dict[str, Any]:
+    """Time-series cross-validation of an ARIMA order using expanding windows."""
+    x = as_array(values, "values", min_length=initial + horizon)
+    preds, actuals = [], []
+    for start in range(initial, len(x) - horizon + 1, step):
+        res = fit_arima(x[:start], order, steps=horizon)
+        preds.append(res.forecast[-1])
+        actuals.append(x[start + horizon - 1])
+    return {"order": order, "folds": len(preds), **forecast_accuracy(actuals, preds)}
