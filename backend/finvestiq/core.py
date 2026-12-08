@@ -18650,3 +18650,328 @@ def volatility_breaks(returns: ArrayLike, min_size: int = 30) -> list[dict[str, 
     for a, b in zip(bounds, bounds[1:]):
         out.append({"start": a, "end": b, "volatility": float(r[a:b].std(ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR))})
     return out
+
+
+# =============================================================================
+# SECTION 107. EARNINGS CALL ANALYSIS
+# =============================================================================
+
+HEDGING_PHRASES: tuple[str, ...] = (
+    "we believe", "we think", "it's possible", "it is possible", "somewhat", "to some extent", "kind of", "sort of",
+    "we hope", "potentially", "at this point", "too early to tell", "remains to be seen", "we'll see", "we will see",
+    "difficult to predict", "hard to say", "not in a position", "we don't provide", "we do not provide",
+)
+
+DEFLECTION_PHRASES: tuple[str, ...] = (
+    "we don't comment", "we do not comment", "won't comment", "not going to comment", "as we said", "as i said",
+    "i'd refer you", "i would refer you", "we'll come back", "take that offline", "not disclose",
+)
+
+
+@dataclass
+class TranscriptSegment(ResultBase):
+    speaker: str
+    role: str
+    section: str
+    text: str
+
+
+def parse_transcript(text: str, executives: Optional[Sequence[str]] = None) -> list[TranscriptSegment]:
+    """Split an earnings call transcript into speaker turns and sections.
+
+    Speaker lines look like ``Name - Title:`` or ``Name:``.  The section
+    switches to Q&A once an operator line mentions questions.
+    """
+    require(bool(text and text.strip()), "transcript is empty")
+    execs = {e.lower() for e in (executives or [])}
+    pattern = re.compile(r"^\s*([A-Z][A-Za-z.'\- ]{1,60}?)(?:\s*[-,]\s*([A-Za-z&,.' ]{2,80}))?\s*:\s*(.*)$")
+    segments: list[TranscriptSegment] = []
+    section = "prepared_remarks"
+    current: Optional[dict[str, Any]] = None
+    for line in text.splitlines():
+        m = pattern.match(line)
+        if m and len(m.group(1).split()) <= 5:
+            if current and current["text"].strip():
+                segments.append(TranscriptSegment(**current))
+            name = m.group(1).strip()
+            title = (m.group(2) or "").strip()
+            lowered = name.lower()
+            if lowered == "operator":
+                role = "operator"
+                if re.search(r"question", m.group(3), re.I):
+                    section = "qa"
+            elif lowered in execs or re.search(r"chief|ceo|cfo|president|officer|head of|investor relations", title, re.I):
+                role = "executive"
+            else:
+                role = "analyst" if section == "qa" else "executive"
+            current = {"speaker": name, "role": role, "section": section, "text": m.group(3)}
+        elif current is not None:
+            current["text"] += " " + line.strip()
+    if current and current["text"].strip():
+        segments.append(TranscriptSegment(**current))
+    return segments
+
+
+def _phrase_rate(text: str, phrases: Sequence[str]) -> float:
+    lowered = text.lower()
+    words = max(len(tokenize(text)), 1)
+    return sum(lowered.count(p) for p in phrases) / words * 1000
+
+
+def analyze_earnings_call(text: str, executives: Optional[Sequence[str]] = None) -> dict[str, Any]:
+    """Tone, hedging, deflection and topic analysis of an earnings call."""
+    segs = parse_transcript(text, executives)
+    require(bool(segs), "no speaker turns were found in the transcript")
+    prepared = " ".join(s.text for s in segs if s.section == "prepared_remarks" and s.role == "executive")
+    qa_exec = " ".join(s.text for s in segs if s.section == "qa" and s.role == "executive")
+    analyst = " ".join(s.text for s in segs if s.role == "analyst")
+    tone_prepared = lexicon_sentiment(prepared) if prepared else None
+    tone_qa = lexicon_sentiment(qa_exec) if qa_exec else None
+    speakers = Counter(s.speaker for s in segs)
+    by_speaker = {}
+    for name in speakers:
+        joined = " ".join(s.text for s in segs if s.speaker == name)
+        by_speaker[name] = {"turns": speakers[name], "words": len(tokenize(joined)),
+                            "sentiment": lexicon_sentiment(joined).score,
+                            "role": next(s.role for s in segs if s.speaker == name)}
+    topics = keyword_frequencies(analyst, 10) if analyst else []
+    tone_gap = (tone_prepared.score - tone_qa.score) if tone_prepared and tone_qa else None
+    flags = []
+    if tone_gap is not None and tone_gap > 0.3:
+        flags.append("management sounds notably less positive in Q&A than in prepared remarks")
+    if qa_exec and _phrase_rate(qa_exec, HEDGING_PHRASES) > 8:
+        flags.append("high use of hedging language in answers")
+    if qa_exec and _phrase_rate(qa_exec, DEFLECTION_PHRASES) > 2:
+        flags.append("answers frequently deflect analyst questions")
+    return {
+        "segments": len(segs),
+        "prepared_tone": tone_prepared.score if tone_prepared else None,
+        "qa_tone": tone_qa.score if tone_qa else None,
+        "tone_gap": tone_gap,
+        "hedging_per_1000_words": _phrase_rate(qa_exec or prepared, HEDGING_PHRASES),
+        "deflection_per_1000_words": _phrase_rate(qa_exec, DEFLECTION_PHRASES) if qa_exec else 0.0,
+        "analyst_questions": sum(1 for s in segs if s.role == "analyst"),
+        "analyst_focus_topics": topics,
+        "guidance": guidance_extraction(prepared + " " + qa_exec),
+        "speakers": by_speaker,
+        "flags": flags,
+    }
+
+
+def guidance_change(previous: Sequence[Mapping[str, Any]], current: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Compare guidance ranges between two calls (raised / lowered / maintained)."""
+    prev = {g["metric"]: g for g in previous}
+    out = []
+    for g in current:
+        p = prev.get(g["metric"])
+        if not p:
+            out.append({"metric": g["metric"], "status": "new", "midpoint": g["midpoint"]})
+            continue
+        change = g["midpoint"] / p["midpoint"] - 1 if p["midpoint"] else float("nan")
+        status = "raised" if change > 0.005 else "lowered" if change < -0.005 else "maintained"
+        out.append({"metric": g["metric"], "status": status, "previous_midpoint": p["midpoint"],
+                    "midpoint": g["midpoint"], "change": change,
+                    "range_width_change": (g["high"] - g["low"]) - (p["high"] - p["low"])})
+    return out
+
+
+# =============================================================================
+# SECTION 108. THREE-STATEMENT FORECASTING
+# =============================================================================
+
+
+@dataclass
+class ForecastPolicy(ResultBase):
+    revenue_growth: list[float]
+    gross_margin: Optional[float] = None
+    sga_pct: Optional[float] = None
+    rd_pct: Optional[float] = None
+    da_pct_ppe: Optional[float] = None
+    capex_pct_revenue: Optional[float] = None
+    tax_rate: Optional[float] = None
+    dso: Optional[float] = None
+    dio: Optional[float] = None
+    dpo: Optional[float] = None
+    interest_rate: Optional[float] = None
+    cash_yield: float = 0.02
+    payout_ratio: Optional[float] = None
+    debt_repayment: float = 0.0
+    minimum_cash_pct_revenue: float = 0.05
+
+
+def _historical_policy(company: CompanyFinancials, policy: ForecastPolicy) -> ForecastPolicy:
+    """Fill unspecified forecast drivers with averages of the historical periods."""
+    ps = company.periods
+    def avg(f: Callable[[FinancialPeriod], float], default: float) -> float:
+        vals = [f(p) for p in ps]
+        vals = [v for v in vals if math.isfinite(v)]
+        return float(np.mean(vals)) if vals else default
+    return dataclasses.replace(
+        policy,
+        gross_margin=policy.gross_margin if policy.gross_margin is not None else avg(lambda p: safe_divide(p.income.gross_profit, p.income.revenue), 0.4),
+        sga_pct=policy.sga_pct if policy.sga_pct is not None else avg(lambda p: safe_divide(p.income.selling_general_admin, p.income.revenue), 0.15),
+        rd_pct=policy.rd_pct if policy.rd_pct is not None else avg(lambda p: safe_divide(p.income.research_development, p.income.revenue), 0.0),
+        da_pct_ppe=policy.da_pct_ppe if policy.da_pct_ppe is not None else avg(lambda p: safe_divide(p.income.depreciation_amortization, p.balance.ppe_net), 0.1),
+        capex_pct_revenue=policy.capex_pct_revenue if policy.capex_pct_revenue is not None else avg(lambda p: safe_divide(abs(p.cash_flow.capital_expenditure), p.income.revenue), 0.05),
+        tax_rate=policy.tax_rate if policy.tax_rate is not None else clamp(avg(lambda p: p.income.effective_tax_rate, 0.25), 0.0, 0.4),
+        dso=policy.dso if policy.dso is not None else avg(lambda p: safe_divide(p.balance.receivables * 365, p.income.revenue), 45),
+        dio=policy.dio if policy.dio is not None else avg(lambda p: safe_divide(p.balance.inventory * 365, p.income.cost_of_revenue), 60),
+        dpo=policy.dpo if policy.dpo is not None else avg(lambda p: safe_divide(p.balance.accounts_payable * 365, p.income.cost_of_revenue), 40),
+        interest_rate=policy.interest_rate if policy.interest_rate is not None else avg(lambda p: safe_divide(p.income.interest_expense, p.balance.total_debt), 0.05),
+        payout_ratio=policy.payout_ratio if policy.payout_ratio is not None else clamp(avg(lambda p: safe_divide(abs(p.cash_flow.dividends_paid), p.income.net_income), 0.0), 0.0, 1.0),
+    )
+
+
+def forecast_three_statements(company: CompanyFinancials, policy: ForecastPolicy) -> list[FinancialPeriod]:
+    """Project linked income statement, balance sheet and cash flow statement.
+
+    Cash is the balancing item; if it falls below the minimum a revolver is
+    drawn (added to short-term debt).  Interest uses opening balances to
+    avoid circular references.  Every projected balance sheet balances.
+    """
+    require(len(company.periods) >= 1, "company has no historical periods")
+    p = _historical_policy(company, policy)
+    last = company.latest
+    bal = dataclasses.replace(last.balance)
+    # Force the opening balance sheet to balance by absorbing any gap in other assets.
+    ok, gap = bal.balance_check(0.0)
+    if abs(gap) > 1e-6:
+        bal.other_noncurrent_assets -= gap
+    revenue = last.income.revenue
+    shares = last.income.shares_diluted or last.income.shares_basic or 1.0
+    out: list[FinancialPeriod] = []
+    for t, g in enumerate(p.revenue_growth, start=1):
+        revenue *= 1 + g
+        cogs = revenue * (1 - p.gross_margin)
+        sga = revenue * p.sga_pct
+        rd = revenue * p.rd_pct
+        dep = bal.ppe_net * p.da_pct_ppe
+        interest = bal.total_debt * p.interest_rate
+        interest_income = bal.cash * p.cash_yield
+        ebt = revenue - cogs - sga - rd - dep - interest + interest_income
+        tax = max(ebt, 0.0) * p.tax_rate
+        ni = ebt - tax
+        inc = IncomeStatement(period=f"F{t}", revenue=revenue, cost_of_revenue=cogs, selling_general_admin=sga,
+                              research_development=rd, depreciation_amortization=dep, interest_expense=interest,
+                              interest_income=interest_income, income_tax=tax, shares_basic=shares, shares_diluted=shares)
+        receivables = revenue * p.dso / 365
+        inventory = cogs * p.dio / 365
+        payables = cogs * p.dpo / 365
+        delta_wc = (receivables - bal.receivables) + (inventory - bal.inventory) - (payables - bal.accounts_payable)
+        capex = revenue * p.capex_pct_revenue
+        dividends = max(ni, 0.0) * p.payout_ratio
+        repay = min(p.debt_repayment, bal.long_term_debt)
+        cfo = ni + dep - delta_wc
+        cash = bal.cash + cfo - capex - dividends - repay
+        st_debt = bal.short_term_debt
+        min_cash = revenue * p.minimum_cash_pct_revenue
+        draw = 0.0
+        if cash < min_cash:
+            draw = min_cash - cash
+            cash = min_cash
+            st_debt += draw
+        elif st_debt > 0:
+            pay = min(st_debt, cash - min_cash)
+            st_debt -= pay
+            cash -= pay
+            draw = -pay
+        new_bal = dataclasses.replace(bal, period=f"F{t}", cash=cash, receivables=receivables, inventory=inventory,
+                                      ppe_net=bal.ppe_net + capex - dep, accounts_payable=payables,
+                                      short_term_debt=st_debt, long_term_debt=bal.long_term_debt - repay,
+                                      common_equity=bal.common_equity + ni - dividends)
+        cf = CashFlowStatement(period=f"F{t}", net_income=ni, depreciation_amortization=dep,
+                               change_in_working_capital=-delta_wc, capital_expenditure=capex,
+                               debt_issued=max(draw, 0.0), debt_repaid=repay + max(-draw, 0.0), dividends_paid=dividends)
+        out.append(FinancialPeriod(f"F{t}", inc, new_bal, cf))
+        bal = new_bal
+    return out
+
+
+def forecast_summary(company: CompanyFinancials, forecast: Sequence[FinancialPeriod]) -> pd.DataFrame:
+    """Key lines and ratios for historical plus forecast periods."""
+    rows = []
+    for p in list(company.periods) + list(forecast):
+        rows.append({"period": p.period, "revenue": p.income.revenue, "ebit": p.income.operating_income,
+                     "net_income": p.income.net_income, "eps": p.income.eps_diluted,
+                     "free_cash_flow": p.cash_flow.free_cash_flow, "cash": p.balance.cash, "total_debt": p.balance.total_debt,
+                     "equity": p.balance.common_equity,
+                     "balance_gap": p.balance.total_assets - p.balance.total_liabilities - p.balance.total_equity,
+                     "net_debt_to_ebitda": safe_divide(p.balance.net_debt, p.income.ebitda)})
+    return pd.DataFrame(rows).set_index("period")
+
+
+# =============================================================================
+# SECTION 109. DIVIDEND AND INCOME ANALYTICS
+# =============================================================================
+
+
+def dividend_growth_profile(dividends_per_share: ArrayLike) -> dict[str, Any]:
+    """Growth streaks, CAGR and consistency of an annual dividend history (oldest first)."""
+    d = as_array(dividends_per_share, "dividends_per_share", min_length=2)
+    growth = d[1:] / np.where(d[:-1] == 0, np.nan, d[:-1]) - 1
+    streak = 0
+    for g in growth[::-1]:
+        if math.isfinite(g) and g > 0:
+            streak += 1
+        else:
+            break
+    cuts = int(np.sum(np.nan_to_num(growth) < -0.001))
+    years = len(d) - 1
+    try:
+        dgr = cagr(d[0], d[-1], years) if d[0] > 0 and d[-1] > 0 else float("nan")
+    except ValidationError:
+        dgr = float("nan")
+    status = ("dividend king" if streak >= 50 else "dividend aristocrat" if streak >= 25 else
+              "dividend achiever" if streak >= 10 else "grower" if streak >= 3 else "inconsistent")
+    return {"growth_streak": streak, "cuts": cuts, "cagr": dgr, "latest_growth": float(growth[-1]),
+            "status": status, "growth_volatility": float(np.nanstd(growth, ddof=1)) if len(growth) > 1 else 0.0}
+
+
+def chowder_number(dividend_yield: float, dividend_growth_5y: float) -> dict[str, Any]:
+    """Yield plus 5-year dividend growth (in percentage points) with a rule-of-thumb verdict."""
+    value = (dividend_yield + dividend_growth_5y) * 100
+    threshold = 12 if dividend_yield >= 0.03 else 15
+    return {"chowder": value, "threshold": threshold, "passes": value >= threshold}
+
+
+def yield_trap_screen(dividend_yield: float, payout_ratio: float, fcf_payout: float, net_debt_to_ebitda: float,
+                      eps_growth: float, price_change_1y: float) -> dict[str, Any]:
+    """Score the risk that a high yield is unsustainable."""
+    flags = []
+    if dividend_yield > 0.07:
+        flags.append("yield above 7%")
+    if payout_ratio > 0.9:
+        flags.append("earnings payout above 90%")
+    if fcf_payout > 1.0:
+        flags.append("dividend exceeds free cash flow")
+    if net_debt_to_ebitda > 3.5:
+        flags.append("high leverage")
+    if eps_growth < -0.1:
+        flags.append("earnings declining")
+    if price_change_1y < -0.3:
+        flags.append("share price down more than 30%")
+    risk = "high" if len(flags) >= 3 else "moderate" if len(flags) >= 1 else "low"
+    return {"risk": risk, "flags": flags}
+
+
+def income_portfolio_plan(target_income: float, candidates: Sequence[Mapping[str, Any]], budget: float,
+                          max_weight: float = 0.15) -> dict[str, Any]:
+    """Allocate a budget to income securities maximising yield subject to a quality floor and weight cap.
+
+    Each candidate: symbol, yield, safety_score (0-100).  Uses an LP that
+    maximises yield with an average safety of at least 60.
+    """
+    n = len(candidates)
+    require(n >= 1, "no candidates supplied")
+    y = np.array([c["yield"] for c in candidates], dtype=float)
+    safety = np.array([c.get("safety_score", 60) for c in candidates], dtype=float)
+    res = sopt.linprog(-y, A_ub=[-(safety - 60)], b_ub=[0.0], A_eq=[np.ones(n)], b_eq=[1.0],
+                       bounds=[(0, max_weight)] * n, method="highs")
+    if not res.success:
+        raise OptimizationError(f"income allocation infeasible: {res.message}")
+    w = res.x
+    income = float(budget * (w @ y))
+    return {"weights": {c["symbol"]: float(wi) for c, wi in zip(candidates, w) if wi > 1e-6},
+            "portfolio_yield": float(w @ y), "annual_income": income, "meets_target": income >= target_income,
+            "required_budget_for_target": target_income / float(w @ y) if w @ y > 0 else float("inf"),
+            "average_safety": float(w @ safety)}
