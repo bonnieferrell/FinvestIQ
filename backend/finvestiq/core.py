@@ -22020,9 +22020,9 @@ class _ExpressionParser:
 
         comparison := sum (("<" | ">" | "<=" | ">=" | "==") sum)?
         sum        := product (("+" | "-") product)*
-        product    := power (("*" | "/") power)*
-        power      := unary (("^" | "**") power)?
-        unary      := "-" unary | atom
+        product    := unary (("*" | "/") unary)*
+        unary      := "-" unary | power
+        power      := atom (("^" | "**") unary)?
         atom       := NUMBER | NAME | NAME "(" args ")" | "(" comparison ")"
     """
 
@@ -22062,24 +22062,25 @@ class _ExpressionParser:
         return node
 
     def product(self) -> tuple:
-        node = self.power()
+        node = self.unary()
         while self.peek() and self.peek()[1] in {"*", "/"}:
             op = self.take()[1]
-            node = ("bin", op, node, self.power())
-        return node
-
-    def power(self) -> tuple:
-        node = self.unary()
-        if self.peek() and self.peek()[1] in {"^", "**"}:
-            self.take()
-            node = ("bin", "^", node, self.power())
+            node = ("bin", op, node, self.unary())
         return node
 
     def unary(self) -> tuple:
+        # Unary minus binds looser than exponentiation: -2^2 == -(2^2).
         if self.peek() and self.peek()[1] == "-":
             self.take()
             return ("neg", self.unary())
-        return self.atom()
+        return self.power()
+
+    def power(self) -> tuple:
+        node = self.atom()
+        if self.peek() and self.peek()[1] in {"^", "**"}:
+            self.take()
+            node = ("bin", "^", node, self.unary())
+        return node
 
     def atom(self) -> tuple:
         tok = self.peek()
