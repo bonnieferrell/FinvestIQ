@@ -20056,3 +20056,280 @@ def beta_binomial_hit_rate(wins: int, trials: int, prior_alpha: float = 1.0, pri
     a, b = prior_alpha + wins, prior_beta + trials - wins
     return {"posterior_mean": a / (a + b), "ci_low": float(sstats.beta.ppf(0.025, a, b)),
             "ci_high": float(sstats.beta.ppf(0.975, a, b)), "probability_above_half": float(sstats.beta.sf(0.5, a, b))}
+
+
+# =============================================================================
+# SECTION 122. TREASURY AND CASH MANAGEMENT
+# =============================================================================
+
+
+def direct_cash_forecast(opening_cash: float, receipts: Mapping[str, Sequence[float]], disbursements: Mapping[str, Sequence[float]],
+                         *, minimum_balance: float = 0.0, credit_line: float = 0.0) -> dict[str, Any]:
+    """Period-by-period cash forecast from categorised receipts and payments with credit line usage."""
+    periods = max([len(v) for v in list(receipts.values()) + list(disbursements.values())] or [0])
+    require(periods > 0, "no cash flows supplied")
+    cash = opening_cash
+    drawn = 0.0
+    rows = []
+    for t in range(periods):
+        inflow = sum(v[t] for v in receipts.values() if t < len(v))
+        outflow = sum(v[t] for v in disbursements.values() if t < len(v))
+        cash += inflow - outflow
+        draw = 0.0
+        if cash < minimum_balance:
+            draw = min(minimum_balance - cash, credit_line - drawn)
+            drawn += draw
+            cash += draw
+        elif drawn > 0 and cash > minimum_balance:
+            repay = min(drawn, cash - minimum_balance)
+            drawn -= repay
+            cash -= repay
+            draw = -repay
+        rows.append({"period": t + 1, "inflows": inflow, "outflows": outflow, "net": inflow - outflow,
+                     "credit_draw": draw, "credit_balance": drawn, "closing_cash": cash,
+                     "shortfall": max(minimum_balance - cash, 0.0)})
+    return {"periods": rows, "peak_credit_usage": max(r["credit_balance"] for r in rows),
+            "funding_gap": max(r["shortfall"] for r in rows), "ending_cash": cash}
+
+
+def multilateral_netting(payables: Sequence[tuple[str, str, float]]) -> dict[str, Any]:
+    """Net intercompany payables (payer, payee, amount) into minimal settlement flows."""
+    net: dict[str, float] = defaultdict(float)
+    gross = 0.0
+    for payer, payee, amt in payables:
+        require(amt >= 0, "amounts must be non-negative")
+        net[payer] -= amt
+        net[payee] += amt
+        gross += amt
+    debtors = sorted([(e, -v) for e, v in net.items() if v < -1e-9], key=lambda x: -x[1])
+    creditors = sorted([(e, v) for e, v in net.items() if v > 1e-9], key=lambda x: -x[1])
+    settlements = []
+    i = j = 0
+    debtors = [list(d) for d in debtors]
+    creditors = [list(c) for c in creditors]
+    while i < len(debtors) and j < len(creditors):
+        amt = min(debtors[i][1], creditors[j][1])
+        settlements.append({"from": debtors[i][0], "to": creditors[j][0], "amount": amt})
+        debtors[i][1] -= amt
+        creditors[j][1] -= amt
+        if debtors[i][1] <= 1e-9:
+            i += 1
+        if creditors[j][1] <= 1e-9:
+            j += 1
+    settled = sum(s["amount"] for s in settlements)
+    return {"net_positions": dict(net), "settlements": settlements, "gross_flows": gross, "net_flows": settled,
+            "reduction": 1 - safe_divide(settled, gross, 1.0)}
+
+
+def short_term_investment_ladder(cash: float, needs: Mapping[int, float], yields: Mapping[int, float]) -> dict[str, Any]:
+    """Allocate surplus cash to maturities (days) that match known outflows, rest to the longest tenor."""
+    tenors = sorted(yields)
+    remaining = cash
+    allocations = []
+    for day in sorted(needs):
+        tenor = max([t for t in tenors if t <= day] or [tenors[0]])
+        amt = min(needs[day], remaining)
+        if amt <= 0:
+            continue
+        allocations.append({"tenor_days": tenor, "amount": amt, "yield": yields[tenor], "for_need_on_day": day})
+        remaining -= amt
+    if remaining > 0:
+        allocations.append({"tenor_days": tenors[-1], "amount": remaining, "yield": yields[tenors[-1]], "for_need_on_day": None})
+    income = sum(a["amount"] * a["yield"] * a["tenor_days"] / 360 for a in allocations)
+    return {"allocations": allocations, "expected_interest": income,
+            "weighted_yield": safe_divide(sum(a["amount"] * a["yield"] for a in allocations), cash, 0.0)}
+
+
+def cash_conversion_metrics(dso: float, dio: float, dpo: float, daily_revenue: float) -> dict[str, float]:
+    ccc = dso + dio - dpo
+    return {"cash_conversion_cycle": ccc, "working_capital_tied_up": ccc * daily_revenue}
+
+
+# =============================================================================
+# SECTION 123. MANAGER SELECTION AND PERFORMANCE PERSISTENCE
+# =============================================================================
+
+
+def persistence_contingency(period1_returns: Mapping[str, float], period2_returns: Mapping[str, float]) -> dict[str, Any]:
+    """Winner/loser contingency table and cross-product ratio test of performance persistence."""
+    common = sorted(set(period1_returns) & set(period2_returns))
+    require(len(common) >= 8, "need at least eight managers in both periods")
+    m1 = np.median([period1_returns[k] for k in common])
+    m2 = np.median([period2_returns[k] for k in common])
+    ww = wl = lw = ll = 0
+    for k in common:
+        w1, w2 = period1_returns[k] > m1, period2_returns[k] > m2
+        ww += w1 and w2
+        wl += w1 and not w2
+        lw += (not w1) and w2
+        ll += (not w1) and (not w2)
+    cpr = safe_divide(ww * ll, wl * lw, float("inf"))
+    se = math.sqrt(sum(1 / max(x, 0.5) for x in (ww, wl, lw, ll)))
+    z = math.log(cpr) / se if math.isfinite(cpr) and cpr > 0 else float("nan")
+    return {"table": {"WW": ww, "WL": wl, "LW": lw, "LL": ll}, "cross_product_ratio": cpr, "z_score": z,
+            "persistent": bool(math.isfinite(z) and z > 1.96), "p_value": float(2 * sstats.norm.sf(abs(z))) if math.isfinite(z) else float("nan")}
+
+
+def style_drift(rolling_exposures: pd.DataFrame, threshold: float = 0.3) -> dict[str, Any]:
+    """Detect drift in factor/style exposures across rolling windows."""
+    require(len(rolling_exposures) >= 2, "need at least two exposure snapshots")
+    first, last = rolling_exposures.iloc[0], rolling_exposures.iloc[-1]
+    change = (last - first)
+    vol = rolling_exposures.std()
+    drifting = [c for c in rolling_exposures.columns if abs(change[c]) > threshold]
+    return {"change": change.to_dict(), "exposure_volatility": vol.to_dict(), "drifting_factors": drifting,
+            "drift_score": float(np.sqrt((change**2).sum()))}
+
+
+def manager_scorecard(returns: ArrayLike, benchmark_returns: ArrayLike, *, fees: float = 0.0,
+                      periods: Union[int, str] = "monthly") -> dict[str, Any]:
+    """Quantitative manager due diligence score (0-100)."""
+    r = as_array(returns, "returns", min_length=24)
+    b = as_array(benchmark_returns, "benchmark_returns", min_length=24)
+    ensure_same_length(r, b, names=["returns", "benchmark"])
+    k = periods_per_year(periods)
+    net = r - fees / k
+    ir = information_ratio(net, b, k)
+    cap = capture_ratios(net, b)
+    alpha = jensens_alpha(net, b, 0.0, k)
+    dd = max_drawdown(net)["max_drawdown"]
+    bdd = max_drawdown(b)["max_drawdown"]
+    halves = len(net) // 2
+    consistency = float(np.mean([np.sum(net[i:i + 12]) > np.sum(b[i:i + 12]) for i in range(0, len(net) - 11)]))
+    score = (clamp(ir / 0.75, -1, 1) * 30 + 30 + clamp(alpha["alpha_t_stat"] / 2, -1, 1) * 15
+             + clamp((cap["capture_ratio"] - 1) * 2, -1, 1) * 10 + clamp((bdd - dd) * -5 if dd < bdd else 0.1, -1, 1) * 5
+             + consistency * 20)
+    return {"score": float(clamp(score, 0, 100)), "information_ratio": ir, "alpha": alpha["alpha"],
+            "alpha_t_stat": alpha["alpha_t_stat"], "capture": cap, "max_drawdown": dd, "benchmark_max_drawdown": bdd,
+            "rolling_12m_win_rate": consistency,
+            "first_half_excess": float(np.sum(net[:halves] - b[:halves])), "second_half_excess": float(np.sum(net[halves:] - b[halves:]))}
+
+
+def fund_overlap(holdings_a: Mapping[str, float], holdings_b: Mapping[str, float]) -> dict[str, Any]:
+    """Weight overlap between two funds (sum of minimum weights) and common holdings."""
+    common = set(holdings_a) & set(holdings_b)
+    overlap = sum(min(holdings_a[k], holdings_b[k]) for k in common)
+    return {"overlap": overlap, "common_holdings": len(common),
+            "top_common": sorted(common, key=lambda k: -min(holdings_a[k], holdings_b[k]))[:10]}
+
+
+def fee_drag(initial: float, gross_return: float, expense_ratio: float, years: int) -> dict[str, float]:
+    """Wealth lost to fees over a horizon."""
+    gross = initial * (1 + gross_return) ** years
+    net = initial * (1 + gross_return - expense_ratio) ** years
+    return {"gross_ending_value": gross, "net_ending_value": net, "fee_cost": gross - net,
+            "fee_share_of_gains": safe_divide(gross - net, gross - initial, 0.0)}
+
+
+# =============================================================================
+# SECTION 124. GIPS-STYLE COMPOSITE REPORTING
+# =============================================================================
+
+
+def composite_return(account_returns: Mapping[str, float], beginning_values: Mapping[str, float],
+                     flows: Optional[Mapping[str, float]] = None) -> float:
+    """Asset-weighted composite return using beginning value plus weighted flows."""
+    flows = flows or {}
+    weights = {k: beginning_values[k] + 0.5 * flows.get(k, 0.0) for k in account_returns}
+    total = sum(weights.values())
+    require(total > 0, "composite has no assets")
+    return sum(account_returns[k] * w for k, w in weights.items()) / total
+
+
+def internal_dispersion(account_returns: Mapping[str, float], beginning_values: Optional[Mapping[str, float]] = None,
+                        method: str = "equal_weighted_std") -> float:
+    """Dispersion of account returns within a composite (equal or asset-weighted standard deviation, or range)."""
+    r = np.array(list(account_returns.values()), dtype=float)
+    require(len(r) >= 2, "dispersion needs at least two accounts")
+    if method == "equal_weighted_std":
+        return float(r.std(ddof=0))
+    if method == "asset_weighted_std":
+        require(beginning_values is not None, "beginning values are required for asset weighting")
+        w = np.array([beginning_values[k] for k in account_returns], dtype=float)
+        w /= w.sum()
+        mean = float(w @ r)
+        return float(math.sqrt(w @ (r - mean) ** 2))
+    if method == "high_low":
+        return float(r.max() - r.min())
+    raise ValidationError(f"unknown dispersion method '{method}'")
+
+
+def composite_report(monthly_account_returns: Mapping[str, Sequence[float]], monthly_values: Mapping[str, Sequence[float]],
+                     benchmark_monthly: Sequence[float]) -> dict[str, Any]:
+    """Annual composite statistics: return, benchmark, dispersion, account count and 3-year risk."""
+    accounts = list(monthly_account_returns)
+    n = min(len(v) for v in monthly_account_returns.values())
+    require(n >= 12, "need at least 12 months")
+    comp = []
+    for t in range(n):
+        rets = {a: monthly_account_returns[a][t] for a in accounts}
+        vals = {a: monthly_values[a][t] for a in accounts}
+        comp.append(composite_return(rets, vals))
+    comp_arr = np.array(comp)
+    bench = as_array(benchmark_monthly, "benchmark_monthly")[:n]
+    years = []
+    for y in range(n // 12):
+        sl = slice(12 * y, 12 * (y + 1))
+        annual_by_account = {a: float(np.prod(1 + np.asarray(monthly_account_returns[a][sl])) - 1) for a in accounts}
+        years.append({"year": y + 1, "composite_return": float(np.prod(1 + comp_arr[sl]) - 1),
+                      "benchmark_return": float(np.prod(1 + bench[sl]) - 1),
+                      "dispersion": internal_dispersion(annual_by_account) if len(accounts) >= 6 else None,
+                      "accounts": len(accounts),
+                      "composite_assets": float(sum(monthly_values[a][min(12 * (y + 1), n) - 1] for a in accounts))})
+    out = {"annual": years}
+    if n >= 36:
+        out["three_year_std_composite"] = float(comp_arr[-36:].std(ddof=1) * math.sqrt(12))
+        out["three_year_std_benchmark"] = float(bench[-36:].std(ddof=1) * math.sqrt(12))
+    return out
+
+
+# =============================================================================
+# SECTION 125. VOLATILITY TRADING
+# =============================================================================
+
+
+def gamma_scalping_simulation(spot: float, strike: float, t: float, rate: float, implied_vol: float, realized_vol: float,
+                              *, hedges_per_day: int = 1, paths: int = 2_000, seed: Optional[int] = None) -> dict[str, float]:
+    """P&L of a delta-hedged long straddle when realised volatility differs from implied."""
+    rng = np.random.default_rng(seed)
+    steps = max(1, int(round(t * TRADING_DAYS_PER_YEAR * hedges_per_day)))
+    dt = t / steps
+    pnl = np.zeros(paths)
+    s = np.full(paths, float(spot))
+    call0 = black_scholes_price(spot, strike, t, rate, implied_vol, OptionType.CALL)
+    put0 = black_scholes_price(spot, strike, t, rate, implied_vol, OptionType.PUT)
+    cash = -(call0 + put0) * np.ones(paths)
+    delta = np.zeros(paths)
+    for i in range(steps):
+        tau = t - i * dt
+        d1 = (np.log(s / strike) + (rate + 0.5 * implied_vol**2) * tau) / (implied_vol * math.sqrt(tau))
+        new_delta = -(sstats.norm.cdf(d1) + sstats.norm.cdf(d1) - 1)  # short the straddle delta
+        cash -= (new_delta - delta) * s
+        delta = new_delta
+        cash *= math.exp(rate * dt)
+        s = s * np.exp((rate - 0.5 * realized_vol**2) * dt + realized_vol * math.sqrt(dt) * rng.standard_normal(paths))
+    payoff = np.abs(s - strike)
+    pnl = cash + delta * s + payoff
+    return {"mean_pnl": float(pnl.mean()), "pnl_std": float(pnl.std(ddof=1)), "probability_profit": float((pnl > 0).mean()),
+            "premium_paid": call0 + put0, "vol_edge": realized_vol - implied_vol}
+
+
+def variance_swap_pnl(notional_vega: float, strike_vol: float, realized_returns: ArrayLike,
+                      periods: Union[int, str] = "daily") -> dict[str, float]:
+    """Variance swap payoff with vega notional convention."""
+    r = as_array(realized_returns, "realized_returns", min_length=2)
+    realized_var = float(np.mean(r**2) * periods_per_year(periods))
+    variance_notional = notional_vega / (2 * strike_vol)
+    pnl = variance_notional * (realized_var - strike_vol**2)
+    return {"realized_vol": math.sqrt(realized_var), "strike_vol": strike_vol, "variance_notional": variance_notional,
+            "pnl": pnl}
+
+
+def volatility_risk_premium(implied_vols: ArrayLike, subsequent_realized_vols: ArrayLike) -> dict[str, float]:
+    """Average implied minus subsequently realised volatility."""
+    iv = as_array(implied_vols, "implied_vols")
+    rv = as_array(subsequent_realized_vols, "subsequent_realized_vols")
+    ensure_same_length(iv, rv, names=["implied", "realized"])
+    spread = iv - rv
+    return {"mean_premium": float(spread.mean()), "median_premium": float(np.median(spread)),
+            "positive_share": float((spread > 0).mean()), "t_stat": float(spread.mean() / (spread.std(ddof=1) / math.sqrt(len(spread))))}
