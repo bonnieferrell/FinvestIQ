@@ -14588,3 +14588,196 @@ class JobRegistry:
     def list(self, owner_id: Optional[str] = None) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(j) for j in self._jobs.values() if owner_id is None or j["owner_id"] == owner_id]
+
+
+# =============================================================================
+# SECTION 73. CREDIT RISK ANALYTICS
+# =============================================================================
+
+
+def merton_distance_to_default(equity_value: float, equity_vol: float, debt_face: float, risk_free: float,
+                               horizon: float = 1.0, *, drift: Optional[float] = None) -> dict[str, float]:
+    """Merton structural model: solve for asset value and volatility, then distance to default.
+
+    Equity is a call on the firm's assets struck at the face value of debt:
+    E = V N(d1) - D e^{-rT} N(d2) and sigma_E E = N(d1) sigma_V V.
+    """
+    ensure_positive(equity_value, "equity_value")
+    ensure_positive(equity_vol, "equity_vol")
+    ensure_positive(debt_face, "debt_face")
+
+    def equations(x: np.ndarray) -> list[float]:
+        v, sv = x
+        if v <= 0 or sv <= 0:
+            return [1e6, 1e6]
+        d1 = (math.log(v / debt_face) + (risk_free + 0.5 * sv**2) * horizon) / (sv * math.sqrt(horizon))
+        d2 = d1 - sv * math.sqrt(horizon)
+        e = v * sstats.norm.cdf(d1) - debt_face * math.exp(-risk_free * horizon) * sstats.norm.cdf(d2)
+        return [e - equity_value, sstats.norm.cdf(d1) * sv * v - equity_vol * equity_value]
+
+    v0 = equity_value + debt_face * math.exp(-risk_free * horizon)
+    sv0 = equity_vol * equity_value / v0
+    sol, info, ier, msg = sopt.fsolve(equations, [v0, sv0], full_output=True)
+    if ier != 1:
+        raise ConvergenceError(f"Merton model did not converge: {msg}")
+    v, sv = float(sol[0]), float(sol[1])
+    mu = risk_free if drift is None else drift
+    dd = (math.log(v / debt_face) + (mu - 0.5 * sv**2) * horizon) / (sv * math.sqrt(horizon))
+    pd_ = float(sstats.norm.cdf(-dd))
+    debt_value = v - equity_value
+    spread = -math.log(debt_value / (debt_face * math.exp(-risk_free * horizon))) / horizon if debt_value > 0 else float("nan")
+    return {"asset_value": v, "asset_volatility": sv, "distance_to_default": dd, "default_probability": pd_,
+            "market_value_of_debt": debt_value, "credit_spread": spread, "leverage": debt_face / v}
+
+
+def hazard_rate_from_spread(spread: float, recovery: float = 0.4) -> float:
+    """Constant hazard rate lambda = s / (1 - R)."""
+    ensure_in_range(recovery, 0.0, 0.999, "recovery")
+    return spread / (1 - recovery)
+
+
+def survival_probability(hazard_rate: float, t: float) -> float:
+    return math.exp(-hazard_rate * t)
+
+
+def cumulative_default_probability(hazard_rate: float, t: float) -> float:
+    return 1 - survival_probability(hazard_rate, t)
+
+
+def cds_par_spread(hazard_rate: float, recovery: float, risk_free: float, maturity: float,
+                   payments_per_year: int = 4) -> dict[str, float]:
+    """Par CDS spread with a flat hazard rate and flat risk-free curve."""
+    dt = 1.0 / payments_per_year
+    times = np.arange(dt, maturity + 1e-9, dt)
+    df = np.exp(-risk_free * times)
+    surv = np.exp(-hazard_rate * times)
+    prev_surv = np.concatenate([[1.0], surv[:-1]])
+    premium_leg = float(np.sum(df * dt * (surv + prev_surv) / 2))
+    protection_leg = float((1 - recovery) * np.sum(df * (prev_surv - surv)))
+    spread = protection_leg / premium_leg
+    return {"par_spread": spread, "par_spread_bp": spread * 1e4, "risky_annuity": premium_leg,
+            "protection_leg_pv": protection_leg}
+
+
+def credit_scorecard(features: Mapping[str, float], weights: Optional[Mapping[str, float]] = None,
+                     *, base_score: float = 600.0, pdo: float = 20.0, base_odds: float = 50.0) -> dict[str, Any]:
+    """Logistic scorecard: points = offset + factor * ln(odds of being good).
+
+    ``features`` are pre-scaled risk drivers (weight-of-evidence style values).
+    """
+    default_weights = {"interest_coverage": 0.35, "debt_to_ebitda": -0.45, "current_ratio": 0.25,
+                       "profit_margin": 0.30, "years_in_business": 0.10, "payment_history": 0.55}
+    w = dict(default_weights if weights is None else weights)
+    log_odds = math.log(base_odds) + sum(w.get(k, 0.0) * float(v) for k, v in features.items())
+    factor = pdo / math.log(2)
+    offset = base_score - factor * math.log(base_odds)
+    score = offset + factor * log_odds
+    pd_ = 1 / (1 + math.exp(log_odds))
+    grade = next(g for cut, g in ((750, "A"), (700, "B"), (650, "C"), (600, "D"), (550, "E"), (-1e9, "F")) if score >= cut)
+    return {"score": score, "probability_of_default": pd_, "grade": grade,
+            "contributions": {k: w.get(k, 0.0) * float(v) * factor for k, v in features.items()}}
+
+
+def rating_migration_forecast(transition_matrix: Any, initial_distribution: ArrayLike, years: int,
+                              ratings: Optional[Sequence[str]] = None) -> dict[str, Any]:
+    """Project a rating distribution forward with a Markov transition matrix."""
+    p = as_matrix(transition_matrix, "transition_matrix", square=True)
+    require(np.allclose(p.sum(axis=1), 1.0, atol=1e-6), "transition matrix rows must sum to 1")
+    x = as_array(initial_distribution, "initial_distribution")
+    require(len(x) == p.shape[0], "distribution must match matrix size")
+    labels = list(ratings) if ratings else [f"R{i}" for i in range(len(x))]
+    path = [x.copy()]
+    for _ in range(years):
+        x = x @ p
+        path.append(x.copy())
+    multi = np.linalg.matrix_power(p, years)
+    return {"distribution": dict(zip(labels, x.tolist())), "path": [v.tolist() for v in path],
+            "cumulative_default_by_rating": dict(zip(labels, multi[:, -1].tolist()))}
+
+
+def generator_matrix_from_transitions(annual_matrix: Any) -> np.ndarray:
+    """Approximate continuous-time generator via the matrix logarithm (negatives clipped)."""
+    p = as_matrix(annual_matrix, "annual_matrix", square=True)
+    q = np.real(sla.logm(p))
+    off = q - np.diag(np.diag(q))
+    off = np.maximum(off, 0)
+    np.fill_diagonal(off, -off.sum(axis=1))
+    return off
+
+
+def portfolio_expected_loss(exposures: ArrayLike, pds: ArrayLike, lgds: ArrayLike) -> dict[str, float]:
+    """Expected loss of a loan book."""
+    e, p, l = as_array(exposures, "exposures"), as_array(pds, "pds"), as_array(lgds, "lgds")
+    ensure_same_length(e, p, l, names=["exposures", "pds", "lgds"])
+    el = e * p * l
+    return {"expected_loss": float(el.sum()), "expected_loss_rate": float(el.sum() / e.sum()),
+            "total_exposure": float(e.sum())}
+
+
+def vasicek_portfolio_loss(pd_: float, rho: float, confidence: float = 0.999, lgd: float = 0.45) -> dict[str, float]:
+    """Asymptotic single risk factor (Basel IRB) loss quantile and capital."""
+    ensure_probability(pd_, "pd")
+    ensure_in_range(rho, 0.0, 0.999, "rho")
+    wcdr = float(sstats.norm.cdf((sstats.norm.ppf(pd_) + math.sqrt(rho) * sstats.norm.ppf(confidence)) / math.sqrt(1 - rho)))
+    return {"worst_case_default_rate": wcdr, "unexpected_loss_capital": lgd * (wcdr - pd_),
+            "expected_loss": lgd * pd_}
+
+
+def basel_corporate_correlation(pd_: float) -> float:
+    """Basel II corporate asset correlation as a function of PD."""
+    k = (1 - math.exp(-50 * pd_)) / (1 - math.exp(-50))
+    return 0.12 * k + 0.24 * (1 - k)
+
+
+def simulate_credit_portfolio_losses(exposures: ArrayLike, pds: ArrayLike, lgds: ArrayLike, rho: float = 0.2,
+                                     simulations: int = 20_000, seed: Optional[int] = None) -> dict[str, Any]:
+    """One-factor Gaussian copula Monte Carlo of portfolio credit losses."""
+    e, p, l = as_array(exposures, "exposures"), as_array(pds, "pds"), as_array(lgds, "lgds")
+    ensure_same_length(e, p, l, names=["exposures", "pds", "lgds"])
+    rng = np.random.default_rng(seed)
+    thresholds = sstats.norm.ppf(np.clip(p, 1e-12, 1 - 1e-12))
+    losses = np.empty(simulations)
+    batch = 2_000
+    for start in range(0, simulations, batch):
+        n = min(batch, simulations - start)
+        m = rng.standard_normal((n, 1))
+        eps = rng.standard_normal((n, len(e)))
+        latent = math.sqrt(rho) * m + math.sqrt(1 - rho) * eps
+        losses[start : start + n] = ((latent < thresholds) * (e * l)).sum(axis=1)
+    el = float(losses.mean())
+    q99, q999 = np.quantile(losses, [0.99, 0.999])
+    return {"expected_loss": el, "var_99": float(q99), "var_999": float(q999),
+            "economic_capital_999": float(q999 - el),
+            "expected_shortfall_99": float(losses[losses >= q99].mean()),
+            "loss_distribution": histogram(losses, 40)}
+
+
+def credit_valuation_adjustment(expected_exposure: ArrayLike, times: ArrayLike, hazard_rate: float,
+                                recovery: float = 0.4, risk_free: float = 0.03) -> float:
+    """Unilateral CVA = (1 - R) * sum EE(t) * DF(t) * PD(t_{i-1}, t_i)."""
+    ee = as_array(expected_exposure, "expected_exposure")
+    t = as_array(times, "times")
+    ensure_same_length(ee, t, names=["expected_exposure", "times"])
+    prev = np.concatenate([[0.0], t[:-1]])
+    marginal_pd = np.exp(-hazard_rate * prev) - np.exp(-hazard_rate * t)
+    return float((1 - recovery) * np.sum(ee * np.exp(-risk_free * t) * marginal_pd))
+
+
+def loan_pricing(principal: float, pd_: float, lgd: float, funding_cost: float, operating_cost_rate: float,
+                 capital_ratio: float, target_roe: float, tax_rate: float = 0.25) -> dict[str, float]:
+    """Risk-based loan pricing: required rate covering funding, EL, costs and return on capital."""
+    el = pd_ * lgd
+    capital = principal * capital_ratio
+    required_profit = capital * target_roe / (1 - tax_rate)
+    rate = funding_cost * (1 - capital_ratio) + el + operating_cost_rate + required_profit / principal
+    return {"required_rate": rate, "expected_loss_rate": el, "capital": capital,
+            "risk_adjusted_return": (rate - funding_cost * (1 - capital_ratio) - el - operating_cost_rate)
+            * principal * (1 - tax_rate) / capital}
+
+
+def z_spread(price: float, cash_flows: ArrayLike, times: ArrayLike, zero_rates: ArrayLike) -> float:
+    """Constant spread over the zero curve that reprices a bond (continuous compounding)."""
+    cf, t, z = as_array(cash_flows, "cash_flows"), as_array(times, "times"), as_array(zero_rates, "zero_rates")
+    ensure_same_length(cf, t, z, names=["cash_flows", "times", "zero_rates"])
+    func = lambda s: float(np.sum(cf * np.exp(-(z + s) * t))) - price  # noqa: E731
+    return float(sopt.brentq(func, -0.5, 2.0))
