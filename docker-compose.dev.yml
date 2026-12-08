@@ -1,0 +1,9 @@
+# Development overrides: live reload and eager Celery, no worker containers needed.
+services:
+  api:
+    command: ["uvicorn", "finvestiq.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    environment:
+      FINVESTIQ_ENVIRONMENT: development
+      FINVESTIQ_CELERY_EAGER: "true"
+    volumes:
+      - ./backend/finvestiq:/app/finvestiq
