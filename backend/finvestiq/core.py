@@ -17405,14 +17405,9 @@ def selection_with_buffer(ranked_symbols: Sequence[str], current: Iterable[str],
     for s in ranked_symbols:
         if len(keep) >= size:
             break
-        if s not in keep and ranked_symbols.index(s) < size - buffer // 2 or (s not in keep and len(keep) < size and s not in incumbents and ranked_symbols.index(s) < size):
-            keep.append(s)
-    for s in ranked_symbols:
-        if len(keep) >= size:
-            break
         if s not in keep:
             keep.append(s)
-    return keep
+    return sorted(keep, key=ranked_symbols.index)
 
 
 def total_return_index_level(price_returns: ArrayLike, dividend_yields: ArrayLike, base: float = 100.0,
