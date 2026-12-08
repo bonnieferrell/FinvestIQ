@@ -829,3 +829,276 @@ def coupon_schedule(
         dates.append(current)
         current = add_months(current, -months)
     return sorted(dates)
+
+
+# =============================================================================
+# SECTION 3. TIME VALUE OF MONEY
+# =============================================================================
+
+
+def future_value(present_value: float, rate: float, periods: float) -> float:
+    """Future value of a lump sum."""
+    return present_value * (1.0 + rate) ** periods
+
+
+def present_value(future_value_: float, rate: float, periods: float) -> float:
+    """Present value of a lump sum."""
+    require(rate > -1.0, "rate must be greater than -100%")
+    return future_value_ / (1.0 + rate) ** periods
+
+
+def discount_factor(rate: float, periods: float, *, continuous: bool = False) -> float:
+    """Discount factor for a given rate and horizon."""
+    if continuous:
+        return math.exp(-rate * periods)
+    return 1.0 / (1.0 + rate) ** periods
+
+
+def pv_annuity(payment: float, rate: float, periods: int, *, due: bool = False) -> float:
+    """Present value of an ordinary annuity (or annuity due)."""
+    ensure_int(periods, "periods", minimum=0)
+    if abs(rate) < EPSILON:
+        value = payment * periods
+    else:
+        value = payment * (1.0 - (1.0 + rate) ** (-periods)) / rate
+    return value * (1.0 + rate) if due else value
+
+
+def fv_annuity(payment: float, rate: float, periods: int, *, due: bool = False) -> float:
+    """Future value of an ordinary annuity (or annuity due)."""
+    ensure_int(periods, "periods", minimum=0)
+    if abs(rate) < EPSILON:
+        value = payment * periods
+    else:
+        value = payment * ((1.0 + rate) ** periods - 1.0) / rate
+    return value * (1.0 + rate) if due else value
+
+
+def pv_growing_annuity(payment: float, rate: float, growth: float, periods: int) -> float:
+    """Present value of an annuity growing at ``growth`` per period."""
+    ensure_int(periods, "periods", minimum=0)
+    if abs(rate - growth) < EPSILON:
+        return payment * periods / (1.0 + rate)
+    return payment / (rate - growth) * (1.0 - ((1.0 + growth) / (1.0 + rate)) ** periods)
+
+
+def pv_perpetuity(payment: float, rate: float, growth: float = 0.0) -> float:
+    """Present value of a (growing) perpetuity paid at the end of period one."""
+    require(rate > growth, "rate must exceed growth for a perpetuity", rate=rate, growth=growth)
+    return payment / (rate - growth)
+
+
+def annuity_payment(principal: float, rate: float, periods: int) -> float:
+    """Level payment that amortises ``principal`` over ``periods``."""
+    ensure_int(periods, "periods", minimum=1)
+    if abs(rate) < EPSILON:
+        return principal / periods
+    return principal * rate / (1.0 - (1.0 + rate) ** (-periods))
+
+
+def npv(rate: float, cash_flows: ArrayLike, *, t0: bool = True) -> float:
+    """Net present value.
+
+    When ``t0`` is true (the default) the first cash flow occurs today and is
+    not discounted, matching the convention used in corporate finance
+    textbooks (and differing from spreadsheet NPV which discounts it).
+    """
+    cfs = as_array(cash_flows, "cash_flows")
+    require(rate > -1.0, "rate must be greater than -100%")
+    start = 0 if t0 else 1
+    periods = np.arange(start, start + len(cfs))
+    return float(np.sum(cfs / (1.0 + rate) ** periods))
+
+
+def _npv_derivative(rate: float, cfs: np.ndarray) -> float:
+    periods = np.arange(len(cfs))
+    return float(np.sum(-periods * cfs / (1.0 + rate) ** (periods + 1)))
+
+
+def irr(cash_flows: ArrayLike, guess: float = 0.1) -> float:
+    """Internal rate of return.
+
+    Tries Newton-Raphson from ``guess`` first and falls back to a bracketing
+    search over a wide interval.  Requires at least one sign change.
+    """
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    signs = np.sign(cfs[cfs != 0])
+    require(bool(np.any(signs > 0)) and bool(np.any(signs < 0)),
+            "IRR requires at least one positive and one negative cash flow")
+    try:
+        result = newton_raphson(lambda r: npv(r, cfs), lambda r: _npv_derivative(r, cfs), guess)
+        if result > -1.0 and math.isfinite(result):
+            return result
+    except ConvergenceError:
+        pass
+    grid = np.concatenate([np.linspace(-0.99, 1.0, 400), np.linspace(1.0, 100.0, 400)])
+    values = [npv(r, cfs) for r in grid]
+    for i in range(len(grid) - 1):
+        if values[i] == 0:
+            return float(grid[i])
+        if values[i] * values[i + 1] < 0:
+            return bisection(lambda r: npv(r, cfs), float(grid[i]), float(grid[i + 1]))
+    raise ConvergenceError("IRR could not be determined")
+
+
+def multiple_irrs(cash_flows: ArrayLike) -> list[float]:
+    """Return every IRR found on a dense grid (non-conventional cash flows)."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    grid = np.linspace(-0.99, 5.0, 3000)
+    values = np.array([npv(r, cfs) for r in grid])
+    roots: list[float] = []
+    for i in range(len(grid) - 1):
+        if values[i] * values[i + 1] < 0:
+            roots.append(round(bisection(lambda r: npv(r, cfs), float(grid[i]), float(grid[i + 1])), 10))
+    return roots
+
+
+def mirr(cash_flows: ArrayLike, finance_rate: float, reinvest_rate: float) -> float:
+    """Modified internal rate of return."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    n = len(cfs) - 1
+    negatives = np.where(cfs < 0, cfs, 0.0)
+    positives = np.where(cfs > 0, cfs, 0.0)
+    pv_neg = abs(sum(negatives[t] / (1.0 + finance_rate) ** t for t in range(n + 1)))
+    fv_pos = sum(positives[t] * (1.0 + reinvest_rate) ** (n - t) for t in range(n + 1))
+    require(pv_neg > 0 and fv_pos > 0, "MIRR requires both inflows and outflows")
+    return (fv_pos / pv_neg) ** (1.0 / n) - 1.0
+
+
+def xnpv(rate: float, cash_flows: ArrayLike, dates: Sequence[Union[str, _dt.date]]) -> float:
+    """NPV for irregularly spaced cash flows (ACT/365)."""
+    cfs = as_array(cash_flows, "cash_flows")
+    require(len(dates) == len(cfs), "dates and cash_flows must have equal length")
+    parsed = [parse_date(d) for d in dates]
+    t0 = parsed[0]
+    return float(sum(cf / (1.0 + rate) ** ((d - t0).days / 365.0) for cf, d in zip(cfs, parsed)))
+
+
+def xirr(cash_flows: ArrayLike, dates: Sequence[Union[str, _dt.date]], guess: float = 0.1) -> float:
+    """IRR for irregularly spaced cash flows."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    require(bool(np.any(cfs > 0)) and bool(np.any(cfs < 0)), "XIRR needs inflows and outflows")
+    func = lambda r: xnpv(r, cfs, dates)  # noqa: E731
+    try:
+        root = sopt.newton(func, guess, maxiter=200)
+        if root > -1.0 and math.isfinite(root):
+            return float(root)
+    except (RuntimeError, OverflowError):
+        pass
+    return float(sopt.brentq(func, -0.9999, 100.0))
+
+
+def payback_period(cash_flows: ArrayLike) -> float:
+    """Simple payback period with linear interpolation within the year."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    cumulative = np.cumsum(cfs)
+    if cumulative[-1] < 0:
+        return float("inf")
+    for t in range(1, len(cfs)):
+        if cumulative[t] >= 0 > cumulative[t - 1]:
+            return (t - 1) + (-cumulative[t - 1]) / cfs[t]
+    return 0.0
+
+
+def discounted_payback_period(cash_flows: ArrayLike, rate: float) -> float:
+    """Payback period computed on discounted cash flows."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    discounted = cfs / (1.0 + rate) ** np.arange(len(cfs))
+    return payback_period(discounted)
+
+
+def profitability_index(rate: float, cash_flows: ArrayLike) -> float:
+    """PV of future cash flows divided by the initial investment."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    require(cfs[0] < 0, "first cash flow must be the (negative) investment")
+    return npv(rate, np.concatenate([[0.0], cfs[1:]])) / abs(cfs[0])
+
+
+def equivalent_annual_annuity(rate: float, cash_flows: ArrayLike) -> float:
+    """Convert a project NPV into a level annual amount (EAA)."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    n = len(cfs) - 1
+    return npv(rate, cfs) * rate / (1.0 - (1.0 + rate) ** (-n)) if rate else npv(rate, cfs) / n
+
+
+@dataclass
+class AmortizationRow(ResultBase):
+    period: int
+    payment: float
+    interest: float
+    principal: float
+    balance: float
+
+
+def amortization_schedule(
+    principal: float,
+    annual_rate: float,
+    years: float,
+    payments_per_year: int = 12,
+    extra_payment: float = 0.0,
+) -> list[AmortizationRow]:
+    """Loan amortisation schedule with optional extra principal payments."""
+    ensure_positive(principal, "principal")
+    ensure_positive(years, "years")
+    ensure_int(payments_per_year, "payments_per_year", minimum=1)
+    n = int(round(years * payments_per_year))
+    r = annual_rate / payments_per_year
+    payment = annuity_payment(principal, r, n)
+    balance = principal
+    rows: list[AmortizationRow] = []
+    period = 0
+    while balance > 1e-8 and period < n:
+        period += 1
+        interest = balance * r
+        principal_paid = min(payment - interest + extra_payment, balance)
+        balance -= principal_paid
+        rows.append(
+            AmortizationRow(
+                period=period,
+                payment=interest + principal_paid,
+                interest=interest,
+                principal=principal_paid,
+                balance=max(balance, 0.0),
+            )
+        )
+    return rows
+
+
+@dataclass
+class CapitalBudgetingResult(ResultBase):
+    npv: float
+    irr: Optional[float]
+    mirr: Optional[float]
+    payback: float
+    discounted_payback: float
+    profitability_index: float
+    eaa: float
+    decision: str
+
+
+def evaluate_project(
+    cash_flows: ArrayLike,
+    discount_rate: float,
+    reinvest_rate: Optional[float] = None,
+) -> CapitalBudgetingResult:
+    """Run the full capital budgeting toolkit on a project."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    value = npv(discount_rate, cfs)
+    try:
+        project_irr: Optional[float] = irr(cfs)
+    except (ConvergenceError, ValidationError):
+        project_irr = None
+    try:
+        project_mirr: Optional[float] = mirr(cfs, discount_rate, reinvest_rate or discount_rate)
+    except ValidationError:
+        project_mirr = None
+    return CapitalBudgetingResult(
+        npv=value,
+        irr=project_irr,
+        mirr=project_mirr,
+        payback=payback_period(cfs),
+        discounted_payback=discounted_payback_period(cfs, discount_rate),
+        profitability_index=profitability_index(discount_rate, cfs) if cfs[0] < 0 else float("nan"),
+        eaa=equivalent_annual_annuity(discount_rate, cfs),
+        decision="accept" if value > 0 else "reject",
+    )
