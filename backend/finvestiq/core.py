@@ -1102,3 +1102,476 @@ def evaluate_project(
         eaa=equivalent_annual_annuity(discount_rate, cfs),
         decision="accept" if value > 0 else "reject",
     )
+
+
+# =============================================================================
+# SECTION 4. FINANCIAL STATEMENT DATA MODEL
+# =============================================================================
+
+
+def _coerce_amount(value: Any) -> float:
+    """Convert a reported amount ("1,234", "(56)", 7.0, None) into a float."""
+    if value is None:
+        return 0.0
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        out = float(value)
+        return out if math.isfinite(out) else 0.0
+    text = str(value).strip().replace(",", "").replace("$", "")
+    if not text or text in {"-", "--", "n/a", "N/A"}:
+        return 0.0
+    negative = text.startswith("(") and text.endswith(")")
+    text = text.strip("()")
+    multiplier = 1.0
+    suffixes = {"k": 1e3, "m": 1e6, "mm": 1e6, "b": 1e9, "bn": 1e9, "t": 1e12}
+    lowered = text.lower()
+    for suffix in sorted(suffixes, key=len, reverse=True):
+        if lowered.endswith(suffix):
+            multiplier = suffixes[suffix]
+            text = text[: -len(suffix)]
+            break
+    try:
+        amount = float(text) * multiplier
+    except ValueError as exc:
+        raise ValidationError(f"cannot interpret amount '{value}'") from exc
+    return -amount if negative else amount
+
+
+@dataclass
+class IncomeStatement(ResultBase):
+    """A single-period income statement."""
+
+    period: str = ""
+    revenue: float = 0.0
+    cost_of_revenue: float = 0.0
+    selling_general_admin: float = 0.0
+    research_development: float = 0.0
+    depreciation_amortization: float = 0.0
+    other_operating_expense: float = 0.0
+    interest_expense: float = 0.0
+    interest_income: float = 0.0
+    other_income: float = 0.0
+    income_tax: float = 0.0
+    minority_interest: float = 0.0
+    preferred_dividends: float = 0.0
+    shares_basic: float = 0.0
+    shares_diluted: float = 0.0
+    dividends_per_share: float = 0.0
+
+    @property
+    def gross_profit(self) -> float:
+        return self.revenue - self.cost_of_revenue
+
+    @property
+    def operating_expenses(self) -> float:
+        return (
+            self.selling_general_admin
+            + self.research_development
+            + self.depreciation_amortization
+            + self.other_operating_expense
+        )
+
+    @property
+    def operating_income(self) -> float:
+        """EBIT."""
+        return self.gross_profit - self.operating_expenses
+
+    @property
+    def ebitda(self) -> float:
+        return self.operating_income + self.depreciation_amortization
+
+    @property
+    def pretax_income(self) -> float:
+        return self.operating_income - self.interest_expense + self.interest_income + self.other_income
+
+    @property
+    def net_income(self) -> float:
+        return self.pretax_income - self.income_tax - self.minority_interest
+
+    @property
+    def net_income_to_common(self) -> float:
+        return self.net_income - self.preferred_dividends
+
+    @property
+    def effective_tax_rate(self) -> float:
+        return safe_divide(self.income_tax, self.pretax_income, 0.0)
+
+    @property
+    def eps_basic(self) -> float:
+        return safe_divide(self.net_income_to_common, self.shares_basic)
+
+    @property
+    def eps_diluted(self) -> float:
+        shares = self.shares_diluted or self.shares_basic
+        return safe_divide(self.net_income_to_common, shares)
+
+    def derived(self) -> dict[str, float]:
+        """Computed subtotals of the statement."""
+        return {
+            "gross_profit": self.gross_profit,
+            "operating_expenses": self.operating_expenses,
+            "operating_income": self.operating_income,
+            "ebitda": self.ebitda,
+            "pretax_income": self.pretax_income,
+            "net_income": self.net_income,
+            "net_income_to_common": self.net_income_to_common,
+            "effective_tax_rate": self.effective_tax_rate,
+            "eps_basic": self.eps_basic,
+            "eps_diluted": self.eps_diluted,
+        }
+
+
+@dataclass
+class BalanceSheet(ResultBase):
+    """A point-in-time balance sheet."""
+
+    period: str = ""
+    cash: float = 0.0
+    short_term_investments: float = 0.0
+    receivables: float = 0.0
+    inventory: float = 0.0
+    other_current_assets: float = 0.0
+    ppe_net: float = 0.0
+    goodwill: float = 0.0
+    intangibles: float = 0.0
+    long_term_investments: float = 0.0
+    other_noncurrent_assets: float = 0.0
+    accounts_payable: float = 0.0
+    accrued_liabilities: float = 0.0
+    short_term_debt: float = 0.0
+    other_current_liabilities: float = 0.0
+    long_term_debt: float = 0.0
+    lease_liabilities: float = 0.0
+    other_noncurrent_liabilities: float = 0.0
+    preferred_equity: float = 0.0
+    minority_interest: float = 0.0
+    common_equity: float = 0.0
+
+    @property
+    def current_assets(self) -> float:
+        return (
+            self.cash
+            + self.short_term_investments
+            + self.receivables
+            + self.inventory
+            + self.other_current_assets
+        )
+
+    @property
+    def noncurrent_assets(self) -> float:
+        return (
+            self.ppe_net
+            + self.goodwill
+            + self.intangibles
+            + self.long_term_investments
+            + self.other_noncurrent_assets
+        )
+
+    @property
+    def total_assets(self) -> float:
+        return self.current_assets + self.noncurrent_assets
+
+    @property
+    def current_liabilities(self) -> float:
+        return (
+            self.accounts_payable
+            + self.accrued_liabilities
+            + self.short_term_debt
+            + self.other_current_liabilities
+        )
+
+    @property
+    def noncurrent_liabilities(self) -> float:
+        return self.long_term_debt + self.lease_liabilities + self.other_noncurrent_liabilities
+
+    @property
+    def total_liabilities(self) -> float:
+        return self.current_liabilities + self.noncurrent_liabilities
+
+    @property
+    def total_equity(self) -> float:
+        return self.common_equity + self.preferred_equity + self.minority_interest
+
+    @property
+    def total_debt(self) -> float:
+        return self.short_term_debt + self.long_term_debt + self.lease_liabilities
+
+    @property
+    def net_debt(self) -> float:
+        return self.total_debt - self.cash - self.short_term_investments
+
+    @property
+    def working_capital(self) -> float:
+        return self.current_assets - self.current_liabilities
+
+    @property
+    def operating_working_capital(self) -> float:
+        """Non-cash working capital excluding short-term debt."""
+        return (
+            self.receivables + self.inventory + self.other_current_assets
+            - self.accounts_payable - self.accrued_liabilities - self.other_current_liabilities
+        )
+
+    @property
+    def tangible_book_value(self) -> float:
+        return self.common_equity - self.goodwill - self.intangibles
+
+    @property
+    def invested_capital(self) -> float:
+        return self.total_debt + self.total_equity - self.cash - self.short_term_investments
+
+    def balance_check(self, tolerance: float = 0.5) -> tuple[bool, float]:
+        """Return whether assets equal liabilities plus equity and the gap."""
+        gap = self.total_assets - (self.total_liabilities + self.total_equity)
+        return abs(gap) <= tolerance * max(1.0, abs(self.total_assets)) / 100.0, gap
+
+    def derived(self) -> dict[str, float]:
+        return {
+            "current_assets": self.current_assets,
+            "noncurrent_assets": self.noncurrent_assets,
+            "total_assets": self.total_assets,
+            "current_liabilities": self.current_liabilities,
+            "noncurrent_liabilities": self.noncurrent_liabilities,
+            "total_liabilities": self.total_liabilities,
+            "total_equity": self.total_equity,
+            "total_debt": self.total_debt,
+            "net_debt": self.net_debt,
+            "working_capital": self.working_capital,
+            "tangible_book_value": self.tangible_book_value,
+            "invested_capital": self.invested_capital,
+        }
+
+
+@dataclass
+class CashFlowStatement(ResultBase):
+    """A single-period statement of cash flows."""
+
+    period: str = ""
+    net_income: float = 0.0
+    depreciation_amortization: float = 0.0
+    stock_based_compensation: float = 0.0
+    deferred_taxes: float = 0.0
+    change_in_working_capital: float = 0.0
+    other_operating: float = 0.0
+    capital_expenditure: float = 0.0
+    acquisitions: float = 0.0
+    investment_purchases: float = 0.0
+    investment_sales: float = 0.0
+    other_investing: float = 0.0
+    debt_issued: float = 0.0
+    debt_repaid: float = 0.0
+    equity_issued: float = 0.0
+    share_buybacks: float = 0.0
+    dividends_paid: float = 0.0
+    other_financing: float = 0.0
+
+    @property
+    def operating_cash_flow(self) -> float:
+        return (
+            self.net_income
+            + self.depreciation_amortization
+            + self.stock_based_compensation
+            + self.deferred_taxes
+            + self.change_in_working_capital
+            + self.other_operating
+        )
+
+    @property
+    def investing_cash_flow(self) -> float:
+        # Outflows are stored as positive magnitudes and subtracted.
+        return (
+            -abs(self.capital_expenditure)
+            - abs(self.acquisitions)
+            - abs(self.investment_purchases)
+            + self.investment_sales
+            + self.other_investing
+        )
+
+    @property
+    def financing_cash_flow(self) -> float:
+        return (
+            self.debt_issued
+            - abs(self.debt_repaid)
+            + self.equity_issued
+            - abs(self.share_buybacks)
+            - abs(self.dividends_paid)
+            + self.other_financing
+        )
+
+    @property
+    def net_change_in_cash(self) -> float:
+        return self.operating_cash_flow + self.investing_cash_flow + self.financing_cash_flow
+
+    @property
+    def free_cash_flow(self) -> float:
+        return self.operating_cash_flow - abs(self.capital_expenditure)
+
+    def derived(self) -> dict[str, float]:
+        return {
+            "operating_cash_flow": self.operating_cash_flow,
+            "investing_cash_flow": self.investing_cash_flow,
+            "financing_cash_flow": self.financing_cash_flow,
+            "net_change_in_cash": self.net_change_in_cash,
+            "free_cash_flow": self.free_cash_flow,
+        }
+
+
+_STATEMENT_ALIASES: dict[str, str] = {
+    "sales": "revenue",
+    "total_revenue": "revenue",
+    "net_sales": "revenue",
+    "cogs": "cost_of_revenue",
+    "cost_of_goods_sold": "cost_of_revenue",
+    "cost_of_sales": "cost_of_revenue",
+    "sga": "selling_general_admin",
+    "sg&a": "selling_general_admin",
+    "r&d": "research_development",
+    "rd": "research_development",
+    "d&a": "depreciation_amortization",
+    "depreciation": "depreciation_amortization",
+    "taxes": "income_tax",
+    "tax": "income_tax",
+    "accounts_receivable": "receivables",
+    "inventories": "inventory",
+    "ppe": "ppe_net",
+    "property_plant_equipment": "ppe_net",
+    "payables": "accounts_payable",
+    "shareholders_equity": "common_equity",
+    "stockholders_equity": "common_equity",
+    "equity": "common_equity",
+    "capex": "capital_expenditure",
+    "buybacks": "share_buybacks",
+    "dividends": "dividends_paid",
+}
+
+
+def _normalise_key(key: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9&]+", "_", key.strip().lower()).strip("_")
+    return _STATEMENT_ALIASES.get(cleaned, cleaned)
+
+
+def _build_statement(cls: type, data: Mapping[str, Any], *, strict: bool = False) -> Any:
+    names = {f.name for f in dataclasses.fields(cls)}
+    kwargs: dict[str, Any] = {}
+    unknown: list[str] = []
+    for raw_key, raw_value in data.items():
+        key = _normalise_key(str(raw_key))
+        if key == "period":
+            kwargs["period"] = str(raw_value)
+        elif key in names:
+            kwargs[key] = _coerce_amount(raw_value)
+        else:
+            unknown.append(str(raw_key))
+    if strict and unknown:
+        raise ValidationError("unknown statement line items", details={"fields": unknown})
+    return cls(**kwargs)
+
+
+def income_statement_from_dict(data: Mapping[str, Any], *, strict: bool = False) -> IncomeStatement:
+    """Build an :class:`IncomeStatement` from a loosely labelled mapping."""
+    return _build_statement(IncomeStatement, data, strict=strict)
+
+
+def balance_sheet_from_dict(data: Mapping[str, Any], *, strict: bool = False) -> BalanceSheet:
+    """Build a :class:`BalanceSheet` from a loosely labelled mapping."""
+    return _build_statement(BalanceSheet, data, strict=strict)
+
+
+def cash_flow_from_dict(data: Mapping[str, Any], *, strict: bool = False) -> CashFlowStatement:
+    """Build a :class:`CashFlowStatement` from a loosely labelled mapping."""
+    return _build_statement(CashFlowStatement, data, strict=strict)
+
+
+@dataclass
+class FinancialPeriod(ResultBase):
+    """The three statements for one reporting period, plus market data."""
+
+    period: str
+    income: IncomeStatement
+    balance: BalanceSheet
+    cash_flow: CashFlowStatement
+    share_price: float = 0.0
+
+    @property
+    def market_cap(self) -> float:
+        shares = self.income.shares_diluted or self.income.shares_basic
+        return self.share_price * shares
+
+
+@dataclass
+class CompanyFinancials(ResultBase):
+    """Ordered collection of reporting periods for one company."""
+
+    ticker: str
+    name: str = ""
+    sector: str = ""
+    currency: str = "USD"
+    periods: list[FinancialPeriod] = field(default_factory=list)
+
+    def add_period(self, period: FinancialPeriod) -> None:
+        self.periods.append(period)
+        self.periods.sort(key=lambda p: p.period)
+
+    @property
+    def latest(self) -> FinancialPeriod:
+        if not self.periods:
+            raise InsufficientDataError(f"{self.ticker} has no reporting periods")
+        return self.periods[-1]
+
+    @property
+    def previous(self) -> Optional[FinancialPeriod]:
+        return self.periods[-2] if len(self.periods) >= 2 else None
+
+    def series(self, statement: str, item: str) -> list[float]:
+        """Extract a line item (raw or derived) across periods."""
+        out = []
+        for p in self.periods:
+            stmt = {"income": p.income, "balance": p.balance, "cash_flow": p.cash_flow}.get(statement)
+            if stmt is None:
+                raise ValidationError(f"unknown statement '{statement}'")
+            if not hasattr(stmt, item):
+                raise ValidationError(f"unknown line item '{item}' on {statement}")
+            out.append(float(getattr(stmt, item)))
+        return out
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "CompanyFinancials":
+        """Create from ``{"ticker":..., "periods":[{"period":..,"income":{..},...}]}``."""
+        require("ticker" in payload, "payload requires a ticker")
+        company = cls(
+            ticker=str(payload["ticker"]).upper(),
+            name=str(payload.get("name", "")),
+            sector=str(payload.get("sector", "")),
+            currency=str(payload.get("currency", "USD")),
+        )
+        for raw in payload.get("periods", []):
+            label = str(raw.get("period", ""))
+            company.add_period(
+                FinancialPeriod(
+                    period=label,
+                    income=income_statement_from_dict({"period": label, **raw.get("income", {})}),
+                    balance=balance_sheet_from_dict({"period": label, **raw.get("balance", {})}),
+                    cash_flow=cash_flow_from_dict({"period": label, **raw.get("cash_flow", {})}),
+                    share_price=_coerce_amount(raw.get("share_price", 0.0)),
+                )
+            )
+        return company
+
+
+def validate_statements(period: FinancialPeriod) -> list[str]:
+    """Return human readable warnings about inconsistent statements."""
+    warnings: list[str] = []
+    ok, gap = period.balance.balance_check()
+    if not ok:
+        warnings.append(f"balance sheet does not balance (gap {gap:,.2f})")
+    if period.income.revenue < 0:
+        warnings.append("revenue is negative")
+    if period.income.cost_of_revenue > period.income.revenue * 1.5 and period.income.revenue > 0:
+        warnings.append("cost of revenue exceeds 150% of revenue")
+    if period.cash_flow.net_income and period.income.net_income:
+        if not math.isclose(period.cash_flow.net_income, period.income.net_income, rel_tol=0.02):
+            warnings.append("net income differs between income and cash flow statements")
+    if period.balance.inventory < 0 or period.balance.receivables < 0:
+        warnings.append("negative working capital asset balance")
+    if period.income.effective_tax_rate > 0.6:
+        warnings.append("effective tax rate above 60%")
+    return warnings
