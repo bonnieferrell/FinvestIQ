@@ -224,8 +224,15 @@ keeps the dependency graph acyclic and makes the file navigable:
     208. Aggregate loss models
     209. Fund fees and share class selection
     210. Pension decisions and payroll
-    211. Operation registry
-    212. Platform facade
+    211. Project cost control and schedule risk
+    212. Household cash management tools
+    213. Seasonal agricultural finance
+    214. Equity compensation planning
+    215. Multi-unit retail and franchise economics
+    216. Loan covenant forecasting
+    217. Nonprofit fund accounting and grants
+    218. Operation registry
+    219. Platform facade
 
 All monetary quantities are plain floats in a single currency unless a
 function documents otherwise.  Rates are decimals (0.05 means 5%).
@@ -27461,7 +27468,654 @@ def remittance_cost_comparison(amount: float, providers: Sequence[Mapping[str, f
 
 
 # =============================================================================
-# SECTION 211. OPERATION REGISTRY
+# SECTION 211. PROJECT COST CONTROL AND SCHEDULE RISK
+# =============================================================================
+
+
+def earned_value_metrics(*, budget_at_completion: float, planned_value: float, earned_value: float, actual_cost: float,
+                         elapsed_periods: Optional[float] = None, planned_duration: Optional[float] = None) -> dict[str, Any]:
+    """Earned value management: variances, indices and estimates at completion."""
+    bac = ensure_positive(budget_at_completion, "budget_at_completion")
+    pv, ev, ac = float(planned_value), float(earned_value), float(actual_cost)
+    cpi = safe_divide(ev, ac)
+    spi = safe_divide(ev, pv)
+    out: dict[str, Any] = {
+        "cost_variance": ev - ac, "schedule_variance": ev - pv, "cpi": cpi, "spi": spi,
+        "percent_complete": ev / bac, "percent_spent": ac / bac,
+        "eac_typical": safe_divide(bac, cpi), "eac_atypical": ac + (bac - ev),
+        "eac_cpi_spi": ac + safe_divide(bac - ev, cpi * spi),
+    }
+    out["etc"] = out["eac_typical"] - ac
+    out["vac"] = bac - out["eac_typical"]
+    out["tcpi_to_bac"] = safe_divide(bac - ev, bac - ac)
+    if elapsed_periods is not None and planned_duration:
+        # Earned schedule: the time at which PV equalled today's EV (linear PV assumption).
+        es = planned_duration * ev / bac
+        out["earned_schedule"] = es
+        out["spi_t"] = safe_divide(es, elapsed_periods)
+        out["forecast_duration"] = safe_divide(planned_duration, out["spi_t"])
+    status = []
+    if cpi < 0.95:
+        status.append("over budget")
+    if spi < 0.95:
+        status.append("behind schedule")
+    out["status"] = ", ".join(status) if status else "on track"
+    return out
+
+
+def pert_estimate(optimistic: float, most_likely: float, pessimistic: float) -> dict[str, float]:
+    """Three-point (beta-PERT) mean and standard deviation."""
+    require(optimistic <= most_likely <= pessimistic, "estimates must satisfy optimistic <= most likely <= pessimistic")
+    mean = (optimistic + 4 * most_likely + pessimistic) / 6
+    sd = (pessimistic - optimistic) / 6
+    return {"mean": mean, "std": sd}
+
+
+def _pert_sample(rng: np.random.Generator, o: float, m: float, p: float, size: int, lam: float = 4.0) -> np.ndarray:
+    if p == o:
+        return np.full(size, o)
+    a = 1 + lam * (m - o) / (p - o)
+    b = 1 + lam * (p - m) / (p - o)
+    return o + rng.beta(a, b, size=size) * (p - o)
+
+
+def project_schedule_monte_carlo(tasks: Sequence[Mapping[str, Any]], *, n: int = 20_000, seed: Optional[int] = 5,
+                                 deadline: Optional[float] = None, correlation: float = 0.0) -> dict[str, Any]:
+    """Monte Carlo of a task network with beta-PERT durations.
+
+    Each task: ``name``, ``optimistic``, ``most_likely``, ``pessimistic`` and optional ``depends_on`` and
+    ``cost_per_period``.  Returns completion percentiles, deadline probability and criticality indices.
+    """
+    names = [t["name"] for t in tasks]
+    require(len(set(names)) == len(names), "task names must be unique")
+    index = {name: i for i, name in enumerate(names)}
+    deps = {t["name"]: list(t.get("depends_on", [])) for t in tasks}
+    for name, ds in deps.items():
+        for d in ds:
+            require(d in index, f"task '{name}' depends on unknown task '{d}'")
+    order, seen, temp = [], set(), set()
+
+    def visit(node: str) -> None:
+        if node in seen:
+            return
+        require(node not in temp, "task dependencies contain a cycle")
+        temp.add(node)
+        for d in deps[node]:
+            visit(d)
+        temp.discard(node)
+        seen.add(node)
+        order.append(node)
+
+    for name in names:
+        visit(name)
+    rng = np.random.default_rng(seed)
+    durations = np.zeros((n, len(tasks)))
+    common = rng.standard_normal(n)
+    for i, t in enumerate(tasks):
+        o, m, p = float(t["optimistic"]), float(t["most_likely"]), float(t["pessimistic"])
+        draws = _pert_sample(rng, o, m, p, n)
+        if correlation > 0:
+            # Induce rank correlation through a shared factor (Iman-Conover style re-ordering).
+            score = math.sqrt(correlation) * common + math.sqrt(1 - correlation) * rng.standard_normal(n)
+            draws = np.sort(draws)[np.argsort(np.argsort(score))]
+        durations[:, i] = draws
+    finish = np.zeros_like(durations)
+    critical_parent = {}
+    for name in order:
+        i = index[name]
+        if deps[name]:
+            dep_idx = [index[d] for d in deps[name]]
+            dep_finish = finish[:, dep_idx]
+            start = dep_finish.max(axis=1)
+            critical_parent[name] = (dep_idx, dep_finish.argmax(axis=1))
+        else:
+            start = np.zeros(n)
+        finish[:, i] = start + durations[:, i]
+    total = finish.max(axis=1)
+    last = finish.argmax(axis=1)
+    # Criticality: walk back from the final task along the binding predecessor in each run.
+    critical = np.zeros(len(tasks))
+    for run in range(min(n, 5000)):
+        node = names[last[run]]
+        while True:
+            critical[index[node]] += 1
+            if node not in critical_parent:
+                break
+            dep_idx, arg = critical_parent[node]
+            node = names[dep_idx[arg[run]]]
+    critical /= min(n, 5000)
+    out: dict[str, Any] = {"mean_duration": float(total.mean()),
+                           "percentiles": {f"p{q}": float(np.percentile(total, q)) for q in (10, 50, 80, 90, 95)},
+                           "deterministic_duration": float(_deterministic_duration(tasks, order, deps, index)),
+                           "criticality_index": {name: float(critical[index[name]]) for name in names}}
+    if deadline is not None:
+        out["probability_on_time"] = float(np.mean(total <= deadline))
+    costs = np.array([float(t.get("cost_per_period", 0.0)) for t in tasks])
+    if costs.any():
+        cost = durations @ costs
+        out["cost"] = {"mean": float(cost.mean()), "p80": float(np.percentile(cost, 80)), "p95": float(np.percentile(cost, 95))}
+        out["contingency_p80"] = out["cost"]["p80"] - float(sum(float(t["most_likely"]) * c for t, c in zip(tasks, costs)))
+    return out
+
+
+def _deterministic_duration(tasks: Sequence[Mapping[str, Any]], order: Sequence[str], deps: Mapping[str, Sequence[str]],
+                            index: Mapping[str, int]) -> float:
+    finish: dict[str, float] = {}
+    for name in order:
+        t = tasks[index[name]]
+        start = max((finish[d] for d in deps[name]), default=0.0)
+        finish[name] = start + float(t["most_likely"])
+    return max(finish.values())
+
+
+# =============================================================================
+# SECTION 212. HOUSEHOLD CASH MANAGEMENT TOOLS
+# =============================================================================
+
+
+def sinking_fund_plan(goals: Sequence[Mapping[str, Any]], *, as_of: str, savings_rate: float = 0.0) -> dict[str, Any]:
+    """Monthly set-asides for known future expenses (insurance renewals, car service, school fees ...)."""
+    asof = pd.Timestamp(as_of)
+    r = savings_rate / 12
+    rows = []
+    for g in goals:
+        due = pd.Timestamp(g["due_date"])
+        months = max((due.year - asof.year) * 12 + due.month - asof.month, 1)
+        target = ensure_positive(g["amount"], "amount") - float(g.get("saved", 0.0))
+        if target <= 0:
+            monthly = 0.0
+        elif r > 0:
+            monthly = target * r / ((1 + r) ** months - 1)
+        else:
+            monthly = target / months
+        rows.append({"name": g.get("name", "goal"), "due_date": due.date().isoformat(), "months_left": months,
+                     "remaining": max(target, 0.0), "monthly": monthly})
+    rows.sort(key=lambda r_: r_["due_date"])
+    return {"goals": rows, "total_monthly": sum(r_["monthly"] for r_ in rows)}
+
+
+def variable_income_smoothing(monthly_income: ArrayLike, *, baseline_percentile: float = 25.0, buffer_months: float = 3.0
+                              ) -> dict[str, Any]:
+    """Pay-yourself-a-salary plan for irregular earners: a conservative baseline and a buffer to fill first."""
+    inc = as_array(monthly_income, "monthly_income", min_length=3)
+    baseline = float(np.percentile(inc, baseline_percentile))
+    buffer_target = baseline * buffer_months
+    buffer, paid, rows = 0.0, [], []
+    for m, x in enumerate(inc, start=1):
+        buffer += x
+        salary = min(baseline, buffer)
+        buffer -= salary
+        surplus = 0.0
+        if buffer > buffer_target:
+            surplus = buffer - buffer_target
+            buffer = buffer_target
+        paid.append(salary)
+        rows.append({"month": m, "income": float(x), "salary_paid": salary, "buffer": buffer, "surplus_to_goals": surplus})
+    shortfalls = sum(1 for p in paid if p < baseline - 1e-9)
+    return {"baseline_salary": baseline, "buffer_target": buffer_target, "income_cv": float(inc.std(ddof=1) / inc.mean()),
+            "months_below_baseline": shortfalls, "plan": rows}
+
+
+def credit_card_minimum_payment_trap(balance: float, apr: float, *, min_pct: float = 0.02, min_floor: float = 25.0,
+                                     fixed_payment: Optional[float] = None, max_months: int = 1200) -> dict[str, Any]:
+    """Months and interest to clear a card paying only the minimum, compared with a fixed payment."""
+    def run(pay: Callable[[float, float], float]) -> tuple[int, float]:
+        bal, interest, m = float(balance), 0.0, 0
+        while bal > 0.005 and m < max_months:
+            m += 1
+            charge = bal * apr / 12
+            interest += charge
+            bal += charge
+            bal -= min(pay(bal, charge), bal)
+        return m, interest
+
+    m_min, i_min = run(lambda b, c: max(b * min_pct, min_floor, c + 1.0))
+    result: dict[str, Any] = {"minimum_only_months": m_min, "minimum_only_interest": i_min,
+                              "minimum_only_years": m_min / 12, "paid_off": m_min < max_months}
+    if fixed_payment:
+        m_fix, i_fix = run(lambda b, c: fixed_payment)
+        result.update({"fixed_payment": fixed_payment, "fixed_months": m_fix, "fixed_interest": i_fix,
+                       "interest_saved": i_min - i_fix, "months_saved": m_min - m_fix})
+    return result
+
+
+def vehicle_financing_options(price: float, *, cash_available: float, loan_rate: float, loan_months: int,
+                              lease_monthly: float, lease_months: int, lease_due_at_signing: float, residual_value: float,
+                              opportunity_rate: float = 0.04, expected_value_at_end: Optional[float] = None) -> list[dict[str, Any]]:
+    """Net present cost of paying cash, financing and leasing a vehicle over the lease term."""
+    r = opportunity_rate / 12
+    horizon = lease_months
+    resale = expected_value_at_end if expected_value_at_end is not None else residual_value
+
+    def pv(cfs: np.ndarray) -> float:
+        return float(np.sum(cfs / (1 + r) ** np.arange(len(cfs))))
+
+    cash = np.zeros(horizon + 1)
+    cash[0] = -price
+    cash[-1] += resale
+    down = min(cash_available, price * 0.2)
+    loan_amt = price - down
+    pmt = annuity_payment(loan_amt, loan_rate / 12, loan_months)
+    fin = np.zeros(horizon + 1)
+    fin[0] = -down
+    fin[1:] -= pmt
+    # Balance still owed at the end of the horizon is repaid from the sale.
+    rr = loan_rate / 12
+    owed = loan_amt * (1 + rr) ** horizon - pmt * ((1 + rr) ** horizon - 1) / rr if rr else loan_amt - pmt * horizon
+    fin[-1] += resale - max(owed, 0.0)
+    lease = np.zeros(horizon + 1)
+    lease[0] = -lease_due_at_signing
+    lease[1:] -= lease_monthly
+    options = [("pay cash", cash), ("finance", fin), ("lease", lease)]
+    rows = [{"option": n, "net_present_cost": -pv(c), "total_outlay": float(-c[c < 0].sum())} for n, c in options]
+    rows.sort(key=lambda r_: r_["net_present_cost"])
+    rows[0]["cheapest"] = True
+    return rows
+
+
+# =============================================================================
+# SECTION 213. SEASONAL AGRICULTURAL FINANCE
+# =============================================================================
+
+
+def seasonal_crop_budget(*, area: float, expected_yield_per_area: float, price: float, input_costs: Mapping[str, float],
+                         labour_cost: float = 0.0, other_costs: float = 0.0, yield_cv: float = 0.25, price_cv: float = 0.15,
+                         price_yield_correlation: float = -0.3, n: int = 20_000, seed: Optional[int] = 13) -> dict[str, Any]:
+    """Enterprise budget for one crop season with joint price-yield risk (lognormal, correlated)."""
+    costs = float(sum(input_costs.values())) * area + labour_cost + other_costs
+    rng = np.random.default_rng(seed)
+    cov = np.array([[1.0, price_yield_correlation], [price_yield_correlation, 1.0]])
+    z = rng.multivariate_normal([0, 0], cov, size=n)
+    sy = math.sqrt(math.log(1 + yield_cv ** 2))
+    sp = math.sqrt(math.log(1 + price_cv ** 2))
+    yields = expected_yield_per_area * np.exp(sy * z[:, 0] - sy ** 2 / 2)
+    prices = price * np.exp(sp * z[:, 1] - sp ** 2 / 2)
+    revenue = yields * area * prices
+    margin = revenue - costs
+    breakeven_yield = costs / (area * price)
+    return {"expected_revenue": float(revenue.mean()), "total_costs": costs, "expected_margin": float(margin.mean()),
+            "probability_of_loss": float(np.mean(margin < 0)), "margin_p5": float(np.percentile(margin, 5)),
+            "breakeven_yield_per_area": breakeven_yield, "breakeven_price": costs / (area * expected_yield_per_area),
+            "cost_per_unit_output": costs / (area * expected_yield_per_area)}
+
+
+def seasonal_loan_repayment(principal: float, annual_rate: float, *, disbursement_month: int, harvest_month: int,
+                            grace_interest: bool = True, instalments_after_harvest: int = 1) -> dict[str, Any]:
+    """Balloon-style seasonal loan aligned to the harvest: interest accrues (or is paid) until harvest."""
+    months_to_harvest = (harvest_month - disbursement_month) % 12 or 12
+    r = annual_rate / 12
+    rows = []
+    balance = principal
+    for m in range(1, months_to_harvest + 1):
+        interest = balance * r
+        if grace_interest:
+            balance += interest
+            rows.append({"month": m, "payment": 0.0, "interest": interest, "balance": balance})
+        else:
+            rows.append({"month": m, "payment": interest, "interest": interest, "balance": balance})
+    k = ensure_int(instalments_after_harvest, "instalments_after_harvest", minimum=1)
+    pmt = annuity_payment(balance, r, k) if k > 1 else balance * (1 + r)
+    for j in range(1, k + 1):
+        interest = balance * r
+        principal_paid = pmt - interest
+        balance = max(balance - principal_paid, 0.0)
+        rows.append({"month": months_to_harvest + j, "payment": pmt, "interest": interest, "balance": balance})
+    total_paid = sum(r_["payment"] for r_ in rows)
+    return {"schedule": rows, "total_paid": total_paid, "total_interest": total_paid - principal,
+            "months_to_harvest": months_to_harvest}
+
+
+def warehouse_receipt_financing(quantity: float, spot_price: float, *, loan_to_value: float, storage_cost_per_unit_month: float,
+                                annual_rate: float, months: int, expected_price_at_sale: float) -> dict[str, float]:
+    """Store the harvest, borrow against the receipt and sell later: is the seasonal price rise worth it?"""
+    loan = quantity * spot_price * loan_to_value
+    interest = loan * annual_rate * months / 12
+    storage = quantity * storage_cost_per_unit_month * months
+    sell_now = quantity * spot_price
+    sell_later = quantity * expected_price_at_sale - interest - storage
+    return {"loan_available": loan, "interest": interest, "storage": storage, "proceeds_sell_now": sell_now,
+            "net_proceeds_store_and_sell": sell_later, "gain_from_storing": sell_later - sell_now,
+            "breakeven_sale_price": (sell_now + interest + storage) / quantity}
+
+
+# =============================================================================
+# SECTION 214. EQUITY COMPENSATION PLANNING
+# =============================================================================
+
+
+@dataclass
+class EquityGrant(ResultBase):
+    grant_type: str  # "rsu", "iso", "nso" or "espp"
+    shares: float
+    grant_date: str
+    strike: float = 0.0
+    cliff_months: int = 12
+    vesting_months: int = 48
+    vesting_frequency_months: int = 1
+    already_exercised: float = 0.0
+
+
+def vesting_schedule(grant: EquityGrant, *, as_of: Optional[str] = None) -> dict[str, Any]:
+    """Cliff plus periodic vesting: tranche dates, vested and unvested shares at ``as_of``."""
+    require(grant.vesting_months >= grant.cliff_months >= 0, "vesting period must cover the cliff")
+    start = pd.Timestamp(grant.grant_date)
+    per_month = grant.shares / grant.vesting_months
+    tranches = []
+    if grant.cliff_months > 0:
+        tranches.append({"date": (start + pd.DateOffset(months=grant.cliff_months)).date().isoformat(),
+                         "shares": per_month * grant.cliff_months})
+    m = grant.cliff_months + grant.vesting_frequency_months
+    while m <= grant.vesting_months:
+        tranches.append({"date": (start + pd.DateOffset(months=m)).date().isoformat(), "shares": per_month * grant.vesting_frequency_months})
+        m += grant.vesting_frequency_months
+    leftover = grant.shares - sum(t["shares"] for t in tranches)
+    if abs(leftover) > 1e-9 and tranches:
+        tranches[-1]["shares"] += leftover
+    asof = pd.Timestamp(as_of) if as_of else pd.Timestamp.today().normalize()
+    vested = sum(t["shares"] for t in tranches if pd.Timestamp(t["date"]) <= asof)
+    return {"tranches": tranches, "vested": vested, "unvested": grant.shares - vested,
+            "exercisable": max(vested - grant.already_exercised, 0.0) if grant.grant_type in {"iso", "nso"} else 0.0,
+            "fully_vested_on": tranches[-1]["date"] if tranches else grant.grant_date}
+
+
+def equity_compensation_value(grants: Sequence[EquityGrant], share_price: float, *, as_of: Optional[str] = None,
+                              volatility: float = 0.4, rate: float = 0.04, years_to_expiry: float = 10.0) -> dict[str, Any]:
+    """Intrinsic and Black-Scholes value of an equity package, split into vested and unvested."""
+    rows = []
+    for g in grants:
+        sched = vesting_schedule(g, as_of=as_of)
+        if g.grant_type in {"rsu", "espp"}:
+            per_share_intrinsic = share_price
+            per_share_fair = share_price
+        else:
+            per_share_intrinsic = max(share_price - g.strike, 0.0)
+            per_share_fair = black_scholes_price(share_price, g.strike, years_to_expiry, rate, volatility, "call")
+        rows.append({"type": g.grant_type, "grant_date": g.grant_date, "shares": g.shares, "strike": g.strike,
+                     "vested": sched["vested"], "unvested": sched["unvested"],
+                     "vested_intrinsic": sched["vested"] * per_share_intrinsic, "unvested_intrinsic": sched["unvested"] * per_share_intrinsic,
+                     "fair_value": g.shares * per_share_fair})
+    return {"grants": rows, "total_intrinsic": sum(r["vested_intrinsic"] + r["unvested_intrinsic"] for r in rows),
+            "vested_intrinsic": sum(r["vested_intrinsic"] for r in rows), "total_fair_value": sum(r["fair_value"] for r in rows)}
+
+
+def option_exercise_tax(shares: float, strike: float, fmv_at_exercise: float, sale_price: float, *, option_type: str,
+                        ordinary_rate: float, long_term_rate: float, amt_rate: float = 0.28, held_long_term: bool = True,
+                        amt_exemption_remaining: float = 0.0) -> dict[str, Any]:
+    """Tax on exercising and selling stock options.
+
+    NSOs: the spread at exercise is ordinary income; later growth is a capital gain.  ISOs: no regular
+    tax at exercise but the spread is an AMT preference item; a qualifying disposition taxes the whole
+    gain at long-term rates, a disqualifying one taxes the spread as ordinary income.
+    """
+    spread = max(fmv_at_exercise - strike, 0.0) * shares
+    gain_after = (sale_price - fmv_at_exercise) * shares
+    total_gain = (sale_price - strike) * shares
+    cg_rate = long_term_rate if held_long_term else ordinary_rate
+    if option_type == "nso":
+        at_exercise = spread * ordinary_rate
+        at_sale = gain_after * cg_rate
+        amt = 0.0
+    elif option_type == "iso":
+        amt = max(spread - amt_exemption_remaining, 0.0) * amt_rate
+        at_exercise = 0.0
+        if held_long_term:
+            at_sale = total_gain * long_term_rate
+        else:
+            # Disqualifying disposition: the spread (capped at the actual gain) is ordinary income.
+            ordinary_part = min(spread, max(total_gain, 0.0))
+            at_sale = ordinary_part * ordinary_rate + (total_gain - ordinary_part) * cg_rate
+    else:
+        raise ValidationError("option_type must be 'nso' or 'iso'")
+    total_tax = at_exercise + at_sale
+    return {"exercise_cost": shares * strike, "spread_at_exercise": spread, "tax_at_exercise": at_exercise,
+            "potential_amt": amt, "tax_at_sale": at_sale, "total_regular_tax": total_tax,
+            "net_proceeds": shares * sale_price - shares * strike - total_tax,
+            "effective_tax_rate_on_gain": safe_divide(total_tax, total_gain, 0.0)}
+
+
+def espp_return(purchase_price_basis: float, price_at_purchase: float, *, discount: float = 0.15, lookback: bool = True,
+                offering_months: int = 6, sale_price: Optional[float] = None) -> dict[str, float]:
+    """Return on an employee stock purchase plan with a discount and an optional lookback."""
+    base = min(purchase_price_basis, price_at_purchase) if lookback else price_at_purchase
+    cost = base * (1 - discount)
+    exit_price = price_at_purchase if sale_price is None else sale_price
+    ret = exit_price / cost - 1
+    # Contributions are spread over the offering, so the average dollar is invested for half the period.
+    annualised = (1 + ret) ** (12 / max(offering_months / 2, 1e-9)) - 1
+    return {"purchase_price": cost, "gain_per_share": exit_price - cost, "return": ret, "annualised_return": annualised}
+
+
+def concentration_diversification_plan(position_value: float, total_wealth: float, *, target_share: float = 0.1,
+                                       cost_basis: float = 0.0, cg_rate: float = 0.2, years: int = 3) -> dict[str, Any]:
+    """Staged selling of a concentrated employer-stock position down to a target share of wealth."""
+    excess = max(position_value - target_share * total_wealth, 0.0)
+    years = ensure_int(years, "years", minimum=1)
+    per_year = excess / years
+    basis_share = safe_divide(cost_basis, position_value, 0.0)
+    tax_per_year = per_year * (1 - basis_share) * cg_rate
+    return {"current_share": safe_divide(position_value, total_wealth), "target_share": target_share, "excess_to_sell": excess,
+            "sell_per_year": per_year, "estimated_tax_per_year": tax_per_year, "total_tax": tax_per_year * years}
+
+
+# =============================================================================
+# SECTION 215. MULTI-UNIT RETAIL AND FRANCHISE ECONOMICS
+# =============================================================================
+
+
+def store_unit_economics(*, build_out_cost: float, opening_costs: float, annual_sales: float, gross_margin: float,
+                         occupancy_cost: float, labour_cost: float, other_operating_costs: float, royalty_rate: float = 0.0,
+                         marketing_fund_rate: float = 0.0, ramp_years: int = 2, ramp_start_share: float = 0.7,
+                         sales_growth: float = 0.02, years: int = 10, discount_rate: float = 0.12, terminal_multiple: float = 3.0
+                         ) -> dict[str, Any]:
+    """Four-wall EBITDA, cash-on-cash return, payback and NPV for a new store or franchise unit."""
+    years = ensure_int(years, "years", minimum=1)
+    investment = build_out_cost + opening_costs
+    rows, cfs = [], [-investment]
+    for y in range(1, years + 1):
+        ramp = ramp_start_share + (1 - ramp_start_share) * min((y - 1) / max(ramp_years, 1), 1.0) if ramp_years else 1.0
+        sales = annual_sales * ramp * (1 + sales_growth) ** (y - 1)
+        fees = sales * (royalty_rate + marketing_fund_rate)
+        ebitda = sales * gross_margin - occupancy_cost - labour_cost - other_operating_costs - fees
+        cfs.append(ebitda)
+        rows.append({"year": y, "sales": sales, "fees": fees, "four_wall_ebitda": ebitda, "margin": safe_divide(ebitda, sales)})
+    cfs[-1] += max(rows[-1]["four_wall_ebitda"], 0.0) * terminal_multiple
+    cum, payback = -investment, None
+    for y, r in enumerate(rows, start=1):
+        prev = cum
+        cum += r["four_wall_ebitda"]
+        if payback is None and cum >= 0:
+            payback = y - 1 + (-prev / r["four_wall_ebitda"])
+    mature = rows[min(ramp_years, years - 1)]["four_wall_ebitda"]
+    return {"investment": investment, "years": rows, "mature_four_wall_ebitda": mature,
+            "cash_on_cash_return": safe_divide(mature, investment), "sales_to_investment": safe_divide(annual_sales, investment),
+            "payback_years": payback, "npv": npv(discount_rate, cfs), "irr": irr(cfs)}
+
+
+def cannibalisation_adjusted_sales(new_store_sales: float, nearby_stores: Sequence[Mapping[str, float]], *,
+                                   decay_km: float = 3.0, max_transfer: float = 0.25) -> dict[str, Any]:
+    """Net incremental sales of a new site after transfer from existing stores (exponential distance decay)."""
+    transfers = []
+    for s in nearby_stores:
+        share = max_transfer * math.exp(-float(s["distance_km"]) / decay_km)
+        transfers.append({"store": s.get("name", "store"), "distance_km": float(s["distance_km"]),
+                          "transfer_share": share, "sales_lost": float(s["sales"]) * share})
+    lost = sum(t["sales_lost"] for t in transfers)
+    return {"gross_sales": new_store_sales, "cannibalised": lost, "net_incremental_sales": new_store_sales - lost,
+            "cannibalisation_rate": safe_divide(lost, new_store_sales, 0.0), "by_store": transfers}
+
+
+def same_store_sales_growth(sales: pd.DataFrame, *, store_col: str = "store", period_col: str = "period", value_col: str = "sales",
+                            min_age_periods: int = 12) -> pd.DataFrame:
+    """Comparable-store growth: only stores open at least ``min_age_periods`` before both periods count."""
+    df = sales[[store_col, period_col, value_col]].copy()
+    df[period_col] = pd.PeriodIndex(df[period_col], freq="M")
+    opened = df.groupby(store_col)[period_col].min()
+    out = []
+    periods = sorted(df[period_col].unique())
+    for p in periods:
+        prior = p - 12
+        if prior not in set(periods):
+            continue
+        eligible = [s for s, o in opened.items() if (prior - o).n >= min_age_periods]
+        cur = df[(df[period_col] == p) & df[store_col].isin(eligible)].set_index(store_col)[value_col]
+        old = df[(df[period_col] == prior) & df[store_col].isin(eligible)].set_index(store_col)[value_col]
+        common = cur.index.intersection(old.index)
+        if len(common) == 0:
+            continue
+        out.append({"period": str(p), "comparable_stores": int(len(common)),
+                    "same_store_growth": float(cur[common].sum() / old[common].sum() - 1),
+                    "total_growth": float(df[df[period_col] == p][value_col].sum() / df[df[period_col] == prior][value_col].sum() - 1)})
+    return pd.DataFrame(out)
+
+
+def franchise_system_economics(units: int, average_unit_sales: float, *, royalty_rate: float, franchise_fee: float,
+                               new_units_per_year: int, support_cost_per_unit: float, corporate_overhead: float,
+                               years: int = 5, unit_growth_in_sales: float = 0.02) -> list[dict[str, float]]:
+    """Franchisor P&L: royalties and initial fees against support costs as the system grows."""
+    rows = []
+    n = units
+    for y in range(1, years + 1):
+        n += new_units_per_year
+        auv = average_unit_sales * (1 + unit_growth_in_sales) ** (y - 1)
+        royalties = n * auv * royalty_rate
+        fees = new_units_per_year * franchise_fee
+        costs = n * support_cost_per_unit + corporate_overhead
+        rows.append({"year": y, "units": n, "system_sales": n * auv, "royalties": royalties, "initial_fees": fees,
+                     "franchisor_ebitda": royalties + fees - costs, "royalty_share_of_revenue": safe_divide(royalties, royalties + fees)})
+    return rows
+
+
+# =============================================================================
+# SECTION 216. LOAN COVENANT FORECASTING
+# =============================================================================
+
+
+def covenant_compliance_forecast(projections: Sequence[Mapping[str, float]], covenants: Mapping[str, tuple[str, float]], *,
+                                 ebitda_volatility: float = 0.15, n: int = 10_000, seed: Optional[int] = 17) -> dict[str, Any]:
+    """Probability of breaching leverage and coverage covenants in each projected period.
+
+    Each projection has ``ebitda``, ``net_debt`` and ``interest``.  Supported covenants:
+    ``max_leverage`` (net debt / EBITDA), ``min_interest_cover`` (EBITDA / interest) and
+    ``min_ebitda``.  EBITDA is shocked with a lognormal factor that is persistent across periods.
+    """
+    require(len(projections) > 0, "at least one projected period is required")
+    rng = np.random.default_rng(seed)
+    s = math.sqrt(math.log(1 + ebitda_volatility ** 2))
+    shocks = np.exp(np.cumsum(rng.normal(-s ** 2 / 2, s, size=(n, len(projections))), axis=1) / np.sqrt(np.arange(1, len(projections) + 1)))
+    rows = []
+    any_breach = np.zeros(n, dtype=bool)
+    for t, proj in enumerate(projections):
+        e = float(proj["ebitda"]) * shocks[:, t]
+        breach = np.zeros(n, dtype=bool)
+        detail = {}
+        for name, (kind, limit) in covenants.items():
+            if name == "max_leverage":
+                metric = np.where(e > 0, float(proj["net_debt"]) / np.maximum(e, 1e-9), np.inf)
+                b = metric > limit
+                base = safe_divide(float(proj["net_debt"]), float(proj["ebitda"]))
+                headroom = 1 - base / limit
+            elif name == "min_interest_cover":
+                metric = e / max(float(proj["interest"]), 1e-9)
+                b = metric < limit
+                base = safe_divide(float(proj["ebitda"]), float(proj["interest"]))
+                headroom = 1 - limit / base if base > 0 else -1.0
+            elif name == "min_ebitda":
+                b = e < limit
+                base = float(proj["ebitda"])
+                headroom = 1 - limit / base if base > 0 else -1.0
+            else:
+                raise ValidationError(f"unsupported covenant '{name}'")
+            breach |= b
+            detail[name] = {"base_case": base, "limit": limit, "headroom": headroom, "breach_probability": float(b.mean()),
+                            "ebitda_cushion": float(proj["ebitda"]) * headroom if name != "min_interest_cover" else
+                            float(proj["ebitda"]) - limit * float(proj["interest"])}
+        any_breach |= breach
+        rows.append({"period": proj.get("period", t + 1), "breach_probability": float(breach.mean()), "covenants": detail})
+    return {"periods": rows, "cumulative_breach_probability": float(any_breach.mean()),
+            "first_period_at_risk": next((r["period"] for r in rows if r["breach_probability"] > 0.1), None)}
+
+
+def equity_cure_amount(ebitda: float, net_debt: float, max_leverage: float, *, cure_applied_to: str = "debt") -> dict[str, float]:
+    """Equity injection needed to cure a leverage breach, applied to debt paydown or added to EBITDA."""
+    current = safe_divide(net_debt, ebitda)
+    if current <= max_leverage:
+        return {"current_leverage": current, "cure_needed": 0.0}
+    if cure_applied_to == "debt":
+        cure = net_debt - max_leverage * ebitda
+    elif cure_applied_to == "ebitda":
+        cure = net_debt / max_leverage - ebitda
+    else:
+        raise ValidationError("cure_applied_to must be 'debt' or 'ebitda'")
+    return {"current_leverage": current, "cure_needed": cure}
+
+
+# =============================================================================
+# SECTION 217. NONPROFIT FUND ACCOUNTING AND GRANTS
+# =============================================================================
+
+
+def grant_budget_tracking(budget: Mapping[str, float], actuals: Mapping[str, float], *, award_amount: float,
+                          indirect_rate: float = 0.0, months_elapsed: int, months_total: int,
+                          rebudget_tolerance: float = 0.10) -> dict[str, Any]:
+    """Spend against a restricted grant budget, indirect cost recovery and rebudgeting flags."""
+    direct_budget = sum(budget.values())
+    direct_spent = sum(actuals.get(k, 0.0) for k in budget)
+    indirect = direct_spent * indirect_rate
+    total_spent = direct_spent + indirect
+    elapsed = months_elapsed / months_total
+    lines = []
+    for k, b in budget.items():
+        a = float(actuals.get(k, 0.0))
+        variance = safe_divide(a - b * elapsed, b * elapsed, 0.0) if b > 0 and elapsed > 0 else 0.0
+        lines.append({"line": k, "budget": b, "spent": a, "remaining": b - a, "burn_vs_time": variance,
+                      "needs_rebudget_approval": abs(a - b) > rebudget_tolerance * award_amount and a > b})
+    burn_rate = safe_divide(total_spent, elapsed, 0.0)
+    return {"award": award_amount, "direct_budget": direct_budget, "direct_spent": direct_spent, "indirect_recovered": indirect,
+            "total_spent": total_spent, "remaining_award": award_amount - total_spent, "time_elapsed": elapsed,
+            "spend_rate_vs_time": safe_divide(total_spent / award_amount, elapsed, 0.0),
+            "projected_unspent_at_end": award_amount - burn_rate, "lines": lines,
+            "status": "underspending" if total_spent / award_amount < elapsed - 0.15 else
+                      "overspending" if total_spent / award_amount > elapsed + 0.15 else "on pace"}
+
+
+def net_asset_classification(transactions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Roll contributions, expenses and releases into net assets with and without donor restrictions."""
+    without, with_r = 0.0, defaultdict(float)
+    for t in transactions:
+        kind = t["kind"]
+        amount = float(t["amount"])
+        purpose = t.get("restriction")
+        if kind == "contribution":
+            if purpose:
+                with_r[purpose] += amount
+            else:
+                without += amount
+        elif kind == "release":
+            require(purpose is not None, "a release needs the restriction it satisfies")
+            take = min(amount, with_r[purpose])
+            with_r[purpose] -= take
+            without += take
+        elif kind == "expense":
+            without -= amount
+        else:
+            raise ValidationError(f"unknown transaction kind '{kind}'")
+    return {"without_donor_restrictions": without, "with_donor_restrictions": dict(with_r),
+            "total_net_assets": without + sum(with_r.values())}
+
+
+def program_efficiency_ratios(program_expenses: float, management_general: float, fundraising: float, contributions: float,
+                              *, unrestricted_net_assets: Optional[float] = None) -> dict[str, float]:
+    """Program expense ratio, fundraising efficiency and months of operating reserve."""
+    total = program_expenses + management_general + fundraising
+    out = {"program_expense_ratio": safe_divide(program_expenses, total), "overhead_ratio": safe_divide(management_general + fundraising, total),
+           "cost_to_raise_one_dollar": safe_divide(fundraising, contributions), "fundraising_efficiency": safe_divide(contributions, fundraising)}
+    if unrestricted_net_assets is not None:
+        out["operating_reserve_months"] = safe_divide(unrestricted_net_assets, total / 12)
+    return out
+
+
+# =============================================================================
+# SECTION 218. OPERATION REGISTRY
 # =============================================================================
 
 
@@ -28444,6 +29098,13 @@ def _op_consolidation(p: Mapping[str, Any]) -> Any:
                                        origination_fee=_p_float(p, "origination_fee", 0.0))
 
 
+@operation("planning.credit_card", "planning", required=("balance", "apr"), optional=("min_pct", "min_floor", "fixed_payment"),
+           description="Cost of paying only the minimum on a credit card")
+def _op_credit_card(p: Mapping[str, Any]) -> Any:
+    return credit_card_minimum_payment_trap(_p_float(p, "balance"), _p_float(p, "apr"), min_pct=_p_float(p, "min_pct", 0.02),
+                                            min_floor=_p_float(p, "min_floor", 25.0), fixed_payment=p.get("fixed_payment"))
+
+
 @operation("planning.income_tax", "planning", required=("gross_income", "schedule"),
            optional=("pre_tax_contributions", "itemised_deductions", "credits", "target_net"),
            description="Progressive income tax, take-home pay and gross-up")
@@ -28478,6 +29139,14 @@ def _op_fi(p: Mapping[str, Any]) -> Any:
 def _op_rosca(p: Mapping[str, Any]) -> Any:
     return rosca_schedule([str(m) for m in _p_list(p, "members")], _p_float(p, "contribution"), order=p.get("order"),
                           frequency_per_year=_p_int(p, "frequency_per_year", 12, 1, 52), member_rate=p.get("member_rate"))
+
+
+@operation("planning.equity_compensation", "planning", required=("grants", "share_price"), optional=("as_of", "volatility"),
+           description="Vesting and value of RSUs, options and ESPP holdings")
+def _op_equity_comp(p: Mapping[str, Any]) -> Any:
+    grants = [EquityGrant(**g) for g in _p_list(p, "grants")]
+    return equity_compensation_value(grants, _p_float(p, "share_price"), as_of=p.get("as_of"),
+                                     volatility=_p_float(p, "volatility", 0.4))
 
 
 @operation("planning.pension_lump_sum", "planning", required=("lump_sum", "annual_annuity", "age"), optional=("cola", "discount_rate"),
@@ -28630,6 +29299,41 @@ def _op_abc(p: Mapping[str, Any]) -> Any:
     return res
 
 
+@operation("corporate.store_economics", "corporate",
+           required=("build_out_cost", "opening_costs", "annual_sales", "gross_margin", "occupancy_cost", "labour_cost",
+                     "other_operating_costs"),
+           optional=("royalty_rate", "marketing_fund_rate", "discount_rate"),
+           description="Four-wall economics, payback and NPV of a new store or franchise unit")
+def _op_store(p: Mapping[str, Any]) -> Any:
+    keys = ("build_out_cost", "opening_costs", "annual_sales", "gross_margin", "occupancy_cost", "labour_cost", "other_operating_costs")
+    kwargs = {k: _p_float(p, k) for k in keys}
+    return store_unit_economics(**kwargs, royalty_rate=_p_float(p, "royalty_rate", 0.0),
+                                marketing_fund_rate=_p_float(p, "marketing_fund_rate", 0.0), discount_rate=_p_float(p, "discount_rate", 0.12))
+
+
+@operation("corporate.project_risk", "corporate", permission=Permission.RUN_SIMULATIONS, required=("tasks",),
+           optional=("deadline", "simulations", "correlation"), heavy=True,
+           description="Monte Carlo schedule and cost risk for a task network")
+def _op_project(p: Mapping[str, Any]) -> Any:
+    return project_schedule_monte_carlo(_p_list(p, "tasks"), n=_p_int(p, "simulations", 10_000, 500, 100_000),
+                                        deadline=p.get("deadline"), correlation=_p_float(p, "correlation", 0.0))
+
+
+@operation("corporate.earned_value", "corporate", required=("budget_at_completion", "planned_value", "earned_value", "actual_cost"),
+           optional=("elapsed_periods", "planned_duration"), description="Earned value management indices and forecasts")
+def _op_evm(p: Mapping[str, Any]) -> Any:
+    return earned_value_metrics(budget_at_completion=_p_float(p, "budget_at_completion"), planned_value=_p_float(p, "planned_value"),
+                                earned_value=_p_float(p, "earned_value"), actual_cost=_p_float(p, "actual_cost"),
+                                elapsed_periods=p.get("elapsed_periods"), planned_duration=p.get("planned_duration"))
+
+
+@operation("corporate.covenant_forecast", "corporate", required=("projections", "covenants"), optional=("ebitda_volatility",),
+           description="Probability of breaching leverage and coverage covenants")
+def _op_covenants(p: Mapping[str, Any]) -> Any:
+    covenants = {k: (str(v[0]), float(v[1])) for k, v in _p_mapping(p, "covenants").items()}
+    return covenant_compliance_forecast(_p_list(p, "projections"), covenants, ebitda_volatility=_p_float(p, "ebitda_volatility", 0.15))
+
+
 @operation("corporate.factoring", "corporate", required=("invoice_amount", "advance_rate", "discount_fee_rate", "days_outstanding"),
            optional=("service_fee_rate", "recourse"), description="Cash advanced and effective cost of factoring an invoice")
 def _op_factoring(p: Mapping[str, Any]) -> Any:
@@ -28716,7 +29420,7 @@ def _op_list(p: Mapping[str, Any]) -> Any:
 
 
 # =============================================================================
-# SECTION 212. PLATFORM FACADE
+# SECTION 219. PLATFORM FACADE
 # =============================================================================
 
 
