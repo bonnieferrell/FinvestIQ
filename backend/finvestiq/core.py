@@ -17916,7 +17916,6 @@ def apply_trades(portfolio: Portfolio, trades: Sequence[ProposedTrade]) -> Portf
             h.quantity += t.quantity
             h.price = t.price
         except NotFoundError:
-            require(t.quantity > 0 or True, "short sale of a new position")
             clone.holdings.append(Holding(t.symbol, t.quantity, t.price, t.asset_class, t.sector, t.country, t.currency,
                                           cost_basis=t.price))
         clone.cash -= t.quantity * t.price
@@ -18045,3 +18044,285 @@ def admin_dashboard(audit: AuditTrail, users: Sequence[Mapping[str, Any]], jobs:
     return {"users": {"total": len(users), "active": active, "by_role": dict(by_role)},
             "audit": audit.summary(), "audit_chain": audit.verify(),
             "jobs": {"total": len(job_list), "by_status": dict(Counter(j["status"] for j in job_list))}}
+
+
+# =============================================================================
+# SECTION 101. ENTERPRISE DOMAIN SERVICES
+# =============================================================================
+
+
+def slugify(text: str, max_length: int = 60) -> str:
+    """URL-safe slug for organisation and report names."""
+    s = re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")
+    return s[:max_length] or "item"
+
+
+def validate_email(email: str) -> str:
+    """Normalise and validate an email address (pragmatic RFC 5322 subset)."""
+    e = (email or "").strip().lower()
+    require(len(e) <= 254 and re.fullmatch(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}", e) is not None,
+            "invalid email address")
+    return e
+
+
+@dataclass
+class OrganizationRecord(ResultBase):
+    organization_id: str
+    name: str
+    slug: str
+    plan: str = "professional"
+    seats: int = 25
+    created_at: str = ""
+    settings: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class UserRecord(ResultBase):
+    user_id: str
+    email: str
+    full_name: str
+    organization_id: Optional[str]
+    role: Role
+    is_active: bool = True
+    title: str = ""
+    preferences: dict[str, Any] = field(default_factory=dict)
+    created_at: str = ""
+
+    def principal(self) -> Principal:
+        return Principal(self.user_id, self.organization_id, [self.role], is_active=self.is_active)
+
+
+@dataclass
+class SavedAnalysis(ResultBase):
+    analysis_id: str
+    owner_id: str
+    organization_id: Optional[str]
+    kind: str
+    title: str
+    parameters: dict[str, Any]
+    result: Any
+    tags: list[str]
+    shared: bool
+    created_at: str
+    version: int = 1
+
+
+ANALYSIS_KINDS = frozenset({"ratios", "dcf", "ddm", "comparables", "monte_carlo", "optimization", "frontier", "var",
+                            "stress_test", "backtest", "garch", "arima", "regression", "technical", "research_report",
+                            "query", "lbo", "screen", "custom"})
+
+PLAN_LIMITS: dict[str, dict[str, int]] = {
+    "starter": {"seats": 5, "portfolios": 10, "saved_analyses": 200, "simulation_paths": 20_000},
+    "professional": {"seats": 25, "portfolios": 100, "saved_analyses": 5_000, "simulation_paths": 100_000},
+    "enterprise": {"seats": 10_000, "portfolios": 100_000, "saved_analyses": 1_000_000, "simulation_paths": 1_000_000},
+}
+
+
+class EnterpriseDirectory:
+    """In-memory organisation, user and saved-analysis service.
+
+    The HTTP layer persists the same entities with SQLAlchemy; this service
+    holds the business rules (seat limits, role assignment, sharing) so they
+    can be tested and reused without a database.
+    """
+
+    def __init__(self, audit: Optional[AuditTrail] = None) -> None:
+        self.organizations: dict[str, OrganizationRecord] = {}
+        self.users: dict[str, UserRecord] = {}
+        self.analyses: dict[str, SavedAnalysis] = {}
+        self.audit = audit or AuditTrail()
+
+    @staticmethod
+    def _now() -> str:
+        return _dt.datetime.now(_dt.timezone.utc).isoformat()
+
+    def create_organization(self, name: str, plan: str = "professional", actor: Optional[Principal] = None) -> OrganizationRecord:
+        require(2 <= len(name.strip()) <= 120, "organization name must be 2-120 characters")
+        require(plan in PLAN_LIMITS, f"unknown plan '{plan}'", allowed=sorted(PLAN_LIMITS))
+        slug = slugify(name)
+        require(all(o.slug != slug for o in self.organizations.values()), "an organization with this name exists")
+        org = OrganizationRecord(str(uuid.uuid4()), name.strip(), slug, plan, PLAN_LIMITS[plan]["seats"], self._now())
+        self.organizations[org.organization_id] = org
+        self.audit.record("organization.create", "organization", actor_id=actor.user_id if actor else None,
+                          organization_id=org.organization_id, resource_id=org.organization_id)
+        return org
+
+    def seats_used(self, organization_id: str) -> int:
+        return sum(1 for u in self.users.values() if u.organization_id == organization_id and u.is_active)
+
+    def create_user(self, email: str, full_name: str, organization_id: Optional[str], role: Union[Role, str] = Role.ANALYST,
+                    actor: Optional[Principal] = None) -> UserRecord:
+        e = validate_email(email)
+        require(all(u.email != e for u in self.users.values()), "email is already registered")
+        require(1 <= len(full_name.strip()) <= 120, "full name must be 1-120 characters")
+        r = Role(role)
+        if organization_id is not None:
+            org = self.organizations.get(organization_id)
+            if org is None:
+                raise NotFoundError("organization not found")
+            require(self.seats_used(organization_id) < org.seats, "organization has no free seats")
+        if actor is not None:
+            authorize(actor, Permission.MANAGE_USERS, resource_org_id=organization_id)
+            if not can_assign_role(actor, r):
+                raise PermissionDenied(f"cannot assign role '{r.value}'")
+        user = UserRecord(str(uuid.uuid4()), e, full_name.strip(), organization_id, r, created_at=self._now())
+        self.users[user.user_id] = user
+        self.audit.record("user.create", "user", actor_id=actor.user_id if actor else None,
+                          organization_id=organization_id, resource_id=user.user_id, details={"role": r.value})
+        return user
+
+    def change_role(self, actor: Principal, user_id: str, role: Union[Role, str]) -> UserRecord:
+        user = self.get_user(user_id)
+        authorize(actor, Permission.MANAGE_USERS, resource_org_id=user.organization_id)
+        r = Role(role)
+        if not can_assign_role(actor, r) or (ROLE_HIERARCHY[user.role] >= ROLE_HIERARCHY[actor.highest_role]
+                                             and Role.SUPER_ADMIN not in actor.roles):
+            self.audit.record("user.role_change", "user", actor_id=actor.user_id, resource_id=user_id, outcome="denied")
+            raise PermissionDenied("insufficient privileges to change this role")
+        old = user.role
+        user.role = r
+        self.audit.record("user.role_change", "user", actor_id=actor.user_id, organization_id=user.organization_id,
+                          resource_id=user_id, details={"from": old.value, "to": r.value})
+        return user
+
+    def deactivate_user(self, actor: Principal, user_id: str) -> UserRecord:
+        user = self.get_user(user_id)
+        authorize(actor, Permission.MANAGE_USERS, resource_org_id=user.organization_id)
+        require(user.user_id != actor.user_id, "you cannot deactivate yourself")
+        user.is_active = False
+        self.audit.record("user.deactivate", "user", actor_id=actor.user_id, resource_id=user_id)
+        return user
+
+    def get_user(self, user_id: str) -> UserRecord:
+        if user_id not in self.users:
+            raise NotFoundError("user not found")
+        return self.users[user_id]
+
+    def update_profile(self, actor: Principal, user_id: str, **fields: Any) -> UserRecord:
+        user = self.get_user(user_id)
+        if actor.user_id != user_id:
+            authorize(actor, Permission.MANAGE_USERS, resource_org_id=user.organization_id)
+        allowed = {"full_name", "title", "preferences"}
+        unknown = set(fields) - allowed
+        require(not unknown, "only full_name, title and preferences can be updated", fields=sorted(unknown))
+        for k, v in fields.items():
+            setattr(user, k, v)
+        self.audit.record("user.update_profile", "user", actor_id=actor.user_id, resource_id=user_id,
+                          details={"fields": sorted(fields)})
+        return user
+
+    def save_analysis(self, actor: Principal, kind: str, title: str, parameters: Mapping[str, Any], result: Any,
+                      *, tags: Sequence[str] = (), shared: bool = False) -> SavedAnalysis:
+        authorize(actor, Permission.SAVE_ANALYSES)
+        require(kind in ANALYSIS_KINDS, f"unknown analysis kind '{kind}'", allowed=sorted(ANALYSIS_KINDS))
+        require(1 <= len(title.strip()) <= 200, "title must be 1-200 characters")
+        org = self.organizations.get(actor.organization_id or "")
+        limit = PLAN_LIMITS[org.plan]["saved_analyses"] if org else PLAN_LIMITS["starter"]["saved_analyses"]
+        owned = sum(1 for a in self.analyses.values() if a.owner_id == actor.user_id)
+        require(owned < limit, "saved analysis limit reached for your plan")
+        item = SavedAnalysis(str(uuid.uuid4()), actor.user_id, actor.organization_id, kind, title.strip(),
+                             dict(parameters), to_jsonable(result), [t.lower()[:30] for t in tags][:10], shared, self._now())
+        self.analyses[item.analysis_id] = item
+        self.audit.record("analysis.save", "analysis", actor_id=actor.user_id, organization_id=actor.organization_id,
+                          resource_id=item.analysis_id, details={"kind": kind})
+        return item
+
+    def visible_analyses(self, actor: Principal, *, kind: Optional[str] = None, tag: Optional[str] = None) -> list[SavedAnalysis]:
+        out = []
+        for a in self.analyses.values():
+            mine = a.owner_id == actor.user_id
+            shared = a.shared and a.organization_id == actor.organization_id
+            if not (mine or shared):
+                continue
+            if kind and a.kind != kind:
+                continue
+            if tag and tag.lower() not in a.tags:
+                continue
+            out.append(a)
+        return sorted(out, key=lambda a: a.created_at, reverse=True)
+
+    def delete_analysis(self, actor: Principal, analysis_id: str) -> None:
+        item = self.analyses.get(analysis_id)
+        if item is None:
+            raise NotFoundError("analysis not found")
+        if item.owner_id != actor.user_id:
+            authorize(actor, Permission.MANAGE_ORGANIZATION, resource_org_id=item.organization_id)
+        del self.analyses[analysis_id]
+        self.audit.record("analysis.delete", "analysis", actor_id=actor.user_id, resource_id=analysis_id)
+
+    def organization_report(self, organization_id: str) -> dict[str, Any]:
+        org = self.organizations.get(organization_id)
+        if org is None:
+            raise NotFoundError("organization not found")
+        members = [u for u in self.users.values() if u.organization_id == organization_id]
+        analyses = [a for a in self.analyses.values() if a.organization_id == organization_id]
+        return {"organization": org.to_dict(), "seats_used": self.seats_used(organization_id), "seats": org.seats,
+                "members_by_role": dict(Counter(u.role.value for u in members)),
+                "analyses_by_kind": dict(Counter(a.kind for a in analyses)), "analyses": len(analyses)}
+
+
+# =============================================================================
+# SECTION 102. REFERENCE VALIDATION HARNESS
+# =============================================================================
+
+
+@dataclass
+class ReferenceCheck(ResultBase):
+    name: str
+    computed: float
+    expected: float
+    tolerance: float
+    passed: bool
+    source: str
+
+
+def _check(name: str, computed: float, expected: float, tol: float, source: str) -> ReferenceCheck:
+    return ReferenceCheck(name, float(computed), float(expected), tol,
+                          bool(math.isfinite(computed) and abs(computed - expected) <= tol), source)
+
+
+def run_reference_checks() -> dict[str, Any]:
+    """Validate core algorithms against independently known textbook results.
+
+    Each expected value is a closed-form or published reference figure, so a
+    failure signals a regression in the engine.  Exposed through the health
+    API so deployments can prove numerical correctness at start-up.
+    """
+    checks = [
+        _check("Black-Scholes call (S=K=100, T=1, r=5%, vol=20%)", black_scholes_price(100, 100, 1, 0.05, 0.2),
+               10.450583572185565, 1e-9, "Hull, Options Futures and Other Derivatives"),
+        _check("Black-Scholes put via parity", black_scholes_price(100, 100, 1, 0.05, 0.2, OptionType.PUT),
+               10.450583572185565 - 100 + 100 * math.exp(-0.05), 1e-9, "put-call parity"),
+        _check("Bond price 5% coupon, 6% YTM, 10y semiannual", bond_price(1000, 0.05, 0.06, 10, 2), 925.6126, 1e-3,
+               "closed-form annuity plus principal"),
+        _check("Annuity payment 200k, 0.5%/month, 360 months", annuity_payment(200_000, 0.005, 360), 1199.1010503, 1e-6,
+               "standard mortgage formula"),
+        _check("IRR of [-1000, 300, 400, 500]", irr([-1000, 300, 400, 500]), 0.0889633947, 1e-8, "polynomial root"),
+        _check("NPV at 10% of [-1000, 300, 400, 500]", npv(0.10, [-1000, 300, 400, 500]), -21.036814425244, 1e-8,
+               "direct discounting"),
+        _check("Gordon growth D0=2, r=10%, g=5%", gordon_growth_value(2, 0.10, 0.05), 42.0, 1e-12, "D0(1+g)/(r-g)"),
+        _check("H-model D0=2, r=10%, gS=15%, gL=5%, H=2.5", h_model_value(2, 0.10, 0.15, 0.05, 2.5), 52.0, 1e-12,
+               "Fuller-Hsia"),
+        _check("Normal 99% one-day VaR, sigma=1%", parametric_var(mean=0, std=0.01, confidence=0.99).var,
+               0.0232634787, 1e-9, "z(0.99) x sigma"),
+        _check("Normal 99% expected shortfall, sigma=1%", parametric_var(mean=0, std=0.01, confidence=0.99).expected_shortfall,
+               0.0266521422, 1e-9, "phi(z)/alpha x sigma"),
+        _check("CAGR 100 to 121 over 2 years", cagr(100, 121, 2), 0.10, 1e-12, "geometric growth"),
+        _check("Merton asset value (E=3, vol=80%, D=10, r=5%)",
+               merton_distance_to_default(3, 0.8, 10, 0.05)["asset_value"], 12.40, 0.01, "Hull example 24.3"),
+        _check("Macaulay duration 5% coupon, 6% YTM, 10y", macaulay_duration(1000, 0.05, 0.06, 10, 2), 7.895, 1e-3,
+               "weighted average time of cash flows"),
+        _check("Treasury stock method diluted shares", treasury_stock_method(100, 50, [(10, 30), (5, 60)])["diluted_shares"],
+               104.0, 1e-12, "10 options at 30 with price 50 -> 4 net new shares"),
+        _check("Progressive tax on 100k", progressive_tax(100_000, [(11_000, 0.10), (44_725, 0.12), (95_375, 0.22),
+                                                                    (float("inf"), 0.24)])["tax"], 17_400.0, 1e-6,
+               "bracket arithmetic"),
+    ]
+    gmv = global_minimum_variance_closed_form(np.array([[0.04, 0.0], [0.0, 0.01]]))
+    checks.append(_check("GMV weight of the low-variance asset (independent assets)", gmv[1], 0.8, 1e-12,
+                         "inverse-variance weights for uncorrelated assets"))
+    rp = risk_parity_portfolio(np.array([[0.04, 0.0], [0.0, 0.01]]))
+    checks.append(_check("Risk parity weight (uncorrelated 20%/10% vol assets)", rp.weights["asset_2"], 2 / 3, 1e-6,
+                         "inverse-volatility for uncorrelated assets"))
+    passed = sum(c.passed for c in checks)
+    return {"passed": passed, "total": len(checks), "all_passed": passed == len(checks), "checks": checks}
