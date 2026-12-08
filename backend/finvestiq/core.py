@@ -9459,3 +9459,251 @@ def rolling_var(returns: ArrayLike, window: int = 250, confidence: float = DEFAU
         else:
             raise ValidationError(f"unknown rolling VaR method '{method}'")
     return out
+
+
+# =============================================================================
+# SECTION 44. VAR BACKTESTING
+# =============================================================================
+
+
+def var_exceptions(returns: ArrayLike, var_forecasts: ArrayLike) -> np.ndarray:
+    """Boolean array of days where the loss exceeded the VaR forecast."""
+    r = as_array(returns, "returns", allow_nan=False)
+    v = np.asarray(var_forecasts, dtype=float)
+    require(len(r) == len(v), "returns and VaR forecasts must align")
+    valid = np.isfinite(v)
+    out = np.zeros(len(r), dtype=bool)
+    out[valid] = -r[valid] > v[valid]
+    return out
+
+
+def kupiec_pof_test(exceptions: ArrayLike, confidence: float, alpha: float = 0.05) -> TestResult:
+    """Kupiec proportion-of-failures likelihood ratio test."""
+    x = np.asarray(exceptions, dtype=bool)
+    n = len(x)
+    k = int(x.sum())
+    p = 1 - confidence
+    require(n > 0, "no observations")
+    phat = k / n
+    if k == 0:
+        lr = -2 * n * math.log(1 - p)
+    elif k == n:
+        lr = -2 * n * math.log(p)
+    else:
+        lr = -2 * ((n - k) * math.log(1 - p) + k * math.log(p) - (n - k) * math.log(1 - phat) - k * math.log(phat))
+    pval = float(sstats.chi2.sf(lr, 1))
+    return _decide("Kupiec POF", lr, pval, alpha, "the exception rate equals 1 - confidence",
+                   "the model mis-estimates risk (wrong exception frequency)",
+                   "the exception frequency is consistent with the model",
+                   exceptions=k, observations=n, expected=n * p, exception_rate=phat)
+
+
+def christoffersen_independence_test(exceptions: ArrayLike, alpha: float = 0.05) -> TestResult:
+    """Christoffersen test that exceptions do not cluster."""
+    x = np.asarray(exceptions, dtype=int)
+    require(len(x) > 2, "need at least three observations")
+    prev, curr = x[:-1], x[1:]
+    n00 = int(np.sum((prev == 0) & (curr == 0)))
+    n01 = int(np.sum((prev == 0) & (curr == 1)))
+    n10 = int(np.sum((prev == 1) & (curr == 0)))
+    n11 = int(np.sum((prev == 1) & (curr == 1)))
+    pi0 = n01 / (n00 + n01) if (n00 + n01) else 0.0
+    pi1 = n11 / (n10 + n11) if (n10 + n11) else 0.0
+    pi = (n01 + n11) / (n00 + n01 + n10 + n11)
+
+    def ll(p: float, a: int, b: int) -> float:
+        out = 0.0
+        if a:
+            out += a * math.log(1 - p) if p < 1 else -1e9
+        if b:
+            out += b * math.log(p) if p > 0 else -1e9
+        return out
+
+    lr = -2 * (ll(pi, n00 + n10, n01 + n11) - ll(pi0, n00, n01) - ll(pi1, n10, n11))
+    lr = max(lr, 0.0)
+    pval = float(sstats.chi2.sf(lr, 1))
+    return _decide("Christoffersen independence", lr, pval, alpha, "exceptions are independent",
+                   "exceptions cluster in time", "no evidence of exception clustering",
+                   transitions={"n00": n00, "n01": n01, "n10": n10, "n11": n11})
+
+
+def christoffersen_conditional_coverage(exceptions: ArrayLike, confidence: float, alpha: float = 0.05) -> TestResult:
+    """Joint test of correct coverage and independence (LR_cc = LR_pof + LR_ind)."""
+    pof = kupiec_pof_test(exceptions, confidence, alpha)
+    ind = christoffersen_independence_test(exceptions, alpha)
+    lr = pof.statistic + ind.statistic
+    pval = float(sstats.chi2.sf(lr, 2))
+    return _decide("Christoffersen conditional coverage", lr, pval, alpha,
+                   "correct coverage with independent exceptions", "the VaR model is rejected",
+                   "the VaR model passes conditional coverage")
+
+
+def basel_traffic_light(exceptions: int, observations: int = 250, confidence: float = 0.99) -> dict[str, Any]:
+    """Basel II traffic light zone and capital multiplier plus factor."""
+    p = 1 - confidence
+    cumulative = float(sstats.binom.cdf(exceptions, observations, p))
+    if cumulative < 0.95:
+        zone, plus = "green", 0.0
+    elif cumulative < 0.9999:
+        zone = "yellow"
+        plus_table = {5: 0.40, 6: 0.50, 7: 0.65, 8: 0.75, 9: 0.85}
+        plus = plus_table.get(exceptions, 0.85 if exceptions > 9 else 0.40)
+    else:
+        zone, plus = "red", 1.0
+    return {"zone": zone, "exceptions": exceptions, "cumulative_probability": cumulative,
+            "plus_factor": plus, "capital_multiplier": 3.0 + plus}
+
+
+def expected_shortfall_backtest(returns: ArrayLike, var_forecasts: ArrayLike, es_forecasts: ArrayLike) -> dict[str, float]:
+    """Acerbi-Szekely Z2 style test statistic for ES forecasts."""
+    r = as_array(returns, "returns")
+    v = np.asarray(var_forecasts, dtype=float)
+    e = np.asarray(es_forecasts, dtype=float)
+    require(len(r) == len(v) == len(e), "inputs must align")
+    valid = np.isfinite(v) & np.isfinite(e) & (e > 0)
+    r, v, e = r[valid], v[valid], e[valid]
+    exc = -r > v
+    n = len(r)
+    require(n > 0, "no valid forecasts")
+    alpha = float(exc.mean()) if exc.any() else 1e-9
+    z1 = float(np.sum(exc * (-r) / e) / max(exc.sum(), 1) - 1) if exc.any() else 0.0
+    return {"z1": z1, "exceptions": int(exc.sum()), "observations": n,
+            "average_loss_beyond_var": float(-r[exc].mean()) if exc.any() else 0.0,
+            "average_es_forecast": float(e[exc].mean()) if exc.any() else float(e.mean()),
+            "observed_alpha": alpha}
+
+
+def backtest_var_model(returns: ArrayLike, *, window: int = 250, confidence: float = 0.99,
+                       method: str = "historical") -> dict[str, Any]:
+    """Generate rolling VaR forecasts and run the standard backtest battery."""
+    r = as_array(returns, "returns", min_length=window + 50)
+    forecasts = rolling_var(r, window, confidence, method)
+    exc = var_exceptions(r, forecasts)[window:]
+    test_returns = r[window:]
+    return {
+        "method": method,
+        "confidence": confidence,
+        "kupiec": kupiec_pof_test(exc, confidence),
+        "independence": christoffersen_independence_test(exc),
+        "conditional_coverage": christoffersen_conditional_coverage(exc, confidence),
+        "traffic_light": basel_traffic_light(int(exc[-250:].sum()), min(250, len(exc)), confidence),
+        "exception_dates_index": (np.where(exc)[0] + window).tolist(),
+        "average_var": float(np.nanmean(forecasts[window:])),
+        "realized_volatility": float(test_returns.std(ddof=1)),
+    }
+
+
+# =============================================================================
+# SECTION 45. DRAWDOWN ANALYTICS
+# =============================================================================
+
+
+@dataclass
+class DrawdownEpisode(ResultBase):
+    peak_index: int
+    trough_index: int
+    recovery_index: Optional[int]
+    depth: float
+    length_to_trough: int
+    recovery_length: Optional[int]
+    total_length: Optional[int]
+
+
+def drawdown_series(returns: ArrayLike) -> np.ndarray:
+    """Percentage drawdown from the running peak (0 at highs, negative otherwise)."""
+    wealth = wealth_index(returns)
+    return wealth / np.maximum.accumulate(wealth) - 1.0
+
+
+def max_drawdown(returns: ArrayLike) -> dict[str, Any]:
+    """Maximum drawdown with peak, trough and recovery indices (wealth index positions)."""
+    wealth = wealth_index(returns)
+    peaks = np.maximum.accumulate(wealth)
+    dd = wealth / peaks - 1
+    trough = int(np.argmin(dd))
+    peak = int(np.argmax(wealth[: trough + 1]))
+    recovery = None
+    for i in range(trough, len(wealth)):
+        if wealth[i] >= wealth[peak]:
+            recovery = i
+            break
+    return {"max_drawdown": float(dd[trough]), "peak_index": peak, "trough_index": trough,
+            "recovery_index": recovery, "duration_to_trough": trough - peak,
+            "recovery_duration": None if recovery is None else recovery - trough}
+
+
+def drawdown_episodes(returns: ArrayLike, min_depth: float = 0.0) -> list[DrawdownEpisode]:
+    """Every distinct drawdown episode deeper than ``min_depth`` (sorted by depth)."""
+    wealth = wealth_index(returns)
+    episodes: list[DrawdownEpisode] = []
+    peak_idx = 0
+    in_dd = False
+    trough_idx = 0
+    for i in range(1, len(wealth)):
+        if wealth[i] >= wealth[peak_idx]:
+            if in_dd:
+                depth = wealth[trough_idx] / wealth[peak_idx] - 1
+                if depth <= -min_depth:
+                    episodes.append(DrawdownEpisode(peak_idx, trough_idx, i, float(depth), trough_idx - peak_idx,
+                                                    i - trough_idx, i - peak_idx))
+                in_dd = False
+            peak_idx = i
+        else:
+            if not in_dd:
+                in_dd = True
+                trough_idx = i
+            elif wealth[i] < wealth[trough_idx]:
+                trough_idx = i
+    if in_dd:
+        depth = wealth[trough_idx] / wealth[peak_idx] - 1
+        if depth <= -min_depth:
+            episodes.append(DrawdownEpisode(peak_idx, trough_idx, None, float(depth), trough_idx - peak_idx,
+                                            None, None))
+    return sorted(episodes, key=lambda e: e.depth)
+
+
+def drawdown_statistics(returns: ArrayLike, periods: Union[int, str] = "daily") -> dict[str, Any]:
+    """Summary of drawdown behaviour including pain index and conditional drawdown."""
+    dd = drawdown_series(returns)
+    episodes = drawdown_episodes(returns)
+    depths = np.array([e.depth for e in episodes]) if episodes else np.array([0.0])
+    lengths = [e.total_length for e in episodes if e.total_length is not None]
+    mdd = max_drawdown(returns)
+    worst5 = np.sort(depths)[: max(1, int(math.ceil(len(depths) * 0.05)))]
+    ann = annualized_return(returns, periods)
+    return {
+        "max_drawdown": mdd["max_drawdown"],
+        "current_drawdown": float(dd[-1]),
+        "average_drawdown": float(depths.mean()),
+        "pain_index": float(-dd.mean()),
+        "pain_ratio": safe_divide(ann, float(-dd.mean())),
+        "conditional_drawdown_5pct": float(worst5.mean()),
+        "episodes": len(episodes),
+        "average_recovery_periods": float(np.mean(lengths)) if lengths else None,
+        "longest_drawdown_periods": int(max(lengths)) if lengths else None,
+        "time_underwater_pct": float((dd < 0).mean()),
+        "sterling_ratio": safe_divide(ann, abs(float(depths.mean())) + 0.10),
+        "burke_ratio": safe_divide(ann, float(math.sqrt(np.sum(depths**2)))),
+    }
+
+
+def drawdown_at_risk(returns: ArrayLike, confidence: float = 0.95, horizon: int = 252, simulations: int = 2_000,
+                     block_size: int = 10, seed: Optional[int] = None) -> dict[str, float]:
+    """Distribution of maximum drawdown over a horizon via block bootstrap."""
+    paths = bootstrap_paths(returns, horizon, simulations, block_size=block_size, seed=seed)
+    wealth = np.cumprod(1 + paths, axis=1)
+    wealth = np.concatenate([np.ones((simulations, 1)), wealth], axis=1)
+    mdd = (wealth / np.maximum.accumulate(wealth, axis=1) - 1).min(axis=1)
+    return {"median_max_drawdown": float(np.median(mdd)),
+            "drawdown_at_risk": float(np.quantile(mdd, 1 - confidence)),
+            "expected_worst_drawdown": float(mdd[mdd <= np.quantile(mdd, 1 - confidence)].mean())}
+
+
+def recovery_time_estimate(drawdown: float, expected_return: float, periods: Union[int, str] = "daily") -> float:
+    """Periods needed to recover a drawdown at a constant annual expected return."""
+    require(-1 < drawdown <= 0, "drawdown must lie in (-100%, 0]")
+    if drawdown == 0:
+        return 0.0
+    require(expected_return > 0, "expected return must be positive to recover")
+    per = deannualize_return(expected_return, periods_per_year(periods))
+    return math.log(1 / (1 + drawdown)) / math.log1p(per)
