@@ -9137,3 +9137,109 @@ def currency_attribution(local_returns: Mapping[str, float], fx_returns: Mapping
     cross = sum(weights[k] * local_returns[k] * fx_returns.get(k, 0.0) for k in weights)
     return {"local_market_effect": market, "currency_effect": currency, "cross_effect": cross,
             "total_base_return": market + currency + cross}
+
+
+# =============================================================================
+# SECTION 42. BENCHMARK COMPARISON
+# =============================================================================
+
+
+def capture_ratios(returns: ArrayLike, benchmark_returns: ArrayLike) -> dict[str, float]:
+    """Up-market and down-market capture ratios (geometric)."""
+    r = as_array(returns, "returns", min_length=5)
+    b = as_array(benchmark_returns, "benchmark_returns", min_length=5)
+    ensure_same_length(r, b, names=["returns", "benchmark"])
+    up, down = b > 0, b < 0
+
+    def geo(x: np.ndarray) -> float:
+        return float(np.prod(1 + x) ** (1 / len(x)) - 1) if len(x) else float("nan")
+
+    up_cap = safe_divide(geo(r[up]), geo(b[up]))
+    down_cap = safe_divide(geo(r[down]), geo(b[down]))
+    return {"up_capture": up_cap, "down_capture": down_cap, "capture_ratio": safe_divide(up_cap, down_cap),
+            "up_periods": int(up.sum()), "down_periods": int(down.sum())}
+
+
+def batting_average(returns: ArrayLike, benchmark_returns: ArrayLike) -> float:
+    """Share of periods the portfolio beat the benchmark."""
+    r = as_array(returns, "returns")
+    b = as_array(benchmark_returns, "benchmark_returns")
+    ensure_same_length(r, b, names=["returns", "benchmark"])
+    return float((r > b).mean())
+
+
+def active_share(portfolio_weights: Mapping[str, float], benchmark_weights: Mapping[str, float]) -> float:
+    """Cremers-Petajisto active share: 0.5 * sum |w_p - w_b|."""
+    keys = set(portfolio_weights) | set(benchmark_weights)
+    return 0.5 * float(sum(abs(portfolio_weights.get(k, 0.0) - benchmark_weights.get(k, 0.0)) for k in keys))
+
+
+def classify_active_management(active_share_value: float, tracking_error_value: float) -> str:
+    """Cremers-Petajisto classification of active management style."""
+    if active_share_value >= 0.8:
+        return "concentrated stock picker" if tracking_error_value >= 0.08 else "diversified stock picker"
+    if active_share_value < 0.6:
+        return "closet indexer" if tracking_error_value < 0.04 else "factor bets"
+    return "moderately active"
+
+
+def relative_performance_series(returns: ArrayLike, benchmark_returns: ArrayLike) -> dict[str, list[float]]:
+    """Cumulative relative wealth and rolling 12-period active return."""
+    r = as_array(returns, "returns")
+    b = as_array(benchmark_returns, "benchmark_returns")
+    ensure_same_length(r, b, names=["returns", "benchmark"])
+    rel = np.cumprod(1 + r) / np.cumprod(1 + b)
+    rolling = pd.Series(r - b).rolling(min(12, len(r))).sum().to_numpy()
+    return {"relative_wealth": rel.tolist(), "rolling_active": rolling.tolist()}
+
+
+def benchmark_comparison(returns: ArrayLike, benchmark_returns: ArrayLike, *, risk_free: float = 0.0,
+                         periods: Union[int, str] = "daily", portfolio_weights: Optional[Mapping[str, float]] = None,
+                         benchmark_weights: Optional[Mapping[str, float]] = None) -> dict[str, Any]:
+    """Side-by-side comparison of a portfolio and its benchmark."""
+    r = as_array(returns, "returns", min_length=20)
+    b = as_array(benchmark_returns, "benchmark_returns", min_length=20)
+    port = performance_report(r, benchmark_returns=b, risk_free=risk_free, periods=periods)
+    bench = performance_report(b, risk_free=risk_free, periods=periods)
+    out: dict[str, Any] = {
+        "portfolio": port,
+        "benchmark": bench,
+        "excess_annual_return": port.annual_return - bench.annual_return,
+        "capture": capture_ratios(r, b),
+        "batting_average": batting_average(r, b),
+        "correlation": float(np.corrcoef(r, b)[0, 1]),
+    }
+    if portfolio_weights is not None and benchmark_weights is not None:
+        a_s = active_share(portfolio_weights, benchmark_weights)
+        out["active_share"] = a_s
+        out["management_style"] = classify_active_management(a_s, port.tracking_error or 0.0)
+    return out
+
+
+def peer_percentile(value: float, peer_values: ArrayLike, higher_is_better: bool = True) -> float:
+    """Percentile rank (0-100, 100 = best) of a value within a peer group."""
+    peers = as_array(peer_values, "peer_values")
+    share = float((peers < value).mean() + 0.5 * (peers == value).mean())
+    return 100 * (share if higher_is_better else 1 - share)
+
+
+def custom_benchmark_returns(component_returns: pd.DataFrame, weights: Mapping[str, float],
+                             *, rebalance: str = "monthly") -> pd.Series:
+    """Blended benchmark returns rebalanced daily or at month ends."""
+    w = pd.Series(weights, dtype=float)
+    require(abs(w.sum() - 1) < 1e-6, "benchmark weights must sum to one")
+    rets = component_returns[w.index]
+    if rebalance == "daily":
+        return rets @ w
+    require(isinstance(rets.index, pd.DatetimeIndex), "monthly rebalancing needs a DatetimeIndex")
+    out = []
+    current = w.copy()
+    last_month = None
+    for date, row in rets.iterrows():
+        if last_month is not None and date.month != last_month:
+            current = w.copy()
+        port = float(current @ row)
+        out.append(port)
+        current = current * (1 + row) / (1 + port)
+        last_month = date.month
+    return pd.Series(out, index=rets.index)
