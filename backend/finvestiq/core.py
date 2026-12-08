@@ -16059,3 +16059,340 @@ def camels_style_score(capital_ratio: float, npl_ratio: float, efficiency: float
               "sensitivity": band(abs(rate_sensitivity), [0.02, 0.05, 0.1, 0.15], False)}
     composite = round(float(np.mean(list(scores.values()))))
     return {"components": scores, "composite": composite}
+
+
+# =============================================================================
+# SECTION 82. ESG AND CLIMATE ANALYTICS
+# =============================================================================
+
+
+ESG_PILLAR_WEIGHTS: dict[str, dict[str, float]] = {
+    # sector -> pillar weights (environmental, social, governance)
+    "Energy": {"E": 0.5, "S": 0.25, "G": 0.25},
+    "Utilities": {"E": 0.5, "S": 0.2, "G": 0.3},
+    "Materials": {"E": 0.45, "S": 0.25, "G": 0.3},
+    "Industrials": {"E": 0.35, "S": 0.35, "G": 0.3},
+    "Financials": {"E": 0.15, "S": 0.4, "G": 0.45},
+    "Technology": {"E": 0.2, "S": 0.4, "G": 0.4},
+    "Health Care": {"E": 0.15, "S": 0.5, "G": 0.35},
+    "default": {"E": 0.33, "S": 0.33, "G": 0.34},
+}
+
+
+@dataclass
+class ESGScore(ResultBase):
+    company: str
+    sector: str
+    environmental: float
+    social: float
+    governance: float
+    composite: float
+    rating: str
+    controversy_penalty: float
+    flags: list[str]
+
+
+def esg_score(company: str, sector: str, metrics: Mapping[str, float], *, controversies: int = 0) -> ESGScore:
+    """Rule-based ESG score (0-100) from normalised indicator inputs.
+
+    Expected inputs (0-1 unless noted): renewable_share, emissions_intensity
+    (tCO2e per $m revenue), water_intensity_score, employee_turnover,
+    safety_incident_rate (per 200k hours), board_independence,
+    female_board_share, ceo_pay_ratio (multiple), audit_independence.
+    """
+    flags: list[str] = []
+    em = metrics.get("emissions_intensity")
+    e_parts = [100 * metrics.get("renewable_share", 0.3)]
+    if em is not None:
+        e_parts.append(100 * math.exp(-em / 250))
+        if em > 500:
+            flags.append("high carbon intensity")
+    if "water_intensity_score" in metrics:
+        e_parts.append(100 * metrics["water_intensity_score"])
+    s_parts = [100 * (1 - clamp(metrics.get("employee_turnover", 0.15) / 0.4, 0, 1))]
+    if "safety_incident_rate" in metrics:
+        s_parts.append(100 * math.exp(-metrics["safety_incident_rate"] / 2))
+        if metrics["safety_incident_rate"] > 3:
+            flags.append("elevated workplace incident rate")
+    if "female_board_share" in metrics:
+        s_parts.append(100 * clamp(metrics["female_board_share"] / 0.4, 0, 1))
+    g_parts = [100 * metrics.get("board_independence", 0.6)]
+    if "ceo_pay_ratio" in metrics:
+        g_parts.append(100 * math.exp(-metrics["ceo_pay_ratio"] / 300))
+        if metrics["ceo_pay_ratio"] > 400:
+            flags.append("very high CEO pay ratio")
+    if "audit_independence" in metrics:
+        g_parts.append(100 * metrics["audit_independence"])
+    e, s, g = (float(np.mean(p)) for p in (e_parts, s_parts, g_parts))
+    w = ESG_PILLAR_WEIGHTS.get(sector, ESG_PILLAR_WEIGHTS["default"])
+    penalty = min(controversies * 5.0, 30.0)
+    if controversies:
+        flags.append(f"{controversies} controversy event(s)")
+    composite = clamp(w["E"] * e + w["S"] * s + w["G"] * g - penalty, 0, 100)
+    rating = next(r for cut, r in ((85, "AAA"), (71, "AA"), (57, "A"), (43, "BBB"), (29, "BB"), (14, "B"), (-1, "CCC"))
+                  if composite >= cut)
+    return ESGScore(company, sector, e, s, g, composite, rating, penalty, flags)
+
+
+def portfolio_carbon_metrics(weights: Mapping[str, float], emissions: Mapping[str, float], revenues: Mapping[str, float],
+                             enterprise_values: Mapping[str, float], portfolio_value: float) -> dict[str, float]:
+    """TCFD metrics: weighted average carbon intensity, financed emissions and carbon footprint."""
+    waci = sum(w * safe_divide(emissions[k], revenues[k] / 1e6, 0.0) for k, w in weights.items())
+    financed = sum(w * portfolio_value / enterprise_values[k] * emissions[k] for k, w in weights.items())
+    return {"weighted_average_carbon_intensity": waci, "financed_emissions": financed,
+            "carbon_footprint_per_million": financed / (portfolio_value / 1e6)}
+
+
+def portfolio_esg_profile(weights: Mapping[str, float], scores: Mapping[str, ESGScore]) -> dict[str, Any]:
+    """Weighted ESG pillar scores and coverage of a portfolio."""
+    covered = {k: w for k, w in weights.items() if k in scores}
+    cov_w = sum(covered.values())
+    require(cov_w > 0, "no holdings have ESG scores")
+    agg = {p: sum(w * getattr(scores[k], p) for k, w in covered.items()) / cov_w
+           for p in ("environmental", "social", "governance", "composite")}
+    laggards = sorted(covered, key=lambda k: scores[k].composite)[:5]
+    return {**agg, "coverage": cov_w / sum(weights.values()), "laggards": laggards,
+            "flags": {k: scores[k].flags for k in covered if scores[k].flags}}
+
+
+def esg_tilted_weights(weights: Mapping[str, float], scores: Mapping[str, float], tilt: float = 0.5,
+                       exclude_below: Optional[float] = None) -> dict[str, float]:
+    """Tilt weights towards higher ESG scores (and optionally exclude laggards)."""
+    w = {k: v for k, v in weights.items() if exclude_below is None or scores.get(k, 0) >= exclude_below}
+    require(bool(w), "every holding was excluded")
+    z = zscore(np.array([scores.get(k, np.mean(list(scores.values()))) for k in w])) if len(w) > 1 else np.zeros(len(w))
+    raw = np.array(list(w.values())) * np.exp(tilt * z)
+    raw /= raw.sum()
+    return dict(zip(w, raw.tolist()))
+
+
+def carbon_budget_alignment(current_emissions: float, base_year_emissions: float, years_since_base: int,
+                            annual_reduction_target: float = 0.042) -> dict[str, Any]:
+    """Compare emissions with a linear science-based reduction pathway."""
+    pathway = base_year_emissions * (1 - annual_reduction_target * years_since_base)
+    gap = current_emissions / max(pathway, EPSILON) - 1
+    return {"pathway_emissions": pathway, "gap": gap,
+            "status": "aligned" if gap <= 0 else "within 10%" if gap <= 0.1 else "misaligned"}
+
+
+def carbon_price_impact(emissions: float, ebitda: float, carbon_price: float, pass_through: float = 0.0) -> dict[str, float]:
+    """EBITDA impact of a carbon price with partial cost pass-through."""
+    cost = emissions * carbon_price * (1 - pass_through)
+    return {"carbon_cost": cost, "ebitda_after": ebitda - cost, "ebitda_impact_pct": safe_divide(-cost, ebitda)}
+
+
+# =============================================================================
+# SECTION 83. CORPORATE FINANCE DECISIONS
+# =============================================================================
+
+
+def lease_vs_buy(asset_cost: float, lease_payment: float, years: int, pre_tax_cost_of_debt: float, tax_rate: float,
+                 *, depreciation_years: Optional[int] = None, salvage_value: float = 0.0,
+                 lease_in_advance: bool = True) -> dict[str, float]:
+    """Net advantage to leasing using the after-tax cost of debt as the discount rate."""
+    r = pre_tax_cost_of_debt * (1 - tax_rate)
+    dep_years = depreciation_years or years
+    dep = asset_cost / dep_years
+    pv_buy = asset_cost
+    for t in range(1, years + 1):
+        pv_buy -= (dep * tax_rate if t <= dep_years else 0.0) / (1 + r) ** t
+    pv_buy -= salvage_value * (1 - tax_rate) / (1 + r) ** years
+    pv_lease = sum(lease_payment * (1 - tax_rate) / (1 + r) ** (t - 1 if lease_in_advance else t)
+                   for t in range(1, years + 1))
+    return {"pv_cost_buy": pv_buy, "pv_cost_lease": pv_lease, "net_advantage_to_leasing": pv_buy - pv_lease,
+            "decision": "lease" if pv_lease < pv_buy else "buy", "discount_rate": r}
+
+
+def real_option_expand(underlying_value: float, expansion_cost: float, years: float, volatility: float,
+                       risk_free: float) -> dict[str, float]:
+    """Option to expand valued as a call (Black-Scholes)."""
+    value = black_scholes_price(underlying_value, expansion_cost, years, risk_free, volatility, OptionType.CALL)
+    return {"option_value": value, "static_npv": max(underlying_value - expansion_cost, 0.0),
+            "flexibility_value": value - max(underlying_value - expansion_cost * math.exp(-risk_free * years), 0.0)}
+
+
+def real_option_abandon(project_value: float, salvage_value: float, years: float, volatility: float,
+                        risk_free: float, steps: int = 200) -> dict[str, float]:
+    """Option to abandon valued as an American put on project value (binomial)."""
+    value = binomial_tree_price(project_value, salvage_value, years, risk_free, volatility, steps,
+                                OptionType.PUT, american=True)
+    return {"option_value": value, "expanded_npv_uplift": value}
+
+
+def real_option_delay(project_value: float, investment: float, years: float, volatility: float, risk_free: float,
+                      dividend_yield: float = 0.0, steps: int = 200) -> dict[str, Any]:
+    """Option to delay: American call where cash flows lost while waiting act as a dividend yield."""
+    value = binomial_tree_price(project_value, investment, years, risk_free, volatility, steps, OptionType.CALL,
+                                american=True, dividend=dividend_yield)
+    npv_now = project_value - investment
+    return {"option_value": value, "invest_now_npv": npv_now,
+            "recommendation": "wait" if value > max(npv_now, 0) + 1e-9 else "invest now" if npv_now > 0 else "do not invest"}
+
+
+def modigliani_miller(unlevered_value: float, debt: float, tax_rate: float, *, cost_of_distress: float = 0.0) -> dict[str, float]:
+    """Trade-off theory firm value: V_L = V_U + tD - PV(distress)."""
+    vl = unlevered_value + tax_rate * debt - cost_of_distress
+    return {"levered_value": vl, "tax_shield_value": tax_rate * debt, "equity_value": vl - debt}
+
+
+def levered_cost_of_equity_mm(unlevered_cost: float, cost_of_debt: float, debt_to_equity: float, tax_rate: float) -> float:
+    """MM proposition II with taxes."""
+    return unlevered_cost + (unlevered_cost - cost_of_debt) * (1 - tax_rate) * debt_to_equity
+
+
+def working_capital_optimization(revenue: float, cogs: float, dso: float, dio: float, dpo: float,
+                                 target_dso: float, target_dio: float, target_dpo: float, cost_of_capital: float) -> dict[str, float]:
+    """Cash released and annual financing saving from working capital targets."""
+    def nwc(s: float, i: float, p: float) -> float:
+        return revenue * s / 365 + cogs * i / 365 - cogs * p / 365
+
+    current = nwc(dso, dio, dpo)
+    target = nwc(target_dso, target_dio, target_dpo)
+    released = current - target
+    return {"current_nwc": current, "target_nwc": target, "cash_released": released,
+            "annual_financing_saving": released * cost_of_capital,
+            "ccc_current": dso + dio - dpo, "ccc_target": target_dso + target_dio - target_dpo}
+
+
+def economic_order_quantity(annual_demand: float, order_cost: float, holding_cost_per_unit: float) -> dict[str, float]:
+    """EOQ with resulting order frequency and total inventory cost."""
+    ensure_positive(holding_cost_per_unit, "holding_cost_per_unit")
+    q = math.sqrt(2 * annual_demand * order_cost / holding_cost_per_unit)
+    return {"eoq": q, "orders_per_year": annual_demand / q,
+            "total_cost": annual_demand / q * order_cost + q / 2 * holding_cost_per_unit}
+
+
+def trade_credit_cost(discount_pct: float, discount_days: int, net_days: int) -> dict[str, float]:
+    """Effective annual cost of forgoing an early-payment discount (e.g. 2/10 net 30)."""
+    require(net_days > discount_days, "net days must exceed discount days")
+    periods = 365 / (net_days - discount_days)
+    nominal = discount_pct / (1 - discount_pct) * periods
+    effective = (1 + discount_pct / (1 - discount_pct)) ** periods - 1
+    return {"nominal_annual_cost": nominal, "effective_annual_cost": effective}
+
+
+def breakeven_analysis(fixed_costs: float, price: float, variable_cost: float, target_profit: float = 0.0) -> dict[str, float]:
+    """Breakeven units/revenue, contribution margin and operating leverage at target."""
+    cm = price - variable_cost
+    require(cm > 0, "price must exceed variable cost")
+    units = (fixed_costs + target_profit) / cm
+    q = units if units > 0 else 1.0
+    dol = q * cm / (q * cm - fixed_costs) if q * cm != fixed_costs else float("inf")
+    return {"breakeven_units": fixed_costs / cm, "target_units": units, "breakeven_revenue": fixed_costs / cm * price,
+            "contribution_margin": cm, "contribution_margin_ratio": cm / price, "degree_of_operating_leverage": dol}
+
+
+def leverage_degrees(sales: float, variable_costs: float, fixed_costs: float, interest: float) -> dict[str, float]:
+    """Degrees of operating, financial and combined leverage."""
+    contribution = sales - variable_costs
+    ebit = contribution - fixed_costs
+    ebt = ebit - interest
+    dol = safe_divide(contribution, ebit)
+    dfl = safe_divide(ebit, ebt)
+    return {"dol": dol, "dfl": dfl, "dcl": dol * dfl, "ebit": ebit}
+
+
+def dividend_policy_analysis(net_income: float, capex_needs: float, target_debt_ratio: float, shares: float) -> dict[str, float]:
+    """Residual dividend policy: pay out what equity-financed investment leaves over."""
+    equity_needed = capex_needs * (1 - target_debt_ratio)
+    residual = max(net_income - equity_needed, 0.0)
+    return {"equity_financed_capex": equity_needed, "residual_dividend": residual,
+            "dividend_per_share": residual / shares if shares else 0.0, "payout_ratio": safe_divide(residual, net_income, 0.0)}
+
+
+def share_buyback_impact(net_income: float, shares: float, price: float, buyback_amount: float,
+                         cash_yield: float, tax_rate: float, debt_funded: bool = False, debt_rate: float = 0.06) -> dict[str, float]:
+    """EPS effect of a share repurchase funded by cash or new debt."""
+    repurchased = buyback_amount / price
+    cost = buyback_amount * (debt_rate if debt_funded else cash_yield) * (1 - tax_rate)
+    new_eps = (net_income - cost) / (shares - repurchased)
+    return {"shares_repurchased": repurchased, "eps_before": net_income / shares, "eps_after": new_eps,
+            "eps_accretion": new_eps / (net_income / shares) - 1,
+            "breakeven_pe": price / (cost / repurchased) if cost > 0 else float("inf")}
+
+
+# =============================================================================
+# SECTION 84. EXECUTION ANALYTICS
+# =============================================================================
+
+
+def twap_schedule(quantity: float, slices: int) -> list[float]:
+    """Equal-sized child orders that sum exactly to the parent quantity."""
+    ensure_int(slices, "slices", minimum=1)
+    base = quantity / slices
+    return [base] * slices
+
+
+def vwap_schedule(quantity: float, volume_profile: ArrayLike) -> list[float]:
+    """Child orders proportional to an intraday volume profile."""
+    prof = as_array(volume_profile, "volume_profile")
+    require(bool(np.all(prof >= 0)) and prof.sum() > 0, "volume profile must be non-negative with positive total")
+    return (quantity * prof / prof.sum()).tolist()
+
+
+def almgren_chriss_schedule(quantity: float, periods: int, volatility: float, eta: float, risk_aversion: float,
+                            gamma: float = 0.0) -> dict[str, Any]:
+    """Almgren-Chriss optimal liquidation trajectory (discrete, linear impact)."""
+    ensure_int(periods, "periods", minimum=1)
+    ensure_positive(eta, "eta")
+    tau = 1.0
+    eta_tilde = eta - 0.5 * gamma * tau
+    kappa_sq = risk_aversion * volatility**2 / eta_tilde
+    kappa = math.acosh(0.5 * kappa_sq * tau**2 + 1) / tau if kappa_sq > 0 else 0.0
+    times = np.arange(periods + 1)
+    if kappa == 0:
+        holdings = quantity * (1 - times / periods)
+    else:
+        holdings = quantity * np.sinh(kappa * (periods - times) * tau) / math.sinh(kappa * periods * tau)
+    trades = -np.diff(holdings)
+    expected_cost = 0.5 * gamma * quantity**2 + eta_tilde / tau * float(np.sum(trades**2))
+    variance = volatility**2 * tau * float(np.sum(holdings[1:] ** 2))
+    return {"holdings": holdings.tolist(), "trades": trades.tolist(), "expected_cost": expected_cost,
+            "cost_variance": variance, "kappa": kappa}
+
+
+def implementation_shortfall(decision_price: float, executions: Sequence[tuple[float, float]], side: str = "buy",
+                             final_price: Optional[float] = None, intended_quantity: Optional[float] = None,
+                             commissions: float = 0.0) -> dict[str, float]:
+    """Perold implementation shortfall split into execution, opportunity and fee costs (in bps)."""
+    require(side in {"buy", "sell"}, "side must be buy or sell")
+    sign = 1 if side == "buy" else -1
+    filled = sum(q for q, _ in executions)
+    require(filled > 0, "no executions")
+    avg = sum(q * p for q, p in executions) / filled
+    intended = intended_quantity or filled
+    exec_cost = sign * (avg - decision_price) * filled
+    unfilled = intended - filled
+    opp = sign * ((final_price or avg) - decision_price) * unfilled if unfilled > 0 else 0.0
+    notional = decision_price * intended
+    total = exec_cost + opp + commissions
+    return {"average_price": avg, "fill_rate": filled / intended, "execution_cost_bps": exec_cost / notional * 1e4,
+            "opportunity_cost_bps": opp / notional * 1e4, "fees_bps": commissions / notional * 1e4,
+            "total_shortfall_bps": total / notional * 1e4}
+
+
+def vwap_slippage(executions: Sequence[tuple[float, float]], market_vwap: float, side: str = "buy") -> float:
+    """Execution price versus market VWAP in basis points (positive = cost)."""
+    filled = sum(q for q, _ in executions)
+    avg = sum(q * p for q, p in executions) / filled
+    sign = 1 if side == "buy" else -1
+    return sign * (avg / market_vwap - 1) * 1e4
+
+
+def participation_rate_duration(quantity: float, adv: float, participation: float = 0.1) -> dict[str, float]:
+    """Trading time needed at a target participation rate."""
+    days = days_to_liquidate(quantity, adv, participation)
+    return {"days": days, "hours": days * 6.5, "share_of_adv": quantity / adv}
+
+
+def pre_trade_cost_estimate(quantity: float, price: float, adv: float, daily_volatility: float, spread_bps: float,
+                            participation: float = 0.1, impact_coefficient: float = 0.1) -> dict[str, float]:
+    """Pre-trade estimate: half spread plus square-root impact plus timing risk."""
+    notional = quantity * price
+    half_spread = spread_bps / 2
+    impact = market_impact_cost(notional, adv * price, daily_volatility, impact_coefficient)["impact_pct"] * 1e4
+    duration = days_to_liquidate(quantity, adv, participation)
+    timing_risk = daily_volatility * math.sqrt(max(duration, 1 / 6.5) / 3) * 1e4
+    return {"spread_cost_bps": half_spread, "impact_cost_bps": impact, "timing_risk_bps": timing_risk,
+            "expected_cost_bps": half_spread + impact, "expected_cost": notional * (half_spread + impact) / 1e4,
+            "duration_days": duration}
