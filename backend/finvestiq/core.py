@@ -204,8 +204,10 @@ keeps the dependency graph acyclic and makes the file navigable:
     188. Education funding
     189. Estate planning projections
     190. Household lifetime cash-flow simulation
-    191. Operation registry
-    192. Platform facade
+    191. Subscription revenue and cohort modelling
+    192. Venture financing instruments and exit waterfalls
+    193. Operation registry
+    194. Platform facade
 
 All monetary quantities are plain floats in a single currency unless a
 function documents otherwise.  Rates are decimals (0.05 means 5%).
@@ -25082,7 +25084,428 @@ def max_sustainable_retirement_spending(plan: HouseholdPlan, *, target_success: 
 
 
 # =============================================================================
-# SECTION 191. OPERATION REGISTRY
+# SECTION 191. SUBSCRIPTION REVENUE AND COHORT MODELLING
+# =============================================================================
+
+
+@dataclass
+class SubscriptionEvent(ResultBase):
+    customer_id: str
+    month: str  # YYYY-MM
+    mrr: float  # customer's MRR in that month (0 = not a customer)
+
+
+def mrr_bridge(events: Sequence[Union[SubscriptionEvent, Mapping[str, Any]]]) -> pd.DataFrame:
+    """Monthly MRR movements: new, expansion, contraction, churn and reactivation per month."""
+    rows = [e.to_dict() if isinstance(e, SubscriptionEvent) else dict(e) for e in events]
+    require(len(rows) > 0, "no subscription events supplied")
+    df = pd.DataFrame(rows)
+    require({"customer_id", "month", "mrr"} <= set(df.columns), "events need customer_id, month and mrr")
+    grid = df.pivot_table(index="customer_id", columns="month", values="mrr", aggfunc="sum", fill_value=0.0)
+    months = sorted(grid.columns)
+    grid = grid[months]
+    ever_active = pd.Series(False, index=grid.index)
+    out = []
+    for i, m in enumerate(months):
+        cur = grid[m]
+        prev = grid[months[i - 1]] if i > 0 else pd.Series(0.0, index=grid.index)
+        started = (prev <= 0) & (cur > 0)
+        new = float(cur[started & ~ever_active].sum())
+        reactivation = float(cur[started & ever_active].sum())
+        both = (prev > 0) & (cur > 0)
+        delta = cur[both] - prev[both]
+        expansion = float(delta[delta > 0].sum())
+        contraction = float(-delta[delta < 0].sum())
+        churn = float(prev[(prev > 0) & (cur <= 0)].sum())
+        ever_active |= cur > 0
+        out.append({"month": m, "starting_mrr": float(prev.sum()), "new": new, "expansion": expansion,
+                    "contraction": contraction, "churn": churn, "reactivation": reactivation, "ending_mrr": float(cur.sum()),
+                    "customers": int((cur > 0).sum())})
+    bridge = pd.DataFrame(out)
+    bridge["net_new_mrr"] = bridge["new"] + bridge["expansion"] + bridge["reactivation"] - bridge["contraction"] - bridge["churn"]
+    starting = bridge["starting_mrr"].replace(0, np.nan)
+    bridge["gross_revenue_retention"] = 1 - (bridge["contraction"] + bridge["churn"]) / starting
+    bridge["net_revenue_retention"] = 1 + (bridge["expansion"] - bridge["contraction"] - bridge["churn"]) / starting
+    bridge["quick_ratio"] = (bridge["new"] + bridge["expansion"] + bridge["reactivation"]) / \
+        (bridge["contraction"] + bridge["churn"]).replace(0, np.nan)
+    return bridge
+
+
+def revenue_cohort_matrix(events: Sequence[Union[SubscriptionEvent, Mapping[str, Any]]], *, normalise: bool = True) -> pd.DataFrame:
+    """MRR by acquisition cohort (rows) and months since acquisition (columns), optionally as % of month 0."""
+    rows = [e.to_dict() if isinstance(e, SubscriptionEvent) else dict(e) for e in events]
+    df = pd.DataFrame(rows)
+    df = df[df["mrr"] > 0].copy()
+    require(len(df) > 0, "no positive MRR events")
+    df["period"] = pd.PeriodIndex(df["month"], freq="M")
+    first = df.groupby("customer_id")["period"].min().rename("cohort")
+    df = df.join(first, on="customer_id")
+    df["age"] = (df["period"] - df["cohort"]).apply(lambda x: x.n)
+    matrix = df.pivot_table(index=df["cohort"].astype(str), columns="age", values="mrr", aggfunc="sum")
+    if normalise:
+        matrix = matrix.div(matrix[0], axis=0)
+    return matrix.sort_index()
+
+
+def fit_retention_curve(cohort_matrix: pd.DataFrame, *, model: str = "power") -> dict[str, Any]:
+    """Fit a decay curve to average cohort revenue retention.
+
+    ``power``: r(t) = a * (t+1)^-b,  ``exponential``: r(t) = a * exp(-b t),
+    ``shifted_beta_geometric`` uses the sBG survival on logo-style retention.
+    """
+    avg = cohort_matrix.mean(axis=0, skipna=True)
+    avg = avg[avg.index > 0].dropna()
+    require(len(avg) >= 3, "need at least three months of cohort history")
+    t = avg.index.to_numpy(dtype=float)
+    y = np.clip(avg.to_numpy(dtype=float), 1e-6, None)
+    if model == "power":
+        slope, intercept = np.polyfit(np.log(t + 1), np.log(y), 1)
+        params = {"a": float(math.exp(intercept)), "b": float(-slope)}
+        fn = lambda s: params["a"] * (np.asarray(s, dtype=float) + 1) ** -params["b"]
+    elif model == "exponential":
+        slope, intercept = np.polyfit(t, np.log(y), 1)
+        params = {"a": float(math.exp(intercept)), "b": float(-slope)}
+        fn = lambda s: params["a"] * np.exp(-params["b"] * np.asarray(s, dtype=float))
+    elif model == "shifted_beta_geometric":
+        yy = np.minimum(y, 1.0)
+
+        def sbg_survival(s: np.ndarray, a: float, b: float) -> np.ndarray:
+            s = np.asarray(s, dtype=float)
+            return np.exp(_betaln(a, b + s) - _betaln(a, b))
+
+        def loss(theta: np.ndarray) -> float:
+            a, b = np.exp(theta)
+            return float(np.sum((sbg_survival(t, a, b) - yy) ** 2))
+
+        res = sopt.minimize(loss, x0=np.log([1.0, 3.0]), method="Nelder-Mead", options={"maxiter": 4000, "xatol": 1e-8, "fatol": 1e-12})
+        a, b = np.exp(res.x)
+        params = {"alpha": float(a), "beta": float(b)}
+        fn = lambda s: sbg_survival(np.asarray(s, dtype=float), params["alpha"], params["beta"])
+    else:
+        raise ValidationError("model must be 'power', 'exponential' or 'shifted_beta_geometric'")
+    fitted = fn(t)
+    ss_res = float(np.sum((y - fitted) ** 2))
+    ss_tot = float(np.sum((y - y.mean()) ** 2))
+    return {"model": model, "parameters": params, "r_squared": 1 - safe_divide(ss_res, ss_tot, 0.0),
+            "observed": dict(zip(t.astype(int).tolist(), y.tolist())), "curve": fn}
+
+
+def _betaln(a: Any, b: Any) -> Any:
+    from scipy.special import betaln
+    return betaln(a, b)
+
+
+def project_subscription_revenue(new_mrr_per_month: ArrayLike, retention: Callable[[Any], Any], *, existing_cohorts: Optional[Mapping[int, float]] = None,
+                                 months: Optional[int] = None) -> pd.DataFrame:
+    """Layer-cake revenue forecast: each month's new MRR decays along the retention curve.
+
+    ``existing_cohorts`` maps cohort age (months) to its current MRR; future MRR follows the curve
+    relative to its current age.
+    """
+    new = as_array(new_mrr_per_month, "new_mrr_per_month")
+    horizon = int(months or len(new))
+    total = np.zeros(horizon)
+    from_new = np.zeros(horizon)
+    for start, amount in enumerate(new[:horizon]):
+        ages = np.arange(horizon - start)
+        layer = amount * np.concatenate([[1.0], np.asarray(retention(ages[1:]), dtype=float)])
+        from_new[start:] += layer
+    total += from_new
+    from_existing = np.zeros(horizon)
+    for age, mrr in (existing_cohorts or {}).items():
+        base = float(retention(np.array([age]))[0]) if age > 0 else 1.0
+        future = np.asarray(retention(np.arange(age + 1, age + 1 + horizon)), dtype=float)
+        from_existing += mrr * future / max(base, 1e-9)
+    total += from_existing
+    return pd.DataFrame({"month": np.arange(1, horizon + 1), "mrr_from_new": from_new, "mrr_from_existing": from_existing,
+                         "total_mrr": total, "arr": total * 12})
+
+
+def customer_lifetime_value_from_curve(arpa: float, gross_margin: float, retention: Callable[[Any], Any], *,
+                                       discount_rate_annual: float = 0.10, horizon_months: int = 120) -> dict[str, float]:
+    """Discounted gross-margin LTV using a fitted retention curve instead of a constant churn rate."""
+    t = np.arange(horizon_months)
+    surv = np.concatenate([[1.0], np.asarray(retention(t[1:]), dtype=float)])
+    disc = (1 + discount_rate_annual) ** (-t / 12)
+    ltv = float(np.sum(arpa * gross_margin * surv * disc))
+    return {"ltv": ltv, "expected_lifetime_months": float(np.sum(surv)), "horizon_months": float(horizon_months)}
+
+
+def saas_efficiency_metrics(*, net_new_arr: float, sales_marketing_spend: float, gross_margin: float, revenue_growth: float,
+                            fcf_margin: float, burn: float = 0.0, new_arr_from_new_customers: Optional[float] = None,
+                            new_customers: Optional[int] = None) -> dict[str, Any]:
+    """Board-level efficiency KPIs: magic number, burn multiple, Rule of 40, CAC payback."""
+    magic = safe_divide(net_new_arr, sales_marketing_spend)
+    burn_multiple = safe_divide(burn, net_new_arr) if burn > 0 else 0.0
+    rule_of_40 = (revenue_growth + fcf_margin) * 100
+    payback = None
+    if new_arr_from_new_customers and new_customers:
+        cac = sales_marketing_spend / new_customers
+        monthly_gm_per_customer = new_arr_from_new_customers / new_customers / 12 * gross_margin
+        payback = safe_divide(cac, monthly_gm_per_customer)
+    grade = ("excellent" if burn_multiple < 1 else "good" if burn_multiple < 1.5 else "suspect" if burn_multiple < 2 else "bad") if burn > 0 else "self-funding"
+    return {"magic_number": magic, "burn_multiple": burn_multiple, "burn_multiple_grade": grade, "rule_of_40": rule_of_40,
+            "passes_rule_of_40": rule_of_40 >= 40, "cac_payback_months": payback,
+            "sales_efficiency_grade": "efficient" if magic >= 0.75 else "average" if magic >= 0.5 else "inefficient"}
+
+
+def startup_runway_model(cash: float, *, starting_mrr: float, mrr_growth: float, gross_margin: float, fixed_costs: float,
+                         cost_growth: float = 0.0, headcount_plan: Optional[Mapping[int, float]] = None, months: int = 36,
+                         min_cash: float = 0.0) -> dict[str, Any]:
+    """Monthly cash model: when does cash run out and when does the company reach break-even?"""
+    months = ensure_int(months, "months", minimum=1)
+    rows, c, mrr, costs = [], float(cash), float(starting_mrr), float(fixed_costs)
+    zero_month = breakeven_month = None
+    for m in range(1, months + 1):
+        if m > 1:
+            mrr *= 1 + mrr_growth
+            costs *= 1 + cost_growth
+        costs += float((headcount_plan or {}).get(m, 0.0))
+        gross_profit = mrr * gross_margin
+        net = gross_profit - costs
+        c += net
+        if breakeven_month is None and net >= 0:
+            breakeven_month = m
+        if zero_month is None and c < min_cash:
+            zero_month = m
+        rows.append({"month": m, "mrr": mrr, "gross_profit": gross_profit, "operating_costs": costs, "net_burn": -net, "cash": c})
+    first_burn = rows[0]["net_burn"]
+    return {"months": rows, "cash_out_month": zero_month, "breakeven_month": breakeven_month,
+            "default_alive": breakeven_month is not None and (zero_month is None or breakeven_month < zero_month),
+            "initial_runway_months": safe_divide(cash, first_burn, float("inf")) if first_burn > 0 else float("inf")}
+
+
+def required_growth_to_breakeven(cash: float, *, starting_mrr: float, gross_margin: float, fixed_costs: float,
+                                 months: int = 24) -> dict[str, float]:
+    """Lowest constant monthly MRR growth that reaches break-even before cash runs out (bisection)."""
+    def alive(g: float) -> bool:
+        return bool(startup_runway_model(cash, starting_mrr=starting_mrr, mrr_growth=g, gross_margin=gross_margin,
+                                         fixed_costs=fixed_costs, months=months)["default_alive"])
+    if alive(0.0):
+        return {"required_monthly_growth": 0.0, "annualised": 0.0}
+    lo, hi = 0.0, 2.0
+    if not alive(hi):
+        return {"required_monthly_growth": float("nan"), "annualised": float("nan")}
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if alive(mid):
+            hi = mid
+        else:
+            lo = mid
+    return {"required_monthly_growth": hi, "annualised": (1 + hi) ** 12 - 1}
+
+
+# =============================================================================
+# SECTION 192. VENTURE FINANCING INSTRUMENTS AND EXIT WATERFALLS
+# =============================================================================
+
+
+@dataclass
+class SafeNote(ResultBase):
+    holder: str
+    investment: float
+    valuation_cap: Optional[float] = None
+    discount: float = 0.0
+    post_money: bool = True
+
+
+@dataclass
+class ConvertibleNote(ResultBase):
+    holder: str
+    principal: float
+    interest_rate: float
+    years_outstanding: float
+    valuation_cap: Optional[float] = None
+    discount: float = 0.0
+    compounding: bool = False
+
+    def amount_due(self) -> float:
+        if self.compounding:
+            return self.principal * (1 + self.interest_rate) ** self.years_outstanding
+        return self.principal * (1 + self.interest_rate * self.years_outstanding)
+
+
+@dataclass
+class ShareClass(ResultBase):
+    name: str
+    shares: float
+    invested: float = 0.0
+    liquidation_multiple: float = 1.0
+    participating: bool = False
+    participation_cap: Optional[float] = None  # total return multiple cap for participating preferred
+    seniority: int = 0  # higher is paid first
+    is_preferred: bool = True
+    conversion_ratio: float = 1.0
+
+
+def priced_round_with_conversions(common_shares: Mapping[str, float], *, pre_money: float, new_money: float,
+                                  safes: Sequence[SafeNote] = (), notes: Sequence[ConvertibleNote] = (),
+                                  target_pool: float = 0.0, existing_pool: float = 0.0, investor: str = "series_a"
+                                  ) -> dict[str, Any]:
+    """Convert SAFEs and notes into a priced round with a post-money option pool target.
+
+    Pre-money SAFEs/notes convert at the lower of the cap price (cap / pre-money capitalisation) and the
+    discounted round price; post-money SAFEs use cap / post-money-SAFE capitalisation.  The pool top-up
+    is included in the pre-money (the "option pool shuffle"), so it dilutes existing holders only.
+    The share price is solved by fixed-point iteration because the conversions and the pool depend on it.
+    """
+    ensure_positive(pre_money, "pre_money")
+    ensure_positive(new_money, "new_money", allow_zero=True)
+    require(0 <= target_pool < 0.5, "target_pool must be between 0 and 50%")
+    base = float(sum(common_shares.values())) + existing_pool
+    require(base > 0, "existing capitalisation must be positive")
+    price = pre_money / base
+    for _ in range(200):
+        conv: dict[str, float] = {}
+        for s in safes:
+            if s.post_money and s.valuation_cap:
+                continue
+            cap_price = s.valuation_cap / base if s.valuation_cap else float("inf")
+            conv[s.holder] = conv.get(s.holder, 0.0) + s.investment / min(cap_price, price * (1 - s.discount))
+        for n in notes:
+            cap_price = n.valuation_cap / base if n.valuation_cap else float("inf")
+            conv[n.holder] = conv.get(n.holder, 0.0) + n.amount_due() / min(cap_price, price * (1 - n.discount))
+        # Post-money SAFEs own investment / cap of the capitalisation just before the round, which
+        # includes every converting instrument (themselves included) but not the new pool top-up.
+        post_safes = [s for s in safes if s.post_money and s.valuation_cap]
+        if post_safes:
+            safe_share = sum(s.investment / s.valuation_cap for s in post_safes)
+            require(safe_share < 1, "post-money SAFE caps imply more than 100% ownership")
+            capitalisation = (base + sum(conv.values())) / (1 - safe_share)
+            for s in post_safes:
+                by_cap = s.investment / s.valuation_cap * capitalisation
+                by_discount = s.investment / (price * (1 - s.discount)) if s.discount else 0.0
+                conv[s.holder] = conv.get(s.holder, 0.0) + max(by_cap, by_discount)
+        converted = sum(conv.values())
+        new_shares = new_money / price
+        post_total_ex_pool = base - existing_pool + converted + new_shares
+        # Pool so that (existing_pool + top_up) / post_total == target_pool.
+        pool_total = target_pool * post_total_ex_pool / (1 - target_pool) if target_pool > 0 else existing_pool
+        top_up = max(pool_total - existing_pool, 0.0)
+        pre_money_shares = base + top_up + converted
+        new_price = pre_money / pre_money_shares
+        if abs(new_price - price) < 1e-12 * max(price, 1.0):
+            price = new_price
+            break
+        price = new_price
+    new_shares = new_money / price
+    table: dict[str, float] = dict(common_shares)
+    table["option_pool"] = existing_pool + top_up
+    for holder, sh in conv.items():
+        table[holder] = table.get(holder, 0.0) + sh
+    table[investor] = table.get(investor, 0.0) + new_shares
+    total = sum(table.values())
+    return {"price_per_share": price, "pre_money": pre_money, "post_money": price * total, "new_investor_shares": new_shares,
+            "pool_top_up": top_up, "converted_shares": conv, "shares": table,
+            "ownership": {k: v / total for k, v in table.items()}, "fully_diluted_shares": total,
+            "effective_pre_money_for_founders": price * float(sum(common_shares.values()))}
+
+
+def liquidation_waterfall(exit_value: float, classes: Sequence[ShareClass], *, transaction_costs: float = 0.0,
+                          debt: float = 0.0, management_carve_out: float = 0.0) -> dict[str, Any]:
+    """Distribute exit proceeds across preferred and common classes.
+
+    Non-participating preferred chooses the better of its preference or converting to common;
+    this choice is solved iteratively because conversion changes the common price.  Participating
+    preferred takes its preference and shares pro rata as common, up to an optional cap after which
+    it would rather convert.
+    """
+    ensure_positive(exit_value, "exit_value", allow_zero=True)
+    require(len(classes) > 0, "at least one share class is required")
+    proceeds = max(exit_value - transaction_costs - debt, 0.0)
+    carve = min(management_carve_out, proceeds)
+    distributable = proceeds - carve
+    converting = {c.name: not c.is_preferred for c in classes}
+
+    def run(conv: Mapping[str, bool]) -> dict[str, float]:
+        payout = {c.name: 0.0 for c in classes}
+        remaining = distributable
+        prefs = sorted([c for c in classes if c.is_preferred and not conv[c.name]], key=lambda c: -c.seniority)
+        for level in sorted({c.seniority for c in prefs}, reverse=True):
+            tier = [c for c in prefs if c.seniority == level]
+            claim = sum(c.invested * c.liquidation_multiple for c in tier)
+            paid = min(claim, remaining)
+            for c in tier:
+                payout[c.name] += paid * safe_divide(c.invested * c.liquidation_multiple, claim, 0.0)
+            remaining -= paid
+        # Residual shared by common, converted preferred and participating preferred (as-converted).
+        sharers = [c for c in classes if conv[c.name] or not c.is_preferred or (c.participating and not conv[c.name])]
+        for _ in range(len(classes) + 1):
+            as_conv = {c.name: c.shares * (c.conversion_ratio if c.is_preferred else 1.0) for c in sharers}
+            total_sh = sum(as_conv.values())
+            if total_sh <= 0 or remaining <= 0:
+                break
+            alloc = {n: remaining * s / total_sh for n, s in as_conv.items()}
+            capped = []
+            for c in sharers:
+                if c.is_preferred and c.participating and not conv[c.name] and c.participation_cap:
+                    cap_total = c.invested * c.participation_cap
+                    if payout[c.name] + alloc[c.name] > cap_total:
+                        capped.append((c, cap_total - payout[c.name]))
+            if not capped:
+                for n, a in alloc.items():
+                    payout[n] += a
+                remaining = 0.0
+                break
+            for c, room in capped:
+                take = max(room, 0.0)
+                payout[c.name] += take
+                remaining -= take
+                sharers = [s for s in sharers if s.name != c.name]
+        return payout
+
+    payout = run(converting)
+    for _ in range(4 * len(classes)):
+        changed = False
+        for c in classes:
+            if not c.is_preferred:
+                continue
+            trial = dict(converting)
+            trial[c.name] = not converting[c.name]
+            alt = run(trial)
+            if alt[c.name] > payout[c.name] + 1e-9:
+                converting, payout, changed = trial, alt, True
+        if not changed:
+            break
+    rows = []
+    for c in classes:
+        rows.append({"class": c.name, "payout": payout[c.name], "converted": bool(converting[c.name]) if c.is_preferred else None,
+                     "multiple_on_invested": safe_divide(payout[c.name], c.invested) if c.invested else None,
+                     "per_share": safe_divide(payout[c.name], c.shares, 0.0), "share_of_proceeds": safe_divide(payout[c.name], proceeds, 0.0)})
+    return {"exit_value": exit_value, "net_proceeds": proceeds, "management_carve_out": carve, "distributions": rows,
+            "check_total": sum(payout.values()) + carve}
+
+
+def waterfall_breakpoints(classes: Sequence[ShareClass], *, max_exit: float, steps: int = 200) -> pd.DataFrame:
+    """Payout of every class across a grid of exit values (for payoff diagrams)."""
+    grid = np.linspace(0, max_exit, ensure_int(steps, "steps", minimum=2))
+    rows = []
+    for v in grid:
+        res = liquidation_waterfall(float(v), classes)
+        row = {"exit_value": float(v)}
+        row.update({d["class"]: d["payout"] for d in res["distributions"]})
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def founder_dilution_path(rounds: Sequence[Mapping[str, float]], founder_shares: float, *, other_common: float = 0.0
+                          ) -> list[dict[str, float]]:
+    """Founder ownership after a sequence of priced rounds, each ``{pre_money, raise, pool}``."""
+    shares = {"founders": float(founder_shares), "other_common": float(other_common), "option_pool": 0.0}
+    out = [{"round": 0, "founder_ownership": shares["founders"] / sum(shares.values()), "post_money": float("nan")}]
+    for i, r in enumerate(rounds, start=1):
+        base = {k: v for k, v in shares.items() if k != "option_pool"}
+        res = priced_round_with_conversions(base, pre_money=float(r["pre_money"]), new_money=float(r["raise"]),
+                                            target_pool=float(r.get("pool", 0.0)), existing_pool=shares["option_pool"],
+                                            investor=f"round_{i}")
+        shares = dict(res["shares"])
+        out.append({"round": i, "founder_ownership": res["ownership"]["founders"], "post_money": res["post_money"],
+                    "price_per_share": res["price_per_share"], "founder_stake_value": res["ownership"]["founders"] * res["post_money"]})
+    return out
+
+
+# =============================================================================
+# SECTION 193. OPERATION REGISTRY
 # =============================================================================
 
 
@@ -26053,6 +26476,57 @@ def _op_payables(p: Mapping[str, Any]) -> Any:
                              discount_rate=_p_float(p, "hurdle_rate", 0.08))
 
 
+@operation("corporate.subscription_metrics", "corporate", required=("events",), optional=("retention_model", "forecast_new_mrr"),
+           description="MRR bridge, cohort retention curve and layer-cake revenue forecast")
+def _op_subscription(p: Mapping[str, Any]) -> Any:
+    events = _p_list(p, "events")
+    bridge = mrr_bridge(events)
+    cohorts = revenue_cohort_matrix(events)
+    out: dict[str, Any] = {"bridge": bridge.replace({np.nan: None}).to_dict(orient="records"),
+                           "cohorts": cohorts.reset_index().replace({np.nan: None}).to_dict(orient="records")}
+    if cohorts.shape[1] >= 4:
+        fit = fit_retention_curve(cohorts, model=str(p.get("retention_model", "power")))
+        curve = fit.pop("curve")
+        out["retention_fit"] = fit
+        if p.get("forecast_new_mrr"):
+            out["forecast"] = project_subscription_revenue(p["forecast_new_mrr"], curve).to_dict(orient="records")
+    return out
+
+
+@operation("corporate.runway", "corporate", required=("cash", "starting_mrr", "mrr_growth", "gross_margin", "fixed_costs"),
+           optional=("cost_growth", "months"), description="Startup cash runway and break-even month")
+def _op_runway(p: Mapping[str, Any]) -> Any:
+    model = startup_runway_model(_p_float(p, "cash"), starting_mrr=_p_float(p, "starting_mrr"), mrr_growth=_p_float(p, "mrr_growth"),
+                                 gross_margin=_p_float(p, "gross_margin"), fixed_costs=_p_float(p, "fixed_costs"),
+                                 cost_growth=_p_float(p, "cost_growth", 0.0), months=_p_int(p, "months", 36, 1, 120))
+    if not model["default_alive"]:
+        model["required_growth"] = required_growth_to_breakeven(_p_float(p, "cash"), starting_mrr=_p_float(p, "starting_mrr"),
+                                                                gross_margin=_p_float(p, "gross_margin"), fixed_costs=_p_float(p, "fixed_costs"),
+                                                                months=_p_int(p, "months", 36, 1, 120))
+    return model
+
+
+@operation("corporate.financing_round", "corporate", required=("common_shares", "pre_money", "new_money"),
+           optional=("safes", "notes", "target_pool", "existing_pool", "investor"),
+           description="Priced round with SAFE and convertible note conversion and option pool top-up")
+def _op_round(p: Mapping[str, Any]) -> Any:
+    return priced_round_with_conversions({k: float(v) for k, v in _p_mapping(p, "common_shares").items()},
+                                         pre_money=_p_float(p, "pre_money"), new_money=_p_float(p, "new_money"),
+                                         safes=[SafeNote(**s) for s in p.get("safes", [])],
+                                         notes=[ConvertibleNote(**n) for n in p.get("notes", [])],
+                                         target_pool=_p_float(p, "target_pool", 0.0), existing_pool=_p_float(p, "existing_pool", 0.0),
+                                         investor=str(p.get("investor", "new_investor")))
+
+
+@operation("corporate.exit_waterfall", "corporate", required=("exit_value", "classes"),
+           optional=("transaction_costs", "debt", "management_carve_out"),
+           description="Liquidation preference waterfall across share classes")
+def _op_waterfall(p: Mapping[str, Any]) -> Any:
+    return liquidation_waterfall(_p_float(p, "exit_value"), [ShareClass(**c) for c in _p_list(p, "classes")],
+                                 transaction_costs=_p_float(p, "transaction_costs", 0.0), debt=_p_float(p, "debt", 0.0),
+                                 management_carve_out=_p_float(p, "management_carve_out", 0.0))
+
+
 @operation("system.reference_checks", "system", permission=Permission.VIEW_MARKET_DATA, cacheable=True,
            description="Validate core algorithms against textbook reference values")
 def _op_refcheck(p: Mapping[str, Any]) -> Any:
@@ -26066,7 +26540,7 @@ def _op_list(p: Mapping[str, Any]) -> Any:
 
 
 # =============================================================================
-# SECTION 192. PLATFORM FACADE
+# SECTION 194. PLATFORM FACADE
 # =============================================================================
 
 
