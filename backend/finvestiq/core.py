@@ -4042,3 +4042,280 @@ def analyze_bond(face: float, coupon_rate: float, years: float, *, price: Option
         convexity=bond_convexity(face, coupon_rate, ytm, years, frequency),
         dv01=dv01(face, coupon_rate, ytm, years, frequency),
     )
+
+
+# =============================================================================
+# SECTION 18. OPTION PRICING
+# =============================================================================
+
+
+class OptionType(str, enum.Enum):
+    CALL = "call"
+    PUT = "put"
+
+
+def _d1_d2(spot: float, strike: float, t: float, rate: float, vol: float, dividend: float) -> tuple[float, float]:
+    ensure_positive(spot, "spot")
+    ensure_positive(strike, "strike")
+    ensure_positive(t, "time_to_expiry")
+    ensure_positive(vol, "volatility")
+    d1 = (math.log(spot / strike) + (rate - dividend + 0.5 * vol**2) * t) / (vol * math.sqrt(t))
+    return d1, d1 - vol * math.sqrt(t)
+
+
+def black_scholes_price(
+    spot: float,
+    strike: float,
+    t: float,
+    rate: float,
+    vol: float,
+    option_type: Union[OptionType, str] = OptionType.CALL,
+    dividend: float = 0.0,
+) -> float:
+    """Black-Scholes-Merton price of a European option with continuous yield."""
+    kind = OptionType(option_type)
+    d1, d2 = _d1_d2(spot, strike, t, rate, vol, dividend)
+    df_r = math.exp(-rate * t)
+    df_q = math.exp(-dividend * t)
+    if kind is OptionType.CALL:
+        return spot * df_q * sstats.norm.cdf(d1) - strike * df_r * sstats.norm.cdf(d2)
+    return strike * df_r * sstats.norm.cdf(-d2) - spot * df_q * sstats.norm.cdf(-d1)
+
+
+@dataclass
+class Greeks(ResultBase):
+    price: float
+    delta: float
+    gamma: float
+    vega: float
+    theta: float
+    rho: float
+    vanna: float
+    volga: float
+    charm: float
+
+
+def black_scholes_greeks(
+    spot: float,
+    strike: float,
+    t: float,
+    rate: float,
+    vol: float,
+    option_type: Union[OptionType, str] = OptionType.CALL,
+    dividend: float = 0.0,
+) -> Greeks:
+    """Analytical Black-Scholes Greeks.
+
+    Vega and rho are per 1.00 change (divide by 100 for per-point values);
+    theta is per year (divide by 365 for per-day decay).
+    """
+    kind = OptionType(option_type)
+    d1, d2 = _d1_d2(spot, strike, t, rate, vol, dividend)
+    sqrt_t = math.sqrt(t)
+    pdf = sstats.norm.pdf(d1)
+    df_r = math.exp(-rate * t)
+    df_q = math.exp(-dividend * t)
+    price = black_scholes_price(spot, strike, t, rate, vol, kind, dividend)
+    gamma = df_q * pdf / (spot * vol * sqrt_t)
+    vega = spot * df_q * pdf * sqrt_t
+    vanna = -df_q * pdf * d2 / vol
+    volga = vega * d1 * d2 / vol
+    if kind is OptionType.CALL:
+        delta = df_q * sstats.norm.cdf(d1)
+        theta = (-spot * df_q * pdf * vol / (2 * sqrt_t)
+                 - rate * strike * df_r * sstats.norm.cdf(d2)
+                 + dividend * spot * df_q * sstats.norm.cdf(d1))
+        rho = strike * t * df_r * sstats.norm.cdf(d2)
+        charm = dividend * df_q * sstats.norm.cdf(d1) - df_q * pdf * (
+            2 * (rate - dividend) * t - d2 * vol * sqrt_t) / (2 * t * vol * sqrt_t)
+    else:
+        delta = -df_q * sstats.norm.cdf(-d1)
+        theta = (-spot * df_q * pdf * vol / (2 * sqrt_t)
+                 + rate * strike * df_r * sstats.norm.cdf(-d2)
+                 - dividend * spot * df_q * sstats.norm.cdf(-d1))
+        rho = -strike * t * df_r * sstats.norm.cdf(-d2)
+        charm = -dividend * df_q * sstats.norm.cdf(-d1) - df_q * pdf * (
+            2 * (rate - dividend) * t - d2 * vol * sqrt_t) / (2 * t * vol * sqrt_t)
+    return Greeks(price=price, delta=delta, gamma=gamma, vega=vega, theta=theta,
+                  rho=rho, vanna=vanna, volga=volga, charm=charm)
+
+
+def implied_volatility(
+    price: float,
+    spot: float,
+    strike: float,
+    t: float,
+    rate: float,
+    option_type: Union[OptionType, str] = OptionType.CALL,
+    dividend: float = 0.0,
+) -> float:
+    """Implied volatility by Brent's method on [1e-4, 5]."""
+    kind = OptionType(option_type)
+    intrinsic = max(0.0, (spot * math.exp(-dividend * t) - strike * math.exp(-rate * t))
+                    * (1 if kind is OptionType.CALL else -1))
+    require(price > intrinsic - 1e-10, "option price is below intrinsic value", intrinsic=intrinsic)
+    func = lambda v: black_scholes_price(spot, strike, t, rate, v, kind, dividend) - price  # noqa: E731
+    try:
+        return float(sopt.brentq(func, 1e-4, 5.0, xtol=1e-12))
+    except ValueError as exc:
+        raise ConvergenceError("implied volatility not found in [0.01%, 500%]") from exc
+
+
+def put_call_parity_gap(call: float, put: float, spot: float, strike: float, t: float, rate: float,
+                        dividend: float = 0.0) -> float:
+    """C - P - (S e^{-qT} - K e^{-rT}); zero when parity holds."""
+    return call - put - (spot * math.exp(-dividend * t) - strike * math.exp(-rate * t))
+
+
+def binomial_tree_price(
+    spot: float,
+    strike: float,
+    t: float,
+    rate: float,
+    vol: float,
+    steps: int = 200,
+    option_type: Union[OptionType, str] = OptionType.CALL,
+    american: bool = False,
+    dividend: float = 0.0,
+) -> float:
+    """Cox-Ross-Rubinstein binomial tree (European or American)."""
+    kind = OptionType(option_type)
+    ensure_int(steps, "steps", minimum=1)
+    dt = t / steps
+    u = math.exp(vol * math.sqrt(dt))
+    d = 1 / u
+    p = (math.exp((rate - dividend) * dt) - d) / (u - d)
+    require(0 < p < 1, "risk-neutral probability outside (0, 1); increase steps")
+    disc = math.exp(-rate * dt)
+    j = np.arange(steps + 1)
+    prices = spot * u ** (steps - j) * d**j
+    sign = 1 if kind is OptionType.CALL else -1
+    values = np.maximum(sign * (prices - strike), 0.0)
+    for i in range(steps - 1, -1, -1):
+        values = disc * (p * values[:-1] + (1 - p) * values[1:])
+        if american:
+            prices = spot * u ** (i - np.arange(i + 1)) * d ** np.arange(i + 1)
+            values = np.maximum(values, sign * (prices - strike))
+    return float(values[0])
+
+
+def monte_carlo_option_price(
+    spot: float,
+    strike: float,
+    t: float,
+    rate: float,
+    vol: float,
+    *,
+    option_type: Union[OptionType, str] = OptionType.CALL,
+    paths: int = 100_000,
+    seed: Optional[int] = None,
+    antithetic: bool = True,
+) -> dict[str, float]:
+    """European option by Monte Carlo with optional antithetic variates."""
+    kind = OptionType(option_type)
+    rng = np.random.default_rng(seed)
+    half = paths // 2 if antithetic else paths
+    z = rng.standard_normal(half)
+    if antithetic:
+        z = np.concatenate([z, -z])
+    st = spot * np.exp((rate - 0.5 * vol**2) * t + vol * math.sqrt(t) * z)
+    payoff = np.maximum(st - strike, 0) if kind is OptionType.CALL else np.maximum(strike - st, 0)
+    disc = math.exp(-rate * t) * payoff
+    if antithetic:
+        pair = 0.5 * (disc[:half] + disc[half:])
+        se = float(pair.std(ddof=1) / math.sqrt(half))
+    else:
+        se = float(disc.std(ddof=1) / math.sqrt(len(disc)))
+    price = float(disc.mean())
+    return {"price": price, "standard_error": se,
+            "ci_low": price - 1.96 * se, "ci_high": price + 1.96 * se}
+
+
+def asian_option_mc(
+    spot: float,
+    strike: float,
+    t: float,
+    rate: float,
+    vol: float,
+    *,
+    steps: int = 52,
+    paths: int = 50_000,
+    option_type: Union[OptionType, str] = OptionType.CALL,
+    seed: Optional[int] = None,
+) -> dict[str, float]:
+    """Arithmetic-average Asian option priced by Monte Carlo."""
+    kind = OptionType(option_type)
+    rng = np.random.default_rng(seed)
+    dt = t / steps
+    z = rng.standard_normal((paths, steps))
+    log_paths = np.cumsum((rate - 0.5 * vol**2) * dt + vol * math.sqrt(dt) * z, axis=1)
+    avg = spot * np.exp(log_paths).mean(axis=1)
+    payoff = np.maximum(avg - strike, 0) if kind is OptionType.CALL else np.maximum(strike - avg, 0)
+    disc = math.exp(-rate * t) * payoff
+    return {"price": float(disc.mean()), "standard_error": float(disc.std(ddof=1) / math.sqrt(paths))}
+
+
+def quantlib_european_price(
+    spot: float,
+    strike: float,
+    t: float,
+    rate: float,
+    vol: float,
+    option_type: Union[OptionType, str] = OptionType.CALL,
+    dividend: float = 0.0,
+) -> Optional[float]:
+    """Price a European option with QuantLib when it is installed.
+
+    Used as an independent reference implementation; returns ``None`` when
+    QuantLib is unavailable so callers can degrade gracefully.
+    """
+    try:
+        import QuantLib as ql  # type: ignore
+    except ImportError:  # pragma: no cover - optional dependency
+        return None
+    today = ql.Date(1, 1, 2025)
+    ql.Settings.instance().evaluationDate = today
+    days = int(round(t * 365))
+    maturity = today + days
+    kind = ql.Option.Call if OptionType(option_type) is OptionType.CALL else ql.Option.Put
+    payoff = ql.PlainVanillaPayoff(kind, strike)
+    exercise = ql.EuropeanExercise(maturity)
+    dc = ql.Actual365Fixed()
+    spot_h = ql.QuoteHandle(ql.SimpleQuote(spot))
+    rate_h = ql.YieldTermStructureHandle(ql.FlatForward(today, rate, dc))
+    div_h = ql.YieldTermStructureHandle(ql.FlatForward(today, dividend, dc))
+    vol_h = ql.BlackVolTermStructureHandle(ql.BlackConstantVol(today, ql.NullCalendar(), vol, dc))
+    process = ql.BlackScholesMertonProcess(spot_h, div_h, rate_h, vol_h)
+    option = ql.VanillaOption(payoff, exercise)
+    option.setPricingEngine(ql.AnalyticEuropeanEngine(process))
+    return float(option.NPV())
+
+
+def option_strategy_payoff(legs: Sequence[Mapping[str, Any]], spot_range: ArrayLike) -> dict[str, Any]:
+    """Payoff at expiry of a multi-leg option strategy.
+
+    Each leg: ``{"type": "call"|"put"|"stock", "strike": K, "quantity": q,
+    "premium": p}`` where positive quantity means long.
+    """
+    s = as_array(spot_range, "spot_range")
+    total = np.zeros_like(s)
+    net_premium = 0.0
+    for leg in legs:
+        qty = float(leg.get("quantity", 1))
+        premium = float(leg.get("premium", 0.0))
+        kind = leg.get("type", "call")
+        if kind == "stock":
+            total += qty * (s - premium)
+            continue
+        k = float(leg["strike"])
+        intrinsic = np.maximum(s - k, 0) if kind == "call" else np.maximum(k - s, 0)
+        total += qty * (intrinsic - premium)
+        net_premium += qty * premium
+    breakevens = []
+    for i in range(len(s) - 1):
+        if total[i] == 0:
+            breakevens.append(float(s[i]))
+        elif total[i] * total[i + 1] < 0:
+            breakevens.append(float(s[i] - total[i] * (s[i + 1] - s[i]) / (total[i + 1] - total[i])))
+    return {"spot": s.tolist(), "payoff": total.tolist(), "max_profit": float(total.max()),
+            "max_loss": float(total.min()), "breakevens": breakevens, "net_premium": net_premium}
