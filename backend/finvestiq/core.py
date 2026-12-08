@@ -483,3 +483,349 @@ class ResultBase:
 
     def to_dict(self) -> dict:
         return {f.name: to_jsonable(getattr(self, f.name)) for f in dataclasses.fields(self)}
+
+
+# =============================================================================
+# SECTION 2. NUMERIC UTILITIES AND DAY-COUNT CONVENTIONS
+# =============================================================================
+
+
+def safe_divide(numerator: float, denominator: float, default: float = float("nan")) -> float:
+    """Divide two numbers, returning ``default`` when the denominator is ~0."""
+    try:
+        num = float(numerator)
+        den = float(denominator)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num) or not math.isfinite(den) or abs(den) < EPSILON:
+        return default
+    return num / den
+
+
+def pct_change(current: float, previous: float) -> float:
+    """Percentage change from ``previous`` to ``current``.
+
+    Uses the absolute value of the base so that a move from -100 to -50
+    is reported as an improvement (+50%).
+    """
+    if previous is None or current is None:
+        return float("nan")
+    return safe_divide(float(current) - float(previous), abs(float(previous)))
+
+
+def cagr(begin_value: float, end_value: float, years: float) -> float:
+    """Compound annual growth rate between two values."""
+    ensure_positive(years, "years")
+    if begin_value <= 0 or end_value <= 0:
+        raise ValidationError("CAGR requires positive begin and end values")
+    return (end_value / begin_value) ** (1.0 / years) - 1.0
+
+
+def round_to(value: float, digits: int = 4) -> float:
+    """Round a value while passing NaN through untouched."""
+    if value is None or not math.isfinite(value):
+        return value
+    return round(float(value), digits)
+
+
+def clamp(value: float, low: float, high: float) -> float:
+    """Clamp ``value`` into ``[low, high]``."""
+    return max(low, min(high, value))
+
+
+def is_close(a: float, b: float, rel: float = 1e-9, abs_tol: float = 1e-12) -> bool:
+    """Float comparison helper used by the test suite and validators."""
+    return math.isclose(a, b, rel_tol=rel, abs_tol=abs_tol)
+
+
+def annualize_return(periodic_return: float, periods: int) -> float:
+    """Geometrically annualise a periodic return."""
+    return (1.0 + periodic_return) ** periods - 1.0
+
+
+def deannualize_return(annual_return: float, periods: int) -> float:
+    """Convert an annual return into an equivalent periodic return."""
+    return (1.0 + annual_return) ** (1.0 / periods) - 1.0
+
+
+def annualize_volatility(periodic_vol: float, periods: int) -> float:
+    """Scale periodic volatility to annual using the square-root-of-time rule."""
+    return periodic_vol * math.sqrt(periods)
+
+
+def effective_annual_rate(nominal_rate: float, compounding: int) -> float:
+    """Effective annual rate from a nominal rate compounded ``m`` times."""
+    ensure_int(compounding, "compounding", minimum=1)
+    return (1.0 + nominal_rate / compounding) ** compounding - 1.0
+
+
+def nominal_rate_from_effective(effective_rate: float, compounding: int) -> float:
+    """Nominal annual rate that produces ``effective_rate``."""
+    ensure_int(compounding, "compounding", minimum=1)
+    return compounding * ((1.0 + effective_rate) ** (1.0 / compounding) - 1.0)
+
+
+def continuous_to_discrete(rate: float) -> float:
+    """Convert a continuously compounded rate into an annual effective rate."""
+    return math.exp(rate) - 1.0
+
+
+def discrete_to_continuous(rate: float) -> float:
+    """Convert an annual effective rate into a continuously compounded rate."""
+    require(rate > -1.0, "rate must be greater than -100%")
+    return math.log1p(rate)
+
+
+def real_rate(nominal: float, inflation: float) -> float:
+    """Fisher equation: exact real rate from nominal rate and inflation."""
+    return (1.0 + nominal) / (1.0 + inflation) - 1.0
+
+
+def weighted_average(values: ArrayLike, weights: ArrayLike) -> float:
+    """Weighted arithmetic mean."""
+    v = as_array(values, "values")
+    w = as_array(weights, "weights")
+    ensure_same_length(v, w, names=["values", "weights"])
+    total = w.sum()
+    require(abs(total) > EPSILON, "weights must not sum to zero")
+    return float(np.dot(v, w) / total)
+
+
+def geometric_mean(values: ArrayLike) -> float:
+    """Geometric mean of strictly positive values."""
+    arr = as_array(values)
+    require(bool(np.all(arr > 0)), "geometric mean requires positive values")
+    return float(np.exp(np.mean(np.log(arr))))
+
+
+def harmonic_mean(values: ArrayLike) -> float:
+    """Harmonic mean of strictly positive values (used for P/E averages)."""
+    arr = as_array(values)
+    require(bool(np.all(arr > 0)), "harmonic mean requires positive values")
+    return float(len(arr) / np.sum(1.0 / arr))
+
+
+def winsorize(values: ArrayLike, lower: float = 0.01, upper: float = 0.99) -> np.ndarray:
+    """Clip a series at its lower / upper quantiles."""
+    arr = as_array(values)
+    require(0 <= lower < upper <= 1, "quantiles must satisfy 0 <= lower < upper <= 1")
+    lo, hi = np.quantile(arr, [lower, upper])
+    return np.clip(arr, lo, hi)
+
+
+def zscore(values: ArrayLike, ddof: int = 1) -> np.ndarray:
+    """Standardise a series to zero mean and unit variance."""
+    arr = as_array(values, min_length=2)
+    sd = arr.std(ddof=ddof)
+    if sd < EPSILON:
+        return np.zeros_like(arr)
+    return (arr - arr.mean()) / sd
+
+
+def rank_percentile(values: ArrayLike) -> np.ndarray:
+    """Percentile rank (0-1) of each element using average ranks."""
+    arr = as_array(values)
+    if arr.size == 1:
+        return np.array([0.5])
+    ranks = sstats.rankdata(arr, method="average")
+    return (ranks - 1) / (arr.size - 1)
+
+
+def rolling_apply(values: ArrayLike, window: int, func: Callable[[np.ndarray], float]) -> np.ndarray:
+    """Apply ``func`` over a trailing window; leading values are NaN."""
+    arr = np.asarray(values, dtype=float)
+    ensure_int(window, "window", minimum=1)
+    out = np.full(arr.shape, np.nan)
+    for i in range(window - 1, len(arr)):
+        out[i] = func(arr[i - window + 1 : i + 1])
+    return out
+
+
+def linear_interpolate(x: float, xs: Sequence[float], ys: Sequence[float]) -> float:
+    """Piecewise linear interpolation with flat extrapolation."""
+    require(len(xs) == len(ys) and len(xs) > 0, "xs and ys must be non-empty and equal length")
+    if x <= xs[0]:
+        return float(ys[0])
+    if x >= xs[-1]:
+        return float(ys[-1])
+    idx = bisect.bisect_right(xs, x)
+    x0, x1 = xs[idx - 1], xs[idx]
+    y0, y1 = ys[idx - 1], ys[idx]
+    return float(y0 + (y1 - y0) * (x - x0) / (x1 - x0))
+
+
+def nearest_psd(matrix: np.ndarray, epsilon: float = 1e-10) -> np.ndarray:
+    """Project a symmetric matrix onto the PSD cone by clipping eigenvalues."""
+    mat = as_matrix(matrix, square=True)
+    sym = (mat + mat.T) / 2.0
+    vals, vecs = np.linalg.eigh(sym)
+    vals = np.clip(vals, epsilon, None)
+    out = vecs @ np.diag(vals) @ vecs.T
+    return (out + out.T) / 2.0
+
+
+def bisection(
+    func: Callable[[float], float],
+    low: float,
+    high: float,
+    *,
+    tol: float = 1e-10,
+    max_iter: int = 500,
+) -> float:
+    """Robust root finder used when Newton-type methods may fail."""
+    f_low = func(low)
+    f_high = func(high)
+    if f_low == 0:
+        return low
+    if f_high == 0:
+        return high
+    if f_low * f_high > 0:
+        raise ConvergenceError("root is not bracketed", details={"low": low, "high": high})
+    for _ in range(max_iter):
+        mid = 0.5 * (low + high)
+        f_mid = func(mid)
+        if abs(f_mid) < tol or (high - low) / 2 < tol:
+            return mid
+        if f_low * f_mid < 0:
+            high, f_high = mid, f_mid
+        else:
+            low, f_low = mid, f_mid
+    raise ConvergenceError("bisection did not converge")
+
+
+def newton_raphson(
+    func: Callable[[float], float],
+    derivative: Callable[[float], float],
+    x0: float,
+    *,
+    tol: float = 1e-10,
+    max_iter: int = 100,
+) -> float:
+    """Newton-Raphson iteration raising :class:`ConvergenceError` on failure."""
+    x = x0
+    for _ in range(max_iter):
+        fx = func(x)
+        dfx = derivative(x)
+        if abs(dfx) < EPSILON:
+            raise ConvergenceError("zero derivative encountered", details={"x": x})
+        step = fx / dfx
+        x -= step
+        if abs(step) < tol:
+            return x
+    raise ConvergenceError("Newton-Raphson did not converge", details={"last": x})
+
+
+# ---------------------------------------------------------------------------
+# Dates and day counts
+# ---------------------------------------------------------------------------
+
+
+class DayCount(str, enum.Enum):
+    """Supported day-count conventions."""
+
+    ACT_360 = "ACT/360"
+    ACT_365 = "ACT/365F"
+    ACT_ACT = "ACT/ACT"
+    THIRTY_360 = "30/360"
+
+
+def parse_date(value: Union[str, _dt.date, _dt.datetime]) -> _dt.date:
+    """Parse ISO formatted strings into :class:`datetime.date`."""
+    if isinstance(value, _dt.datetime):
+        return value.date()
+    if isinstance(value, _dt.date):
+        return value
+    try:
+        return _dt.date.fromisoformat(str(value)[:10])
+    except ValueError as exc:
+        raise ValidationError(f"invalid date '{value}'") from exc
+
+
+def year_fraction(
+    start: Union[str, _dt.date],
+    end: Union[str, _dt.date],
+    convention: Union[DayCount, str] = DayCount.ACT_365,
+) -> float:
+    """Year fraction between two dates under a day-count convention."""
+    d1, d2 = parse_date(start), parse_date(end)
+    conv = DayCount(convention)
+    if conv is DayCount.ACT_360:
+        return (d2 - d1).days / 360.0
+    if conv is DayCount.ACT_365:
+        return (d2 - d1).days / 365.0
+    if conv is DayCount.THIRTY_360:
+        day1 = min(d1.day, 30)
+        day2 = d2.day
+        if day1 == 30 and day2 == 31:
+            day2 = 30
+        return (360 * (d2.year - d1.year) + 30 * (d2.month - d1.month) + (day2 - day1)) / 360.0
+    # ACT/ACT ISDA: split by calendar year
+    if d1 == d2:
+        return 0.0
+    sign = 1.0
+    if d2 < d1:
+        d1, d2, sign = d2, d1, -1.0
+    total = 0.0
+    current = d1
+    while current.year < d2.year:
+        year_end = _dt.date(current.year + 1, 1, 1)
+        days_in_year = 366 if calendar.isleap(current.year) else 365
+        total += (year_end - current).days / days_in_year
+        current = year_end
+    days_in_year = 366 if calendar.isleap(d2.year) else 365
+    total += (d2 - current).days / days_in_year
+    return sign * total
+
+
+def add_months(date: _dt.date, months: int) -> _dt.date:
+    """Add calendar months, clamping the day to the month length."""
+    month_index = date.month - 1 + months
+    year = date.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(date.day, calendar.monthrange(year, month)[1])
+    return _dt.date(year, month, day)
+
+
+def is_business_day(date: _dt.date, holidays: Optional[set] = None) -> bool:
+    """True for weekdays that are not in ``holidays``."""
+    return date.weekday() < 5 and (not holidays or date not in holidays)
+
+
+def business_days_between(start: _dt.date, end: _dt.date, holidays: Optional[set] = None) -> int:
+    """Count business days in ``[start, end)``."""
+    count = 0
+    current = start
+    step = _dt.timedelta(days=1)
+    while current < end:
+        if is_business_day(current, holidays):
+            count += 1
+        current += step
+    return count
+
+
+def business_day_range(start: _dt.date, periods: int, holidays: Optional[set] = None) -> list[_dt.date]:
+    """Generate ``periods`` consecutive business days starting at ``start``."""
+    out: list[_dt.date] = []
+    current = start
+    while len(out) < periods:
+        if is_business_day(current, holidays):
+            out.append(current)
+        current += _dt.timedelta(days=1)
+    return out
+
+
+def coupon_schedule(
+    issue: _dt.date,
+    maturity: _dt.date,
+    frequency: int = 2,
+) -> list[_dt.date]:
+    """Generate coupon dates backwards from maturity."""
+    ensure_int(frequency, "frequency", minimum=1)
+    require(maturity > issue, "maturity must be after issue")
+    months = 12 // frequency
+    dates = []
+    current = maturity
+    while current > issue:
+        dates.append(current)
+        current = add_months(current, -months)
+    return sorted(dates)
