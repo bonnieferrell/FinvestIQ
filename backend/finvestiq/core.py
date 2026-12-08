@@ -5197,3 +5197,143 @@ def dcc_correlation_path(x: ArrayLike, y: ArrayLike, a: float = 0.05, b: float =
         e = np.array([za[t], zb[t]])
         q = (1 - a - b) * qbar + a * np.outer(e, e) + b * q
     return out
+
+
+# =============================================================================
+# SECTION 23. VOLATILITY ESTIMATION
+# =============================================================================
+
+
+def close_to_close_volatility(close: ArrayLike, periods: Union[int, str] = "daily") -> float:
+    """Classic volatility of log returns, annualised."""
+    r = log_returns(close)
+    return float(r.std(ddof=1) * math.sqrt(periods_per_year(periods)))
+
+
+def parkinson_volatility(high: ArrayLike, low: ArrayLike, periods: Union[int, str] = "daily") -> float:
+    """Parkinson (1980) high-low range estimator."""
+    h = as_array(high, "high", min_length=2)
+    lo = as_array(low, "low", min_length=2)
+    ensure_same_length(h, lo, names=["high", "low"])
+    require(bool(np.all(h >= lo)) and bool(np.all(lo > 0)), "require high >= low > 0")
+    hl = np.log(h / lo) ** 2
+    return float(math.sqrt(hl.mean() / (4 * math.log(2)) * periods_per_year(periods)))
+
+
+def garman_klass_volatility(open_: ArrayLike, high: ArrayLike, low: ArrayLike, close: ArrayLike,
+                            periods: Union[int, str] = "daily") -> float:
+    """Garman-Klass OHLC volatility estimator."""
+    o, h, lo, c = (as_array(v, n, min_length=2) for v, n in
+                   ((open_, "open"), (high, "high"), (low, "low"), (close, "close")))
+    ensure_same_length(o, h, lo, c, names=["open", "high", "low", "close"])
+    term = 0.5 * np.log(h / lo) ** 2 - (2 * math.log(2) - 1) * np.log(c / o) ** 2
+    return float(math.sqrt(term.mean() * periods_per_year(periods)))
+
+
+def rogers_satchell_volatility(open_: ArrayLike, high: ArrayLike, low: ArrayLike, close: ArrayLike,
+                               periods: Union[int, str] = "daily") -> float:
+    """Rogers-Satchell drift-independent estimator."""
+    o, h, lo, c = (as_array(v, n, min_length=2) for v, n in
+                   ((open_, "open"), (high, "high"), (low, "low"), (close, "close")))
+    term = np.log(h / c) * np.log(h / o) + np.log(lo / c) * np.log(lo / o)
+    return float(math.sqrt(max(term.mean(), 0.0) * periods_per_year(periods)))
+
+
+def yang_zhang_volatility(open_: ArrayLike, high: ArrayLike, low: ArrayLike, close: ArrayLike,
+                          periods: Union[int, str] = "daily") -> float:
+    """Yang-Zhang estimator combining overnight, open-close and RS components."""
+    o, h, lo, c = (as_array(v, n, min_length=3) for v, n in
+                   ((open_, "open"), (high, "high"), (low, "low"), (close, "close")))
+    n = len(c) - 1
+    overnight = np.log(o[1:] / c[:-1])
+    open_close = np.log(c[1:] / o[1:])
+    rs = (np.log(h[1:] / c[1:]) * np.log(h[1:] / o[1:]) + np.log(lo[1:] / c[1:]) * np.log(lo[1:] / o[1:]))
+    k = 0.34 / (1.34 + (n + 1) / (n - 1))
+    var = overnight.var(ddof=1) + k * open_close.var(ddof=1) + (1 - k) * rs.mean()
+    return float(math.sqrt(max(var, 0.0) * periods_per_year(periods)))
+
+
+def ewma_volatility(returns: ArrayLike, lam: float = 0.94, periods: Union[int, str] = "daily") -> np.ndarray:
+    """RiskMetrics EWMA conditional volatility path (annualised)."""
+    r = as_array(returns, "returns", min_length=2)
+    var = np.empty(len(r))
+    var[0] = r[: min(30, len(r))].var(ddof=1) if len(r) > 2 else r[0] ** 2
+    for t in range(1, len(r)):
+        var[t] = lam * var[t - 1] + (1 - lam) * r[t - 1] ** 2
+    return np.sqrt(var * periods_per_year(periods))
+
+
+def rolling_volatility(returns: ArrayLike, window: int = 21, periods: Union[int, str] = "daily") -> np.ndarray:
+    """Rolling annualised volatility."""
+    s = pd.Series(as_array(returns, "returns", min_length=window))
+    return (s.rolling(window).std(ddof=1) * math.sqrt(periods_per_year(periods))).to_numpy()
+
+
+def realized_volatility(intraday_returns: ArrayLike, periods: Union[int, str] = "daily") -> float:
+    """Realised volatility from high-frequency returns of a single period."""
+    r = as_array(intraday_returns, "intraday_returns")
+    return float(math.sqrt(np.sum(r**2) * periods_per_year(periods)))
+
+
+def volatility_cone(returns: ArrayLike, windows: Sequence[int] = (10, 21, 63, 126, 252),
+                    periods: Union[int, str] = "daily") -> list[dict[str, float]]:
+    """Distribution of rolling volatility across horizons (vol cone)."""
+    r = as_array(returns, "returns")
+    rows = []
+    for w in windows:
+        if len(r) < w + 5:
+            continue
+        rv = rolling_volatility(r, w, periods)
+        rv = rv[np.isfinite(rv)]
+        rows.append({
+            "window": w,
+            "min": float(rv.min()),
+            "p25": float(np.quantile(rv, 0.25)),
+            "median": float(np.median(rv)),
+            "p75": float(np.quantile(rv, 0.75)),
+            "max": float(rv.max()),
+            "current": float(rv[-1]),
+        })
+    return rows
+
+
+def volatility_regime(returns: ArrayLike, short: int = 21, long: int = 252) -> dict[str, Any]:
+    """Compare short-term with long-term volatility to label the regime."""
+    r = as_array(returns, "returns", min_length=short + 1)
+    short_vol = float(r[-short:].std(ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR))
+    long_window = r[-long:] if len(r) >= long else r
+    long_vol = float(long_window.std(ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR))
+    ratio = safe_divide(short_vol, long_vol)
+    if ratio > 1.5:
+        regime = "stressed"
+    elif ratio > 1.15:
+        regime = "elevated"
+    elif ratio < 0.75:
+        regime = "calm"
+    else:
+        regime = "normal"
+    return {"short_vol": short_vol, "long_vol": long_vol, "ratio": ratio, "regime": regime}
+
+
+def volatility_term_structure(implied_vols: Mapping[float, float]) -> dict[str, Any]:
+    """Shape analysis of an implied volatility term structure."""
+    tenors = sorted(implied_vols)
+    require(len(tenors) >= 2, "need at least two tenors")
+    vols = [implied_vols[t] for t in tenors]
+    slope = (vols[-1] - vols[0]) / (tenors[-1] - tenors[0])
+    shape = "contango (upward sloping)" if slope > 0.001 else "backwardation (inverted)" if slope < -0.001 else "flat"
+    forward_vars = []
+    for i in range(1, len(tenors)):
+        t0, t1 = tenors[i - 1], tenors[i]
+        fv = (vols[i] ** 2 * t1 - vols[i - 1] ** 2 * t0) / (t1 - t0)
+        forward_vars.append({"from": t0, "to": t1, "forward_vol": math.sqrt(fv) if fv > 0 else float("nan")})
+    return {"tenors": tenors, "vols": vols, "slope": slope, "shape": shape, "forward_vols": forward_vars}
+
+
+def volatility_targeting_leverage(returns: ArrayLike, target_vol: float = 0.10, window: int = 63,
+                                  max_leverage: float = 3.0) -> np.ndarray:
+    """Leverage path that scales exposure to hit a target volatility (lagged one period)."""
+    vol = rolling_volatility(returns, window)
+    lev = np.where(np.isfinite(vol) & (vol > 0), target_vol / vol, 1.0)
+    lev = np.clip(lev, 0.0, max_leverage)
+    return np.concatenate([[1.0], lev[:-1]])
