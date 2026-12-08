@@ -9936,3 +9936,230 @@ def funding_liquidity_coverage(liquid_assets: float, stressed_outflows_30d: floa
     lcr = liquid_assets / stressed_outflows_30d
     return {"coverage_ratio": lcr, "compliant": lcr >= 1.0,
             "buffer": liquid_assets - stressed_outflows_30d}
+
+
+# =============================================================================
+# SECTION 48. MARKET RISK
+# =============================================================================
+
+
+def factor_exposures(asset_returns: Any, factor_returns: Any, *, asset_names: Optional[Sequence[str]] = None,
+                     factor_names: Optional[Sequence[str]] = None) -> pd.DataFrame:
+    """Regression betas of each asset on a set of factors (rows = assets)."""
+    a = as_matrix(asset_returns, "asset_returns", min_rows=10)
+    f = as_matrix(factor_returns, "factor_returns", min_rows=10)
+    require(a.shape[0] == f.shape[0], "asset and factor returns must align")
+    an = list(asset_names) if asset_names else [f"asset_{i + 1}" for i in range(a.shape[1])]
+    fn = list(factor_names) if factor_names else [f"factor_{j + 1}" for j in range(f.shape[1])]
+    x = np.column_stack([np.ones(len(f)), f])
+    beta, *_ = np.linalg.lstsq(x, a, rcond=None)
+    resid = a - x @ beta
+    out = pd.DataFrame(beta[1:].T, index=an, columns=fn)
+    out["alpha"] = beta[0]
+    out["idiosyncratic_vol"] = resid.std(axis=0, ddof=x.shape[1]) * math.sqrt(TRADING_DAYS_PER_YEAR)
+    return out
+
+
+def factor_risk_decomposition(weights: ArrayLike, exposures: Any, factor_cov: Any,
+                              specific_variance: ArrayLike, *, factor_names: Optional[Sequence[str]] = None) -> dict[str, Any]:
+    """Split portfolio variance into factor and specific risk (Barra style)."""
+    w = as_array(weights, "weights")
+    b = as_matrix(exposures, "exposures")
+    fc = as_matrix(factor_cov, "factor_cov", square=True)
+    s = as_array(specific_variance, "specific_variance")
+    require(b.shape == (len(w), fc.shape[0]) and len(s) == len(w), "dimension mismatch")
+    port_exp = b.T @ w
+    factor_var = float(port_exp @ fc @ port_exp)
+    spec_var = float(np.sum(w**2 * s))
+    total = factor_var + spec_var
+    contrib = port_exp * (fc @ port_exp)
+    names = list(factor_names) if factor_names else [f"factor_{j + 1}" for j in range(fc.shape[0])]
+    return {"total_volatility": math.sqrt(total), "factor_volatility": math.sqrt(factor_var),
+            "specific_volatility": math.sqrt(spec_var), "factor_share": factor_var / total,
+            "portfolio_exposures": dict(zip(names, port_exp.tolist())),
+            "factor_contributions_pct": dict(zip(names, (contrib / total).tolist()))}
+
+
+def rate_sensitivity(portfolio_duration: float, portfolio_value: float, convexity: float = 0.0,
+                     shifts_bp: Sequence[float] = (-200, -100, -50, -25, 25, 50, 100, 200)) -> list[dict[str, float]]:
+    """P&L of a fixed income book across parallel yield shifts."""
+    rows = []
+    for bp in shifts_bp:
+        dy = bp / 1e4
+        pct = -portfolio_duration * dy + 0.5 * convexity * dy**2
+        rows.append({"shift_bp": float(bp), "return": pct, "pnl": pct * portfolio_value})
+    return rows
+
+
+def key_rate_durations(cash_flow_times: ArrayLike, cash_flows: ArrayLike, zero_curve: Mapping[float, float],
+                       key_rates: Sequence[float] = (1, 2, 5, 10, 30), bump_bp: float = 1.0) -> dict[float, float]:
+    """Key rate durations using triangular bumps of an annually compounded zero curve."""
+    t = as_array(cash_flow_times, "times")
+    cf = as_array(cash_flows, "cash_flows")
+    tenors = sorted(zero_curve)
+    rates = [zero_curve[k] for k in tenors]
+
+    def price(bumped: Callable[[float], float]) -> float:
+        return float(sum(c / (1 + bumped(x)) ** x for x, c in zip(t, cf)))
+
+    base = price(lambda x: linear_interpolate(x, tenors, rates))
+    keys = list(key_rates)
+    out = {}
+    for i, k in enumerate(keys):
+        left = keys[i - 1] if i > 0 else None
+        right = keys[i + 1] if i + 1 < len(keys) else None
+
+        def weight(x: float, k=k, left=left, right=right) -> float:
+            if x == k:
+                return 1.0
+            if x < k:
+                return 1.0 if left is None else max(0.0, (x - left) / (k - left))
+            return 1.0 if right is None else max(0.0, (right - x) / (right - k))
+
+        up = price(lambda x: linear_interpolate(x, tenors, rates) + weight(x) * bump_bp / 1e4)
+        down = price(lambda x: linear_interpolate(x, tenors, rates) - weight(x) * bump_bp / 1e4)
+        out[float(k)] = (down - up) / (2 * base * bump_bp / 1e4)
+    return out
+
+
+def option_book_greeks(positions: Sequence[Mapping[str, Any]], *, rate: float = 0.04) -> dict[str, float]:
+    """Aggregate Black-Scholes Greeks of an option book.
+
+    Each position: spot, strike, t, vol, type, quantity, multiplier (default 100).
+    """
+    totals = defaultdict(float)
+    for pos in positions:
+        g = black_scholes_greeks(pos["spot"], pos["strike"], pos["t"], rate, pos["vol"], pos.get("type", "call"),
+                                 pos.get("dividend", 0.0))
+        scale = float(pos.get("quantity", 1)) * float(pos.get("multiplier", 100))
+        totals["delta_shares"] += g.delta * scale
+        totals["dollar_delta"] += g.delta * scale * pos["spot"]
+        totals["gamma"] += g.gamma * scale
+        totals["dollar_gamma_1pct"] += 0.5 * g.gamma * scale * (0.01 * pos["spot"]) ** 2
+        totals["vega_per_vol_point"] += g.vega * scale / 100
+        totals["theta_per_day"] += g.theta * scale / 365
+        totals["market_value"] += g.price * scale
+    return dict(totals)
+
+
+def delta_gamma_var(dollar_delta: float, gamma_dollar: float, daily_vol: float, confidence: float = 0.99) -> dict[str, float]:
+    """Delta-gamma (Cornish-Fisher) VaR of an option position for a 1-day horizon.
+
+    ``gamma_dollar`` is d2V/dS2 * S^2 so that dV = delta*S*r + 0.5*gamma*S^2*r^2.
+    """
+    mean = 0.5 * gamma_dollar * daily_vol**2
+    var = (dollar_delta * daily_vol) ** 2 + 0.5 * (gamma_dollar * daily_vol**2) ** 2
+    sd = math.sqrt(var)
+    skew = (3 * dollar_delta**2 * gamma_dollar * daily_vol**4 + gamma_dollar**3 * daily_vol**6) / sd**3 if sd > 0 else 0.0
+    z = cornish_fisher_quantile(1 - confidence, skew, 0.0)
+    return {"delta_normal_var": -sstats.norm.ppf(1 - confidence) * abs(dollar_delta) * daily_vol,
+            "delta_gamma_var": float(-(mean + z * sd)), "skewness": skew}
+
+
+def beta_adjusted_exposure(portfolio: Portfolio) -> dict[str, float]:
+    """Net and gross exposure scaled by each holding's beta (missing beta = 1)."""
+    total = portfolio.total_value
+    net = sum(h.market_value * (h.beta if h.beta is not None else 1.0) for h in portfolio.holdings)
+    gross = sum(abs(h.market_value) * abs(h.beta if h.beta is not None else 1.0) for h in portfolio.holdings)
+    return {"beta_adjusted_net": net / total, "beta_adjusted_gross": gross / total,
+            "portfolio_beta": net / portfolio.invested_value if portfolio.invested_value else 0.0}
+
+
+def hedge_ratio_futures(portfolio_beta_value: float, portfolio_value: float, futures_price: float,
+                        multiplier: float = 50.0, target_beta: float = 0.0) -> dict[str, float]:
+    """Number of index futures contracts to move portfolio beta to a target."""
+    ensure_positive(futures_price, "futures_price")
+    contracts = (target_beta - portfolio_beta_value) * portfolio_value / (futures_price * multiplier)
+    return {"contracts": contracts, "rounded_contracts": float(round(contracts)),
+            "notional": contracts * futures_price * multiplier}
+
+
+def minimum_variance_hedge_ratio(spot_returns: ArrayLike, hedge_returns: ArrayLike) -> dict[str, float]:
+    """h* = Cov(S, F) / Var(F) and the variance reduction it achieves."""
+    s = as_array(spot_returns, "spot_returns", min_length=5)
+    f = as_array(hedge_returns, "hedge_returns", min_length=5)
+    ensure_same_length(s, f, names=["spot", "hedge"])
+    h = float(np.cov(s, f, ddof=1)[0, 1] / np.var(f, ddof=1))
+    hedged = s - h * f
+    return {"hedge_ratio": h, "hedge_effectiveness": float(1 - hedged.var(ddof=1) / s.var(ddof=1))}
+
+
+# =============================================================================
+# SECTION 49. CONCENTRATION RISK
+# =============================================================================
+
+
+def herfindahl_index(weights: ArrayLike) -> float:
+    """Herfindahl-Hirschman index of absolute weights (normalised to sum to one)."""
+    w = np.abs(as_array(weights, "weights"))
+    require(w.sum() > 0, "weights sum to zero")
+    w = w / w.sum()
+    return float(np.sum(w**2))
+
+
+def effective_number_of_holdings(weights: ArrayLike) -> float:
+    """1 / HHI."""
+    return 1.0 / herfindahl_index(weights)
+
+
+def gini_coefficient(weights: ArrayLike) -> float:
+    """Gini coefficient of position sizes (0 = equal, 1 = single position)."""
+    w = np.sort(np.abs(as_array(weights, "weights")))
+    n = len(w)
+    require(w.sum() > 0, "weights sum to zero")
+    idx = np.arange(1, n + 1)
+    return float((2 * np.sum(idx * w) / (n * w.sum())) - (n + 1) / n)
+
+
+def top_n_concentration(weights: Mapping[str, float], n: int = 10) -> dict[str, Any]:
+    """Share of the portfolio in the n largest positions."""
+    ranked = sorted(weights.items(), key=lambda kv: abs(kv[1]), reverse=True)
+    gross = sum(abs(v) for _, v in ranked)
+    require(gross > 0, "weights sum to zero")
+    top = ranked[:n]
+    return {"n": n, "share": sum(abs(v) for _, v in top) / gross, "positions": top}
+
+
+def concentration_report(portfolio: Portfolio, *, single_name_limit: float = 0.10, sector_limit: float = 0.30,
+                         country_limit: float = 0.60) -> dict[str, Any]:
+    """Concentration metrics and limit breaches for a portfolio."""
+    weights = portfolio.weights()
+    w = np.array(list(weights.values()))
+    breaches = []
+    for sym, wt in weights.items():
+        if abs(wt) > single_name_limit:
+            breaches.append({"type": "single_name", "name": sym, "weight": wt, "limit": single_name_limit})
+    sectors = portfolio.group_weights("sector")
+    for sec, wt in sectors.items():
+        if abs(wt) > sector_limit:
+            breaches.append({"type": "sector", "name": sec, "weight": wt, "limit": sector_limit})
+    countries = portfolio.group_weights("country")
+    for ctry, wt in countries.items():
+        if abs(wt) > country_limit:
+            breaches.append({"type": "country", "name": ctry, "weight": wt, "limit": country_limit})
+    return {
+        "hhi": herfindahl_index(w),
+        "effective_holdings": effective_number_of_holdings(w),
+        "gini": gini_coefficient(w) if len(w) > 1 else 1.0,
+        "top_5": top_n_concentration(weights, 5),
+        "top_10": top_n_concentration(weights, 10),
+        "sector_hhi": herfindahl_index(list(sectors.values())),
+        "sector_weights": sectors,
+        "country_weights": countries,
+        "limit_breaches": breaches,
+        "status": "breach" if breaches else "within limits",
+    }
+
+
+def issuer_concentration(exposures: Mapping[str, float], capital: float, limit: float = 0.25) -> list[dict[str, Any]]:
+    """Large exposure check: issuer exposure as a share of capital."""
+    ensure_positive(capital, "capital")
+    rows = [{"issuer": k, "exposure": v, "share_of_capital": v / capital, "breach": v / capital > limit}
+            for k, v in exposures.items()]
+    return sorted(rows, key=lambda r: -r["share_of_capital"])
+
+
+def granularity_adjustment(exposures: ArrayLike, pd_: float = 0.02, lgd: float = 0.45) -> float:
+    """Simplified Gordy granularity add-on proportional to the exposure HHI."""
+    hhi = herfindahl_index(exposures)
+    return float(0.5 * hhi * lgd * (1 + pd_) * 4.83 * pd_ ** 0.5)
