@@ -8,8 +8,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
-from ..core import (FinvestIQError, Holding, Permission, Portfolio, Principal, authorize, export_holdings_csv, get_platform,
-                    import_holdings_csv)
+from ..core import (
+    FinvestIQError,
+    Holding,
+    Permission,
+    Portfolio,
+    Principal,
+    authorize,
+    export_holdings_csv,
+    get_platform,
+    import_holdings_csv,
+)
 from ..database import get_db
 from ..deps import get_principal, require_permission
 

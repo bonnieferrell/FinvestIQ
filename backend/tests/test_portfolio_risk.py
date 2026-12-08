@@ -1,7 +1,6 @@
 """Portfolio optimisation and risk engine tests."""
 
 import numpy as np
-import pandas as pd
 import pytest
 
 from finvestiq import core as c

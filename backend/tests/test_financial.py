@@ -1,8 +1,6 @@
 """Financial intelligence engine validated against independent reference results."""
 
-import math
 
-import numpy as np
 import pytest
 
 from finvestiq import core as c

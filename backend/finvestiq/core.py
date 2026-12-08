@@ -253,13 +253,11 @@ import datetime as _dt
 import enum
 import functools
 import hashlib
-import heapq
 import itertools
 import json
 import logging
 import math
 import re
-import statistics
 import threading
 import time
 import uuid
@@ -269,9 +267,7 @@ from typing import (
     Any,
     Callable,
     Iterable,
-    Iterator,
     Mapping,
-    MutableMapping,
     Optional,
     Sequence,
     Union,
@@ -6244,7 +6240,6 @@ def fit_arima_css(values: ArrayLike, order: tuple[int, int, int] = (1, 0, 0), *,
     p, d, q = order
     x_full = as_array(values, "values", min_length=p + q + d + 10)
     x = difference(x_full, d) if d else x_full
-    n = len(x)
 
     def css(params: np.ndarray) -> float:
         const, phi, theta = params[0], params[1 : 1 + p], params[1 + p :]
@@ -7518,7 +7513,6 @@ def run_strategy_backtest(
     if benchmark is not None:
         bench = benchmark.reindex(prices.index).ffill()
         bench_ret = bench.pct_change().fillna(0.0).to_numpy()[1:]
-        strat_ret = np.asarray(result.returns[1:])
         out["benchmark_metrics"] = backtest_metrics(bench_ret)
         out["excess_return"] = result.metrics["annual_return"] - out["benchmark_metrics"]["annual_return"]
     return out
@@ -18960,25 +18954,41 @@ class ForecastPolicy(ResultBase):
 
 
 def _historical_policy(company: CompanyFinancials, policy: ForecastPolicy) -> ForecastPolicy:
-    """Fill unspecified forecast drivers with averages of the historical periods."""
+    """Fill unspecified forecast drivers with averages of the historical periods.
+
+    Drivers the caller set explicitly are kept; the rest are the mean of the
+    finite historical values, or a conservative default when history is empty.
+    """
     ps = company.periods
+
     def avg(f: Callable[[FinancialPeriod], float], default: float) -> float:
         vals = [f(p) for p in ps]
         vals = [v for v in vals if math.isfinite(v)]
         return float(np.mean(vals)) if vals else default
+
+    def pick(name: str, extractor: Callable[[FinancialPeriod], float], default: float,
+             bounds: Optional[tuple[float, float]] = None) -> float:
+        current = getattr(policy, name)
+        if current is not None:
+            return current
+        value = avg(extractor, default)
+        return clamp(value, *bounds) if bounds else value
+
     return dataclasses.replace(
         policy,
-        gross_margin=policy.gross_margin if policy.gross_margin is not None else avg(lambda p: safe_divide(p.income.gross_profit, p.income.revenue), 0.4),
-        sga_pct=policy.sga_pct if policy.sga_pct is not None else avg(lambda p: safe_divide(p.income.selling_general_admin, p.income.revenue), 0.15),
-        rd_pct=policy.rd_pct if policy.rd_pct is not None else avg(lambda p: safe_divide(p.income.research_development, p.income.revenue), 0.0),
-        da_pct_ppe=policy.da_pct_ppe if policy.da_pct_ppe is not None else avg(lambda p: safe_divide(p.income.depreciation_amortization, p.balance.ppe_net), 0.1),
-        capex_pct_revenue=policy.capex_pct_revenue if policy.capex_pct_revenue is not None else avg(lambda p: safe_divide(abs(p.cash_flow.capital_expenditure), p.income.revenue), 0.05),
-        tax_rate=policy.tax_rate if policy.tax_rate is not None else clamp(avg(lambda p: p.income.effective_tax_rate, 0.25), 0.0, 0.4),
-        dso=policy.dso if policy.dso is not None else avg(lambda p: safe_divide(p.balance.receivables * 365, p.income.revenue), 45),
-        dio=policy.dio if policy.dio is not None else avg(lambda p: safe_divide(p.balance.inventory * 365, p.income.cost_of_revenue), 60),
-        dpo=policy.dpo if policy.dpo is not None else avg(lambda p: safe_divide(p.balance.accounts_payable * 365, p.income.cost_of_revenue), 40),
-        interest_rate=policy.interest_rate if policy.interest_rate is not None else avg(lambda p: safe_divide(p.income.interest_expense, p.balance.total_debt), 0.05),
-        payout_ratio=policy.payout_ratio if policy.payout_ratio is not None else clamp(avg(lambda p: safe_divide(abs(p.cash_flow.dividends_paid), p.income.net_income), 0.0), 0.0, 1.0),
+        gross_margin=pick("gross_margin", lambda p: safe_divide(p.income.gross_profit, p.income.revenue), 0.4),
+        sga_pct=pick("sga_pct", lambda p: safe_divide(p.income.selling_general_admin, p.income.revenue), 0.15),
+        rd_pct=pick("rd_pct", lambda p: safe_divide(p.income.research_development, p.income.revenue), 0.0),
+        da_pct_ppe=pick("da_pct_ppe", lambda p: safe_divide(p.income.depreciation_amortization, p.balance.ppe_net), 0.1),
+        capex_pct_revenue=pick("capex_pct_revenue",
+                               lambda p: safe_divide(abs(p.cash_flow.capital_expenditure), p.income.revenue), 0.05),
+        tax_rate=pick("tax_rate", lambda p: p.income.effective_tax_rate, 0.25, (0.0, 0.4)),
+        dso=pick("dso", lambda p: safe_divide(p.balance.receivables * 365, p.income.revenue), 45),
+        dio=pick("dio", lambda p: safe_divide(p.balance.inventory * 365, p.income.cost_of_revenue), 60),
+        dpo=pick("dpo", lambda p: safe_divide(p.balance.accounts_payable * 365, p.income.cost_of_revenue), 40),
+        interest_rate=pick("interest_rate", lambda p: safe_divide(p.income.interest_expense, p.balance.total_debt), 0.05),
+        payout_ratio=pick("payout_ratio", lambda p: safe_divide(abs(p.cash_flow.dividends_paid), p.income.net_income), 0.0,
+                          (0.0, 1.0)),
     )
 
 
@@ -19920,7 +19930,6 @@ def barrier_option_mc(spot: float, strike: float, barrier: float, t: float, rate
     rng = np.random.default_rng(seed)
     dt = t / steps
     s = np.full(paths, float(spot))
-    alive = np.ones(paths, dtype=bool) if kind.endswith("out") else np.zeros(paths, dtype=bool)
     hit = np.zeros(paths, dtype=bool)
     down = kind.startswith("down")
     for _ in range(steps):
@@ -22941,10 +22950,10 @@ def bootstrap_hazard_rates(cds_spreads: Mapping[float, float], recovery: float =
             prev = tenor
         return math.exp(-total)
 
-    for idx, tenor in enumerate(tenors):
+    for tenor in tenors:
         target = cds_spreads[tenor]
 
-        def mispricing(lam: float) -> float:
+        def mispricing(lam: float, tenor: float = tenor, target: float = target) -> float:
             hazards.append(lam)
             dt = 1 / payments_per_year
             times = np.arange(dt, tenor + 1e-9, dt)
@@ -23733,7 +23742,6 @@ def liquidity_adjusted_expected_shortfall(es_10day_by_class: Mapping[str, float]
     """FRTB-style cascade aggregation of 10-day ES across liquidity horizon buckets."""
     horizons = sorted(set(LIQUIDITY_HORIZONS.values()))
     total_sq = 0.0
-    previous = base_horizon
     detail = {}
     for i, lh in enumerate(horizons):
         es_j = math.sqrt(sum(v**2 for k, v in es_10day_by_class.items() if LIQUIDITY_HORIZONS.get(k, 10) >= lh))
@@ -23741,7 +23749,6 @@ def liquidity_adjusted_expected_shortfall(es_10day_by_class: Mapping[str, float]
         contrib = (es_j * scale) ** 2
         total_sq += contrib
         detail[f"lh_{lh}"] = es_j * scale
-        previous = lh
     return {"liquidity_adjusted_es": math.sqrt(total_sq), "buckets": detail}
 
 
@@ -28013,7 +28020,7 @@ def covenant_compliance_forecast(projections: Sequence[Mapping[str, float]], cov
         e = float(proj["ebitda"]) * shocks[:, t]
         breach = np.zeros(n, dtype=bool)
         detail = {}
-        for name, (kind, limit) in covenants.items():
+        for name, (_direction, limit) in covenants.items():
             if name == "max_leverage":
                 metric = np.where(e > 0, float(proj["net_debt"]) / np.maximum(e, 1e-9), np.inf)
                 b = metric > limit

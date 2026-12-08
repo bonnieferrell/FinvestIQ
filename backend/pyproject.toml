@@ -46,5 +46,18 @@ markers = [
 ]
 
 [tool.ruff]
-line-length = 100
+line-length = 170
 target-version = "py312"
+
+[tool.ruff.lint]
+# Correctness-focused rule set: pyflakes, pycodestyle errors, bugbear and import order.
+select = ["E", "F", "W", "B", "I"]
+ignore = [
+  "B008",  # FastAPI dependency injection uses calls in argument defaults by design
+  "E731",  # small lambdas are used as local formulas in tests
+  "E741",  # single-letter names (l, I) follow the textbook notation of the formulas
+  "B905",  # sequence lengths are validated explicitly with ensure_same_length
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B017"]

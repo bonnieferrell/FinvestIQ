@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
-from ..core import ANALYSIS_KINDS, FinvestIQError, Permission, Principal, get_platform
+from ..core import ANALYSIS_KINDS, Permission, Principal, get_platform
 from ..database import get_db
 from ..deps import client_ip, get_principal, require_permission
 

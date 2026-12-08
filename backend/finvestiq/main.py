@@ -15,8 +15,16 @@ from fastapi.responses import JSONResponse
 from . import __version__
 from .api import analytics, auth, platform, portfolios, users
 from .config import get_settings
-from .core import (ConvergenceError, FinvestIQError, InsufficientDataError, NotFoundError, OptimizationError, PermissionDenied,
-                   RateLimitExceeded, ValidationError)
+from .core import (
+    ConvergenceError,
+    FinvestIQError,
+    InsufficientDataError,
+    NotFoundError,
+    OptimizationError,
+    PermissionDenied,
+    RateLimitExceeded,
+    ValidationError,
+)
 from .database import init_db
 
 logger = logging.getLogger("finvestiq.api")

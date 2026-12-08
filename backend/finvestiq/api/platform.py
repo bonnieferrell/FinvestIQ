@@ -9,9 +9,24 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
-from ..core import (ALERT_METRICS, AlertOperator, CronSchedule, FinvestIQError, Permission, Principal, ReportFormat, Watchlist,
-                    evaluate_rule, get_market_data_provider, get_platform, market_research_report, metric_snapshot,
-                    portfolio_research_report, render_report, watchlist_overview)
+from ..core import (
+    ALERT_METRICS,
+    AlertOperator,
+    CronSchedule,
+    FinvestIQError,
+    Permission,
+    Principal,
+    ReportFormat,
+    Watchlist,
+    evaluate_rule,
+    get_market_data_provider,
+    get_platform,
+    market_research_report,
+    metric_snapshot,
+    portfolio_research_report,
+    render_report,
+    watchlist_overview,
+)
 from ..database import get_db
 from ..deps import get_principal, require_permission
 from .portfolios import _load, to_domain

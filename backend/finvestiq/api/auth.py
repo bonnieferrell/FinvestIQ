@@ -13,8 +13,18 @@ from ..config import get_settings
 from ..core import PLAN_LIMITS, get_platform, slugify
 from ..database import get_db
 from ..deps import client_ip, get_current_user
-from ..security import (MAX_FAILED_LOGINS, TokenError, create_access_token, create_refresh_token, decode_token,
-                        hash_password, is_locked, lockout_until, validate_password, verify_password)
+from ..security import (
+    MAX_FAILED_LOGINS,
+    TokenError,
+    create_access_token,
+    create_refresh_token,
+    decode_token,
+    hash_password,
+    is_locked,
+    lockout_until,
+    validate_password,
+    verify_password,
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
