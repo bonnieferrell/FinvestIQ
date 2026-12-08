@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from functools import lru_cache
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+DEFAULT_SECRET = "change-me-in-production-please-32b"
 
 
 class Settings(BaseSettings):
@@ -31,7 +35,7 @@ class Settings(BaseSettings):
     celery_result_backend: str = "redis://localhost:6379/2"
     celery_eager: bool = True
 
-    secret_key: str = "change-me-in-production-please-32b"
+    secret_key: str = DEFAULT_SECRET
     jwt_algorithm: str = "HS256"
     access_token_minutes: int = 60
     refresh_token_days: int = 7
@@ -45,6 +49,20 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.environment.lower() == "production"
+
+    @model_validator(mode="after")
+    def _check_production_safety(self) -> "Settings":
+        """Refuse to start in production with development defaults."""
+        if self.is_production:
+            if self.secret_key == DEFAULT_SECRET or len(self.secret_key) < 32:
+                raise ValueError("FINVESTIQ_SECRET_KEY must be set to a random value of at least 32 characters in production")
+            if self.database_url.startswith("sqlite"):
+                raise ValueError("FINVESTIQ_DATABASE_URL must point to PostgreSQL in production")
+            if self.debug:
+                raise ValueError("FINVESTIQ_DEBUG must be false in production")
+            if self.celery_eager:
+                raise ValueError("FINVESTIQ_CELERY_EAGER must be false in production so heavy jobs run on workers")
+        return self
 
 
 @lru_cache

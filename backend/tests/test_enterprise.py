@@ -98,3 +98,16 @@ def test_cron_and_ledger():
     assert val["pnl_check"] == pytest.approx(0.0, abs=1e-9)
     with pytest.raises(c.ValidationError):
         ledger.add(c.Transaction("2024-07-01", "sell", "AAPL", 0, 1))
+
+
+def test_production_settings_reject_development_defaults():
+    import pytest as _pytest
+    from pydantic import ValidationError as SettingsError
+
+    from finvestiq.config import Settings
+
+    with _pytest.raises(SettingsError):
+        Settings(environment="production")
+    ok = Settings(environment="production", secret_key="x" * 48, database_url="postgresql+psycopg://u:p@db/finvestiq",
+                  celery_eager=False)
+    assert ok.is_production
