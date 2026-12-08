@@ -13825,3 +13825,405 @@ def explain(obj: Any, **kwargs: Any) -> str:
     if isinstance(obj, RatioValue):
         return explain_ratio(obj.name, obj.value, obj.benchmark)
     raise ValidationError(f"no explanation available for {type(obj).__name__}")
+
+
+# =============================================================================
+# SECTION 69. ACCESS CONTROL
+# =============================================================================
+
+
+class Role(str, enum.Enum):
+    VIEWER = "viewer"
+    ANALYST = "analyst"
+    PORTFOLIO_MANAGER = "portfolio_manager"
+    RISK_MANAGER = "risk_manager"
+    ORG_ADMIN = "org_admin"
+    SUPER_ADMIN = "super_admin"
+
+
+class Permission(str, enum.Enum):
+    VIEW_MARKET_DATA = "market:view"
+    RUN_ANALYTICS = "analytics:run"
+    RUN_SIMULATIONS = "simulations:run"
+    VIEW_PORTFOLIOS = "portfolios:view"
+    EDIT_PORTFOLIOS = "portfolios:edit"
+    DELETE_PORTFOLIOS = "portfolios:delete"
+    OPTIMIZE_PORTFOLIOS = "portfolios:optimize"
+    VIEW_RISK = "risk:view"
+    MANAGE_RISK_LIMITS = "risk:limits"
+    SAVE_ANALYSES = "analyses:save"
+    VIEW_REPORTS = "reports:view"
+    GENERATE_REPORTS = "reports:generate"
+    USE_AI_ASSISTANT = "ai:use"
+    MANAGE_USERS = "users:manage"
+    MANAGE_ORGANIZATION = "org:manage"
+    VIEW_AUDIT_LOG = "audit:view"
+    MANAGE_PLATFORM = "platform:manage"
+
+
+ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {}
+_viewer = frozenset({Permission.VIEW_MARKET_DATA, Permission.VIEW_PORTFOLIOS, Permission.VIEW_REPORTS,
+                     Permission.VIEW_RISK})
+_analyst = _viewer | {Permission.RUN_ANALYTICS, Permission.RUN_SIMULATIONS, Permission.SAVE_ANALYSES,
+                      Permission.GENERATE_REPORTS, Permission.USE_AI_ASSISTANT}
+_pm = _analyst | {Permission.EDIT_PORTFOLIOS, Permission.DELETE_PORTFOLIOS, Permission.OPTIMIZE_PORTFOLIOS}
+_risk = _analyst | {Permission.MANAGE_RISK_LIMITS, Permission.OPTIMIZE_PORTFOLIOS}
+_org_admin = _pm | _risk | {Permission.MANAGE_USERS, Permission.MANAGE_ORGANIZATION, Permission.VIEW_AUDIT_LOG}
+ROLE_PERMISSIONS.update({
+    Role.VIEWER: _viewer,
+    Role.ANALYST: frozenset(_analyst),
+    Role.PORTFOLIO_MANAGER: frozenset(_pm),
+    Role.RISK_MANAGER: frozenset(_risk),
+    Role.ORG_ADMIN: frozenset(_org_admin),
+    Role.SUPER_ADMIN: frozenset(Permission),
+})
+
+ROLE_HIERARCHY: dict[Role, int] = {Role.VIEWER: 10, Role.ANALYST: 20, Role.PORTFOLIO_MANAGER: 30,
+                                   Role.RISK_MANAGER: 30, Role.ORG_ADMIN: 40, Role.SUPER_ADMIN: 50}
+
+
+@dataclass
+class Principal(ResultBase):
+    """The authenticated actor making a request."""
+
+    user_id: str
+    organization_id: Optional[str]
+    roles: list[Role]
+    extra_permissions: list[Permission] = field(default_factory=list)
+    denied_permissions: list[Permission] = field(default_factory=list)
+    is_active: bool = True
+
+    @property
+    def permissions(self) -> frozenset[Permission]:
+        perms: set[Permission] = set()
+        for role in self.roles:
+            perms |= ROLE_PERMISSIONS[Role(role)]
+        perms |= set(self.extra_permissions)
+        perms -= set(self.denied_permissions)
+        return frozenset(perms)
+
+    @property
+    def highest_role(self) -> Role:
+        return max((Role(r) for r in self.roles), key=lambda r: ROLE_HIERARCHY[r], default=Role.VIEWER)
+
+    def has(self, permission: Union[Permission, str]) -> bool:
+        return self.is_active and Permission(permission) in self.permissions
+
+
+def authorize(principal: Principal, permission: Union[Permission, str], *,
+              resource_org_id: Optional[str] = None, resource_owner_id: Optional[str] = None) -> None:
+    """Raise :class:`PermissionDenied` unless the principal may perform the action.
+
+    Organisation isolation is enforced: only super admins may act on
+    resources that belong to another organisation.  Owners may always view
+    their own resources.
+    """
+    if not principal.is_active:
+        raise PermissionDenied("account is disabled")
+    perm = Permission(permission)
+    is_super = Role.SUPER_ADMIN in [Role(r) for r in principal.roles]
+    if resource_org_id is not None and resource_org_id != principal.organization_id and not is_super:
+        raise PermissionDenied("resource belongs to another organization")
+    if resource_owner_id is not None and resource_owner_id == principal.user_id and perm.value.endswith(":view"):
+        return
+    if not principal.has(perm):
+        raise PermissionDenied(f"missing permission '{perm.value}'",
+                               details={"required": perm.value, "roles": [Role(r).value for r in principal.roles]})
+
+
+def can_assign_role(actor: Principal, role: Union[Role, str]) -> bool:
+    """Actors may only grant roles strictly below their own level (super admins grant anything)."""
+    target = Role(role)
+    if Role.SUPER_ADMIN in [Role(r) for r in actor.roles]:
+        return True
+    if not actor.has(Permission.MANAGE_USERS):
+        return False
+    return ROLE_HIERARCHY[target] < ROLE_HIERARCHY[actor.highest_role]
+
+
+def requires(permission: Union[Permission, str]) -> Callable:
+    """Decorator for service functions whose first argument is a Principal."""
+    def decorator(func: Callable) -> Callable:
+        @functools.wraps(func)
+        def wrapper(principal: Principal, *args: Any, **kwargs: Any) -> Any:
+            authorize(principal, permission)
+            return func(principal, *args, **kwargs)
+        wrapper.required_permission = Permission(permission)  # type: ignore[attr-defined]
+        return wrapper
+    return decorator
+
+
+def permission_matrix() -> dict[str, list[str]]:
+    """Role -> sorted permission values (for the admin dashboard)."""
+    return {role.value: sorted(p.value for p in perms) for role, perms in ROLE_PERMISSIONS.items()}
+
+
+_PASSWORD_RULES: list[tuple[str, str]] = [
+    (r".{12,}", "at least 12 characters"),
+    (r"[A-Z]", "an uppercase letter"),
+    (r"[a-z]", "a lowercase letter"),
+    (r"\d", "a digit"),
+    (r"[^A-Za-z0-9]", "a symbol"),
+]
+
+
+def password_policy_violations(password: str, *, user_inputs: Sequence[str] = ()) -> list[str]:
+    """List the password policy rules that a password breaks (empty when valid)."""
+    problems = [f"must contain {msg}" for pattern, msg in _PASSWORD_RULES if not re.search(pattern, password or "")]
+    lowered = (password or "").lower()
+    for value in user_inputs:
+        token = (value or "").split("@")[0].lower()
+        if len(token) >= 4 and token in lowered:
+            problems.append("must not contain your name or email")
+            break
+    if re.search(r"(.)\1{3,}", password or ""):
+        problems.append("must not repeat the same character four or more times")
+    common = {"password", "123456", "qwerty", "letmein", "welcome", "finvestiq"}
+    if any(c in lowered for c in common):
+        problems.append("must not contain a common password")
+    return problems
+
+
+# =============================================================================
+# SECTION 70. AUDIT AND NOTIFICATIONS
+# =============================================================================
+
+
+@dataclass
+class AuditEvent(ResultBase):
+    event_id: str
+    timestamp: str
+    actor_id: Optional[str]
+    organization_id: Optional[str]
+    action: str
+    resource_type: str
+    resource_id: Optional[str]
+    outcome: str
+    ip_address: Optional[str]
+    details: dict[str, Any]
+    previous_hash: str
+    hash: str
+
+
+class AuditTrail:
+    """Append-only, hash-chained audit log.
+
+    Each event's hash covers its content and the previous event's hash, so
+    any modification or deletion breaks :meth:`verify`.  Sensitive keys in
+    ``details`` are redacted before storage.
+    """
+
+    SENSITIVE_KEYS = frozenset({"password", "token", "secret", "authorization", "api_key", "refresh_token",
+                                "access_token", "hashed_password"})
+
+    def __init__(self, sink: Optional[Callable[[AuditEvent], None]] = None) -> None:
+        self._events: list[AuditEvent] = []
+        self._lock = threading.Lock()
+        self._sink = sink
+
+    @classmethod
+    def redact(cls, details: Mapping[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in details.items():
+            if k.lower() in cls.SENSITIVE_KEYS:
+                out[k] = "[REDACTED]"
+            elif isinstance(v, Mapping):
+                out[k] = cls.redact(v)
+            else:
+                out[k] = v
+        return out
+
+    @staticmethod
+    def _digest(payload: Mapping[str, Any]) -> str:
+        return hashlib.sha256(json.dumps(to_jsonable(payload), sort_keys=True).encode()).hexdigest()
+
+    def record(self, action: str, resource_type: str, *, actor_id: Optional[str] = None,
+               organization_id: Optional[str] = None, resource_id: Optional[str] = None, outcome: str = "success",
+               ip_address: Optional[str] = None, details: Optional[Mapping[str, Any]] = None,
+               timestamp: Optional[str] = None) -> AuditEvent:
+        require(bool(action) and bool(resource_type), "action and resource type are required")
+        require(outcome in {"success", "failure", "denied"}, "outcome must be success, failure or denied")
+        with self._lock:
+            prev = self._events[-1].hash if self._events else "0" * 64
+            body = {
+                "event_id": str(uuid.uuid4()),
+                "timestamp": timestamp or _dt.datetime.now(_dt.timezone.utc).isoformat(),
+                "actor_id": actor_id, "organization_id": organization_id, "action": action,
+                "resource_type": resource_type, "resource_id": resource_id, "outcome": outcome,
+                "ip_address": ip_address, "details": self.redact(details or {}), "previous_hash": prev,
+            }
+            event = AuditEvent(**body, hash=self._digest(body))
+            self._events.append(event)
+        if self._sink:
+            try:
+                self._sink(event)
+            except Exception:  # noqa: BLE001 - sinks must never break the caller
+                logger.exception("audit sink failed")
+        return event
+
+    def verify(self) -> dict[str, Any]:
+        prev = "0" * 64
+        for i, ev in enumerate(self._events):
+            body = {k: v for k, v in ev.to_dict().items() if k != "hash"}
+            if ev.previous_hash != prev or self._digest(body) != ev.hash:
+                return {"valid": False, "broken_at": i, "event_id": ev.event_id}
+            prev = ev.hash
+        return {"valid": True, "events": len(self._events)}
+
+    def query(self, *, actor_id: Optional[str] = None, organization_id: Optional[str] = None,
+              action: Optional[str] = None, resource_type: Optional[str] = None, outcome: Optional[str] = None,
+              since: Optional[str] = None, limit: int = 100) -> list[AuditEvent]:
+        out = []
+        for ev in reversed(self._events):
+            if actor_id and ev.actor_id != actor_id:
+                continue
+            if organization_id and ev.organization_id != organization_id:
+                continue
+            if action and not ev.action.startswith(action):
+                continue
+            if resource_type and ev.resource_type != resource_type:
+                continue
+            if outcome and ev.outcome != outcome:
+                continue
+            if since and ev.timestamp < since:
+                continue
+            out.append(ev)
+            if len(out) >= limit:
+                break
+        return out
+
+    def summary(self) -> dict[str, Any]:
+        actions = Counter(ev.action for ev in self._events)
+        outcomes = Counter(ev.outcome for ev in self._events)
+        return {"events": len(self._events), "by_action": dict(actions.most_common(20)),
+                "by_outcome": dict(outcomes), "denied_last_100": sum(1 for ev in self._events[-100:] if ev.outcome == "denied")}
+
+    def __len__(self) -> int:
+        return len(self._events)
+
+
+class NotificationChannel(str, enum.Enum):
+    IN_APP = "in_app"
+    EMAIL = "email"
+    WEBHOOK = "webhook"
+
+
+class NotificationPriority(str, enum.Enum):
+    LOW = "low"
+    NORMAL = "normal"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+
+@dataclass
+class Notification(ResultBase):
+    notification_id: str
+    user_id: str
+    title: str
+    message: str
+    category: str
+    priority: NotificationPriority
+    channels: list[NotificationChannel]
+    created_at: str
+    read: bool = False
+    data: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class NotificationPreferences(ResultBase):
+    channels: dict[str, list[NotificationChannel]] = field(default_factory=dict)
+    muted_categories: list[str] = field(default_factory=list)
+    minimum_priority: NotificationPriority = NotificationPriority.LOW
+    quiet_hours: Optional[tuple[int, int]] = None
+
+
+_PRIORITY_ORDER = {NotificationPriority.LOW: 0, NotificationPriority.NORMAL: 1, NotificationPriority.HIGH: 2,
+                   NotificationPriority.CRITICAL: 3}
+
+
+class NotificationService:
+    """In-process notification router with per-user preferences.
+
+    Delivery to external channels goes through pluggable transports
+    (callables) so the service is testable without an SMTP server.
+    """
+
+    def __init__(self) -> None:
+        self._inbox: dict[str, list[Notification]] = defaultdict(list)
+        self._prefs: dict[str, NotificationPreferences] = {}
+        self._transports: dict[NotificationChannel, Callable[[Notification], None]] = {}
+        self.delivery_log: list[dict[str, Any]] = []
+
+    def register_transport(self, channel: NotificationChannel, transport: Callable[[Notification], None]) -> None:
+        self._transports[NotificationChannel(channel)] = transport
+
+    def set_preferences(self, user_id: str, prefs: NotificationPreferences) -> None:
+        self._prefs[user_id] = prefs
+
+    def preferences(self, user_id: str) -> NotificationPreferences:
+        return self._prefs.get(user_id, NotificationPreferences())
+
+    def notify(self, user_id: str, title: str, message: str, *, category: str = "general",
+               priority: Union[NotificationPriority, str] = NotificationPriority.NORMAL,
+               data: Optional[Mapping[str, Any]] = None, now: Optional[_dt.datetime] = None) -> Optional[Notification]:
+        prio = NotificationPriority(priority)
+        prefs = self.preferences(user_id)
+        if category in prefs.muted_categories and prio is not NotificationPriority.CRITICAL:
+            return None
+        if _PRIORITY_ORDER[prio] < _PRIORITY_ORDER[NotificationPriority(prefs.minimum_priority)]:
+            return None
+        channels = list(prefs.channels.get(category, [NotificationChannel.IN_APP]))
+        if NotificationChannel.IN_APP not in channels:
+            channels.insert(0, NotificationChannel.IN_APP)
+        ts = now or _dt.datetime.now(_dt.timezone.utc)
+        if prefs.quiet_hours and prio is not NotificationPriority.CRITICAL:
+            start, end = prefs.quiet_hours
+            hour = ts.hour
+            quiet = start <= hour < end if start < end else hour >= start or hour < end
+            if quiet:
+                channels = [NotificationChannel.IN_APP]
+        note = Notification(str(uuid.uuid4()), user_id, title[:200], message[:4000], category, prio, channels,
+                            ts.isoformat(), data=dict(data or {}))
+        self._inbox[user_id].append(note)
+        for ch in channels:
+            if ch is NotificationChannel.IN_APP:
+                continue
+            transport = self._transports.get(ch)
+            status = "skipped"
+            if transport:
+                try:
+                    transport(note)
+                    status = "delivered"
+                except Exception as exc:  # noqa: BLE001
+                    status = f"failed: {exc}"
+            self.delivery_log.append({"notification_id": note.notification_id, "channel": ch.value, "status": status})
+        return note
+
+    def inbox(self, user_id: str, *, unread_only: bool = False, limit: int = 50) -> list[Notification]:
+        items = [n for n in reversed(self._inbox.get(user_id, [])) if not (unread_only and n.read)]
+        return items[:limit]
+
+    def mark_read(self, user_id: str, notification_id: Optional[str] = None) -> int:
+        count = 0
+        for n in self._inbox.get(user_id, []):
+            if (notification_id is None or n.notification_id == notification_id) and not n.read:
+                n.read = True
+                count += 1
+        return count
+
+    def unread_count(self, user_id: str) -> int:
+        return sum(1 for n in self._inbox.get(user_id, []) if not n.read)
+
+    def broadcast(self, user_ids: Iterable[str], title: str, message: str, **kwargs: Any) -> int:
+        return sum(1 for uid in user_ids if self.notify(uid, title, message, **kwargs) is not None)
+
+
+def risk_limit_notifications(report: RiskReport, user_ids: Sequence[str], service: NotificationService) -> int:
+    """Notify portfolio stakeholders about every limit breach in a risk report."""
+    sent = 0
+    for breach in report.limit_breaches:
+        kind = breach.get("type", "limit")
+        msg = f"{report.portfolio}: {kind.replace('_', ' ')} at {breach.get('value')} breaches limit {breach.get('limit')}."
+        sent += service.broadcast(user_ids, "Risk limit breach", msg, category="risk",
+                                  priority=NotificationPriority.HIGH, data=breach)
+    return sent
