@@ -2802,3 +2802,257 @@ def equity_risk_premium_implied(
 
     r = sopt.brentq(value_at, terminal_growth + 1e-4, 1.0)
     return r - risk_free
+
+
+# =============================================================================
+# SECTION 11. DISCOUNTED CASH FLOW VALUATION
+# =============================================================================
+
+
+@dataclass
+class DCFAssumptions(ResultBase):
+    """Driver-based assumptions for a free cash flow to the firm DCF."""
+
+    base_revenue: float
+    revenue_growth: list[float]
+    ebit_margin: list[float]
+    tax_rate: float
+    da_pct_revenue: float
+    capex_pct_revenue: float
+    nwc_pct_revenue: float
+    wacc: float
+    terminal_growth: float = 0.025
+    terminal_method: str = "gordon"
+    exit_multiple: float = 10.0
+    mid_year: bool = True
+    net_debt: float = 0.0
+    minority_interest: float = 0.0
+    non_operating_assets: float = 0.0
+    shares_outstanding: float = 1.0
+
+    def validate(self) -> None:
+        require(self.base_revenue > 0, "base revenue must be positive")
+        require(len(self.revenue_growth) >= 1, "at least one forecast year is required")
+        require(len(self.ebit_margin) in (1, len(self.revenue_growth)),
+                "ebit_margin must have one value or one per forecast year")
+        require(0 <= self.tax_rate < 1, "tax_rate must lie in [0, 1)")
+        require(self.wacc > 0, "wacc must be positive")
+        require(self.terminal_method in {"gordon", "exit_multiple"}, "unknown terminal method")
+        if self.terminal_method == "gordon":
+            require(self.wacc > self.terminal_growth, "wacc must exceed terminal growth")
+        require(self.shares_outstanding > 0, "shares outstanding must be positive")
+
+
+@dataclass
+class DCFYear(ResultBase):
+    year: int
+    revenue: float
+    ebit: float
+    nopat: float
+    depreciation: float
+    capex: float
+    change_in_nwc: float
+    fcff: float
+    discount_factor: float
+    present_value: float
+
+
+@dataclass
+class DCFResult(ResultBase):
+    projections: list[DCFYear]
+    pv_forecast: float
+    terminal_value: float
+    pv_terminal_value: float
+    enterprise_value: float
+    equity_value: float
+    value_per_share: float
+    terminal_value_share: float
+    implied_exit_multiple: float
+    implied_perpetual_growth: float
+
+
+def project_fcff(assumptions: DCFAssumptions) -> list[DCFYear]:
+    """Build year-by-year FCFF projections from the drivers."""
+    a = assumptions
+    a.validate()
+    n = len(a.revenue_growth)
+    margins = a.ebit_margin * n if len(a.ebit_margin) == 1 else a.ebit_margin
+    rows: list[DCFYear] = []
+    revenue = a.base_revenue
+    nwc_prev = a.base_revenue * a.nwc_pct_revenue
+    for t in range(1, n + 1):
+        revenue = revenue * (1 + a.revenue_growth[t - 1])
+        ebit = revenue * margins[t - 1]
+        nopat = ebit * (1 - a.tax_rate)
+        dep = revenue * a.da_pct_revenue
+        capex = revenue * a.capex_pct_revenue
+        nwc = revenue * a.nwc_pct_revenue
+        delta = nwc - nwc_prev
+        nwc_prev = nwc
+        fcff = nopat + dep - capex - delta
+        timing = t - 0.5 if a.mid_year else t
+        df = 1.0 / (1 + a.wacc) ** timing
+        rows.append(DCFYear(t, revenue, ebit, nopat, dep, capex, delta, fcff, df, fcff * df))
+    return rows
+
+
+def dcf_valuation(assumptions: DCFAssumptions) -> DCFResult:
+    """Enterprise and equity value from an FCFF DCF."""
+    a = assumptions
+    rows = project_fcff(a)
+    last = rows[-1]
+    n = len(rows)
+    pv_forecast = sum(r.present_value for r in rows)
+    ebitda_last = last.ebit + last.depreciation
+    if a.terminal_method == "gordon":
+        tv = last.fcff * (1 + a.terminal_growth) / (a.wacc - a.terminal_growth)
+    else:
+        tv = ebitda_last * a.exit_multiple
+    # The terminal value is discounted from the end of the final year, with a
+    # half-year uplift under the mid-year convention for the Gordon method.
+    tv_timing = n - 0.5 if (a.mid_year and a.terminal_method == "gordon") else n
+    pv_tv = tv / (1 + a.wacc) ** tv_timing
+    ev = pv_forecast + pv_tv
+    equity = ev - a.net_debt - a.minority_interest + a.non_operating_assets
+    implied_multiple = safe_divide(tv, ebitda_last)
+    implied_growth = safe_divide(tv * a.wacc - last.fcff, tv + last.fcff)
+    return DCFResult(
+        projections=rows,
+        pv_forecast=pv_forecast,
+        terminal_value=tv,
+        pv_terminal_value=pv_tv,
+        enterprise_value=ev,
+        equity_value=equity,
+        value_per_share=equity / a.shares_outstanding,
+        terminal_value_share=safe_divide(pv_tv, ev),
+        implied_exit_multiple=implied_multiple,
+        implied_perpetual_growth=implied_growth,
+    )
+
+
+def dcf_sensitivity_grid(
+    assumptions: DCFAssumptions,
+    wacc_values: Sequence[float],
+    growth_values: Sequence[float],
+) -> pd.DataFrame:
+    """Value per share across WACC (rows) and terminal growth (columns)."""
+    grid: dict[float, dict[float, float]] = {}
+    for g in growth_values:
+        column: dict[float, float] = {}
+        for w in wacc_values:
+            if w <= g:
+                column[w] = float("nan")
+                continue
+            trial = dataclasses.replace(assumptions, wacc=w, terminal_growth=g)
+            column[w] = dcf_valuation(trial).value_per_share
+        grid[g] = column
+    frame = pd.DataFrame(grid)
+    frame.index.name = "wacc"
+    frame.columns.name = "terminal_growth"
+    return frame
+
+
+def reverse_dcf_growth(assumptions: DCFAssumptions, target_price: float) -> float:
+    """Constant revenue growth rate that justifies ``target_price``."""
+    ensure_positive(target_price, "target_price")
+    n = len(assumptions.revenue_growth)
+
+    def gap(g: float) -> float:
+        trial = dataclasses.replace(assumptions, revenue_growth=[g] * n)
+        return dcf_valuation(trial).value_per_share - target_price
+
+    try:
+        return float(sopt.brentq(gap, -0.5, 2.0))
+    except ValueError as exc:
+        raise ConvergenceError("no growth rate in [-50%, 200%] matches the target price") from exc
+
+
+def fcfe_dcf(
+    fcfe_forecast: ArrayLike,
+    cost_of_equity: float,
+    terminal_growth: float,
+    shares_outstanding: float,
+) -> dict[str, float]:
+    """Equity value directly from forecast free cash flow to equity."""
+    cfs = as_array(fcfe_forecast, "fcfe_forecast")
+    require(cost_of_equity > terminal_growth, "cost of equity must exceed terminal growth")
+    n = len(cfs)
+    pv = float(sum(cfs[t] / (1 + cost_of_equity) ** (t + 1) for t in range(n)))
+    tv = cfs[-1] * (1 + terminal_growth) / (cost_of_equity - terminal_growth)
+    pv_tv = tv / (1 + cost_of_equity) ** n
+    equity = pv + pv_tv
+    return {
+        "pv_forecast": pv,
+        "terminal_value": float(tv),
+        "pv_terminal_value": float(pv_tv),
+        "equity_value": float(equity),
+        "value_per_share": float(equity / shares_outstanding),
+    }
+
+
+def apv_valuation(
+    unlevered_fcf: ArrayLike,
+    unlevered_cost_of_equity: float,
+    terminal_growth: float,
+    debt_schedule: ArrayLike,
+    cost_of_debt: float,
+    tax_rate: float,
+    *,
+    expected_bankruptcy_cost: float = 0.0,
+) -> dict[str, float]:
+    """Adjusted present value: unlevered value + PV of tax shields - distress costs."""
+    fcf = as_array(unlevered_fcf, "unlevered_fcf")
+    debt = as_array(debt_schedule, "debt_schedule")
+    require(len(debt) == len(fcf), "debt schedule must match the forecast horizon")
+    ku = unlevered_cost_of_equity
+    require(ku > terminal_growth, "unlevered cost of equity must exceed growth")
+    n = len(fcf)
+    pv_fcf = float(sum(fcf[t] / (1 + ku) ** (t + 1) for t in range(n)))
+    tv = fcf[-1] * (1 + terminal_growth) / (ku - terminal_growth)
+    unlevered_value = pv_fcf + tv / (1 + ku) ** n
+    shields = debt * cost_of_debt * tax_rate
+    pv_shields = float(sum(shields[t] / (1 + cost_of_debt) ** (t + 1) for t in range(n)))
+    terminal_shield = shields[-1] * (1 + terminal_growth) / (ku - terminal_growth) / (1 + ku) ** n
+    total_shield = pv_shields + terminal_shield
+    return {
+        "unlevered_value": unlevered_value,
+        "pv_tax_shields": total_shield,
+        "expected_bankruptcy_cost": expected_bankruptcy_cost,
+        "apv": unlevered_value + total_shield - expected_bankruptcy_cost,
+    }
+
+
+def dcf_from_company(
+    company: CompanyFinancials,
+    *,
+    wacc_rate: float,
+    years: int = 5,
+    terminal_growth: float = 0.025,
+    growth_fade_to: Optional[float] = None,
+) -> DCFResult:
+    """Auto-calibrate DCF drivers from historical statements and value the firm."""
+    require(len(company.periods) >= 2, "at least two periods are needed to calibrate a DCF")
+    revenues = company.series("income", "revenue")
+    hist_growth = [pct_change(revenues[i], revenues[i - 1]) for i in range(1, len(revenues))]
+    start_growth = float(np.nanmean(hist_growth))
+    end_growth = terminal_growth if growth_fade_to is None else growth_fade_to
+    growth_path = list(np.linspace(start_growth, end_growth, years))
+    latest = company.latest
+    inc, bal, cf = latest.income, latest.balance, latest.cash_flow
+    margin = safe_divide(inc.operating_income, inc.revenue, 0.1)
+    return dcf_valuation(
+        DCFAssumptions(
+            base_revenue=inc.revenue,
+            revenue_growth=growth_path,
+            ebit_margin=[margin],
+            tax_rate=clamp(inc.effective_tax_rate, 0.0, 0.4),
+            da_pct_revenue=safe_divide(inc.depreciation_amortization, inc.revenue, 0.03),
+            capex_pct_revenue=safe_divide(abs(cf.capital_expenditure), inc.revenue, 0.04),
+            nwc_pct_revenue=safe_divide(bal.operating_working_capital, inc.revenue, 0.1),
+            wacc=wacc_rate,
+            terminal_growth=terminal_growth,
+            net_debt=bal.net_debt,
+            minority_interest=bal.minority_interest,
+            shares_outstanding=inc.shares_diluted or inc.shares_basic or 1.0,
+        )
+    )
