@@ -12430,3 +12430,463 @@ def named_entities(text: str) -> dict[str, list[str]]:
     dates = re.findall(r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+\d{4}\b", text)
     return {"tickers": tickers, "companies": companies, "money": [m.strip() for m in money],
             "percentages": [p.strip() for p in percents], "periods": quarters, "dates": dates}
+
+
+# =============================================================================
+# SECTION 62. FINANCIAL METRIC EXTRACTION
+# =============================================================================
+
+METRIC_PATTERNS: dict[str, list[str]] = {
+    "revenue": [r"(?:total\s+)?(?:net\s+)?(?:revenue|revenues|sales|turnover)"],
+    "net_income": [r"net\s+(?:income|earnings|profit)", r"profit\s+attributable"],
+    "operating_income": [r"operating\s+(?:income|profit)", r"\bEBIT\b(?!DA)"],
+    "ebitda": [r"(?:adjusted\s+)?EBITDA"],
+    "gross_margin": [r"gross\s+margin"],
+    "operating_margin": [r"operating\s+margin"],
+    "eps": [r"(?:diluted\s+)?(?:earnings|EPS)\s+per\s+(?:diluted\s+)?share", r"\bdiluted\s+EPS\b", r"\bEPS\b"],
+    "free_cash_flow": [r"free\s+cash\s+flow"],
+    "operating_cash_flow": [r"operating\s+cash\s+flows?",
+                            r"(?:cash\s+(?:flow\s+)?from|net\s+cash\s+provided\s+by)\s+operat\w+(?:\s+activities)?"],
+    "capex": [r"capital\s+expenditures?", r"\bcapex\b"],
+    "dividend": [r"(?:quarterly\s+)?dividend"],
+    "buyback": [r"(?:share\s+)?(?:repurchase|buyback)s?(?:\s+program)?"],
+    "cash": [r"(?<!operating\s)(?<!free\s)cash(?!\s+flow)(?:\s+and\s+(?:cash\s+)?equivalents)?(?:\s+and\s+(?:short-term\s+)?(?:marketable\s+securities|investments))?"],
+    "debt": [r"(?:total|long-term)\s+debt"],
+    "users": [r"(?:monthly\s+)?active\s+users|subscribers|customers"],
+}
+
+_SCALE_WORDS: dict[str, float] = {"thousand": 1e3, "k": 1e3, "million": 1e6, "mn": 1e6, "m": 1e6, "mm": 1e6,
+                                  "billion": 1e9, "bn": 1e9, "b": 1e9, "trillion": 1e12, "tn": 1e12}
+
+_NUMBER_RE = re.compile(
+    r"(?P<neg>\(|-|negative\s)?(?P<cur>US\$|\$|€|£|¥)?\s?(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s?"
+    r"(?P<scale>thousand|million|billion|trillion|mn|bn|tn|mm|[kmb](?![a-z]))?\s?(?P<pct>%|percent|per cent|bps|basis points)?",
+    re.I,
+)
+
+
+@dataclass
+class ExtractedMetric(ResultBase):
+    metric: str
+    value: float
+    unit: str
+    raw: str
+    sentence: str
+    change: Optional[float] = None
+    period: Optional[str] = None
+    confidence: float = 0.5
+
+
+def parse_number(text: str) -> Optional[tuple[float, str]]:
+    """Parse the first number in text into (value, unit) with scale words applied."""
+    m = _NUMBER_RE.search(text)
+    if not m:
+        return None
+    value = float(m.group("num").replace(",", ""))
+    scale = (m.group("scale") or "").lower()
+    pct = (m.group("pct") or "").lower()
+    if pct in {"bps", "basis points"}:
+        return value / 1e4, "ratio"
+    if pct:
+        return value / 100.0, "ratio"
+    value *= _SCALE_WORDS.get(scale, 1.0)
+    if m.group("neg"):
+        value = -value
+    unit = "currency" if m.group("cur") else "number"
+    return value, unit
+
+
+def _change_near(sentence: str, start: int) -> Optional[float]:
+    tail = sentence[start : start + 140]
+    m = re.search(r"\b(up|increased?|rose|grew|growth of|higher by|gain of|down|decreased?|declined?|fell|lower by|"
+                  r"drop of)\b[^.%]{0,25}?(\d+(?:\.\d+)?)\s?(%|percent|bps|basis points)", tail, re.I)
+    if not m:
+        return None
+    val = float(m.group(2)) / (1e4 if m.group(3).lower() in {"bps", "basis points"} else 100.0)
+    return -val if m.group(1).lower().startswith(("down", "decreas", "declin", "fell", "lower", "drop")) else val
+
+
+def extract_metrics(text: str, metrics: Optional[Sequence[str]] = None) -> list[ExtractedMetric]:
+    """Find financial metrics with their values, YoY change and period in free text."""
+    wanted = list(metrics) if metrics else list(METRIC_PATTERNS)
+    period_re = re.compile(r"\b(?:Q[1-4]\s?(?:FY)?\s?'?\d{2,4}|(?:first|second|third|fourth)\s+quarter(?:\s+of)?(?:\s+fiscal)?\s+\d{4}|"
+                           r"(?:fiscal\s+(?:year\s+)?|FY\s?)\d{2,4}|full[- ]year\s+\d{4})\b", re.I)
+    found: list[ExtractedMetric] = []
+    for sentence in split_sentences(text):
+        period_match = period_re.search(sentence)
+        period = period_match.group(0) if period_match else None
+        for metric in wanted:
+            for pattern in METRIC_PATTERNS.get(metric, []):
+                for m in re.finditer(pattern, sentence, re.I):
+                    window = sentence[m.end() : m.end() + 80]
+                    num_match = re.search(r"(?:of|was|were|at|to|reached|totaled|totalled|came in at|:|is|=)?\s*"
+                                          r"((?:\(|-)?(?:US\$|\$|€|£)?\s?\d[\d,]*(?:\.\d+)?\s?"
+                                          r"(?:thousand|million|billion|trillion|mn|bn|[kmb](?![a-z]))?\s?(?:%|percent|bps)?)", window, re.I)
+                    if not num_match:
+                        continue
+                    parsed = parse_number(num_match.group(1))
+                    if not parsed:
+                        continue
+                    value, unit = parsed
+                    if metric.endswith("margin") and unit != "ratio":
+                        continue
+                    confidence = 0.6 + (0.2 if unit in ("currency", "ratio") else 0.0) + (0.1 if period else 0.0)
+                    found.append(ExtractedMetric(metric=metric, value=value, unit=unit,
+                                                 raw=num_match.group(1).strip(), sentence=sentence,
+                                                 change=_change_near(sentence, m.end()), period=period,
+                                                 confidence=min(confidence, 0.95)))
+                    break
+                else:
+                    continue
+                break
+    # Keep the highest-confidence, first-mentioned value per metric and period.
+    best: dict[tuple[str, Optional[str]], ExtractedMetric] = {}
+    for item in found:
+        key = (item.metric, item.period)
+        if key not in best or item.confidence > best[key].confidence:
+            best[key] = item
+    return list(best.values())
+
+
+def metrics_to_dict(items: Sequence[ExtractedMetric]) -> dict[str, float]:
+    """Flatten extracted metrics into ``{metric: value}`` (first period wins)."""
+    out: dict[str, float] = {}
+    for it in items:
+        out.setdefault(it.metric, it.value)
+    return out
+
+
+def extract_tables(text: str) -> list[pd.DataFrame]:
+    """Parse whitespace or pipe delimited numeric tables embedded in text."""
+    tables: list[pd.DataFrame] = []
+    block: list[list[str]] = []
+
+    def flush() -> None:
+        if len(block) >= 2:
+            width = max(len(r) for r in block)
+            rows = [r + [""] * (width - len(r)) for r in block]
+            frame = pd.DataFrame(rows[1:], columns=[c or f"col{i}" for i, c in enumerate(rows[0])])
+            tables.append(frame)
+        block.clear()
+
+    for line in (text or "").splitlines():
+        if "|" in line:
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if all(set(c) <= set("-: ") for c in cells):
+                continue
+            block.append(cells)
+        elif re.search(r"\S+\s{2,}\S+", line) and re.search(r"\d", line):
+            block.append(re.split(r"\s{2,}", line.strip()))
+        else:
+            flush()
+    flush()
+    return tables
+
+
+def guidance_extraction(text: str) -> list[dict[str, Any]]:
+    """Extract numeric guidance ranges such as 'revenue of $10.2 to $10.5 billion'."""
+    out = []
+    pattern = re.compile(r"(revenue|sales|EPS|earnings per share|operating margin|gross margin|capex|capital expenditures|"
+                         r"free cash flow)[^.]{0,60}?(?:between|of|in the range of|to be)?\s*"
+                         r"((?:\$)?\d[\d,]*(?:\.\d+)?)\s*(?:%|billion|million)?\s*(?:to|-|and)\s*((?:\$)?\d[\d,]*(?:\.\d+)?)\s*"
+                         r"(%|billion|million|bn|mn)?", re.I)
+    for sentence in detect_forward_looking(text):
+        for m in pattern.finditer(sentence):
+            scale = (m.group(4) or "").lower()
+            mult = _SCALE_WORDS.get(scale, 1.0)
+            low = float(m.group(2).replace("$", "").replace(",", ""))
+            high = float(m.group(3).replace("$", "").replace(",", ""))
+            if scale == "%":
+                low, high, mult = low / 100, high / 100, 1.0
+            out.append({"metric": m.group(1).lower(), "low": low * mult, "high": high * mult,
+                        "midpoint": (low + high) / 2 * mult, "sentence": sentence})
+    return out
+
+
+# =============================================================================
+# SECTION 63. EARNINGS REPORT SUMMARISATION
+# =============================================================================
+
+
+def _sentence_scores(sentences: Sequence[str], *, damping: float = 0.85, iterations: int = 50) -> np.ndarray:
+    """TextRank over a TF-IDF cosine similarity graph."""
+    if len(sentences) == 1:
+        return np.array([1.0])
+    _, mat = tfidf_vectors(sentences)
+    sim = mat @ mat.T
+    np.fill_diagonal(sim, 0.0)
+    row_sums = sim.sum(axis=1, keepdims=True)
+    trans = np.divide(sim, row_sums, out=np.full_like(sim, 1.0 / len(sentences)), where=row_sums > 0)
+    scores = np.full(len(sentences), 1.0 / len(sentences))
+    for _ in range(iterations):
+        new = (1 - damping) / len(sentences) + damping * trans.T @ scores
+        if np.abs(new - scores).sum() < 1e-9:
+            scores = new
+            break
+        scores = new
+    return scores
+
+
+def extractive_summary(text: str, max_sentences: int = 5, *, boost_numbers: bool = True) -> list[str]:
+    """Pick the most central sentences (TextRank) in their original order.
+
+    Sentences with figures and financial vocabulary receive a small boost so
+    summaries of earnings releases keep the key numbers.
+    """
+    sentences = split_sentences(text)
+    if len(sentences) <= max_sentences:
+        return sentences
+    scores = _sentence_scores(sentences)
+    if boost_numbers:
+        for i, s in enumerate(sentences):
+            if re.search(r"\d", s):
+                scores[i] *= 1.25
+            if re.search(r"\b(revenue|income|margin|EPS|guidance|cash flow|growth)\b", s, re.I):
+                scores[i] *= 1.2
+            if i == 0:
+                scores[i] *= 1.1
+    top = sorted(np.argsort(scores)[::-1][:max_sentences])
+    return [sentences[i] for i in top]
+
+
+@dataclass
+class EarningsSummary(ResultBase):
+    company: Optional[str]
+    period: Optional[str]
+    headline: str
+    key_points: list[str]
+    metrics: dict[str, float]
+    metric_details: list[ExtractedMetric]
+    guidance: list[dict[str, Any]]
+    sentiment: SentimentResult
+    forward_looking: list[str]
+    risks: list[str]
+    beat_miss: dict[str, str]
+
+
+def summarize_earnings_report(text: str, *, company: Optional[str] = None,
+                              consensus: Optional[Mapping[str, float]] = None,
+                              max_points: int = 5) -> EarningsSummary:
+    """Structured summary of an earnings release or call transcript."""
+    require(bool(text and text.strip()), "report text is empty")
+    details = extract_metrics(text)
+    metrics = metrics_to_dict(details)
+    sentiment = lexicon_sentiment(text)
+    entities = named_entities(text)
+    period = next((d.period for d in details if d.period), entities["periods"][0] if entities["periods"] else None)
+    name = company or (entities["companies"][0] if entities["companies"] else None)
+    risks = [s for s in split_sentences(text)
+             if any(t in NEGATIVE_TERMS or t in LITIGIOUS_TERMS for t in tokenize(s))][:5]
+    beat_miss: dict[str, str] = {}
+    for key, expected in (consensus or {}).items():
+        if key in metrics and expected:
+            diff = metrics[key] / expected - 1
+            beat_miss[key] = f"{'beat' if diff > 0.005 else 'miss' if diff < -0.005 else 'in line'} ({diff:+.1%} vs consensus)"
+    parts = []
+    if "revenue" in metrics:
+        rev = next(d for d in details if d.metric == "revenue")
+        chg = f", {rev.change:+.1%} year over year" if rev.change is not None else ""
+        parts.append(f"revenue of {format_money(metrics['revenue'])}{chg}")
+    if "eps" in metrics:
+        parts.append(f"EPS of {metrics['eps']:.2f}")
+    if "net_income" in metrics:
+        parts.append(f"net income of {format_money(metrics['net_income'])}")
+    headline = (f"{name or 'The company'} reported " + ", ".join(parts) if parts
+                else f"{name or 'The company'} report tone is {sentiment.label}")
+    if period:
+        headline += f" for {period}"
+    headline += f"; overall tone is {sentiment.label}."
+    return EarningsSummary(company=name, period=period, headline=headline,
+                           key_points=extractive_summary(text, max_points), metrics=metrics, metric_details=details,
+                           guidance=guidance_extraction(text), sentiment=sentiment,
+                           forward_looking=detect_forward_looking(text)[:5], risks=risks, beat_miss=beat_miss)
+
+
+def format_money(value: float, currency: str = "$") -> str:
+    """Human readable money with K/M/B/T suffixes."""
+    if value is None or not math.isfinite(value):
+        return "n/a"
+    sign = "-" if value < 0 else ""
+    v = abs(value)
+    for threshold, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if v >= threshold:
+            return f"{sign}{currency}{v / threshold:,.2f}{suffix}"
+    return f"{sign}{currency}{v:,.2f}"
+
+
+def format_pct(value: Optional[float], digits: int = 1) -> str:
+    """Percentage formatting that tolerates None / NaN."""
+    if value is None or not math.isfinite(value):
+        return "n/a"
+    return f"{value * 100:.{digits}f}%"
+
+
+def compare_reports(previous_text: str, current_text: str) -> dict[str, Any]:
+    """Language changes between two reports: similarity, tone shift, new risk terms."""
+    prev_tokens = set(tokenize(previous_text))
+    curr_tokens = set(tokenize(current_text))
+    new_negative = sorted((curr_tokens - prev_tokens) & NEGATIVE_TERMS)
+    dropped_positive = sorted((prev_tokens - curr_tokens) & POSITIVE_TERMS)
+    s_prev, s_curr = lexicon_sentiment(previous_text), lexicon_sentiment(current_text)
+    return {"similarity": document_similarity(previous_text, current_text), "tone_change": s_curr.tone - s_prev.tone,
+            "sentiment_change": s_curr.score - s_prev.score, "new_negative_terms": new_negative,
+            "dropped_positive_terms": dropped_positive,
+            "uncertainty_change": s_curr.uncertainty_hits / max(s_curr.word_count, 1)
+            - s_prev.uncertainty_hits / max(s_prev.word_count, 1)}
+
+
+# =============================================================================
+# SECTION 64. FINANCIAL ANOMALY DETECTION
+# =============================================================================
+
+
+def zscore_anomalies(values: ArrayLike, threshold: float = 3.0, *, robust: bool = True) -> list[dict[str, Any]]:
+    """Points whose (robust) z-score exceeds the threshold."""
+    x = as_array(values, "values", min_length=5)
+    if robust:
+        med = np.median(x)
+        mad = np.median(np.abs(x - med)) * 1.4826
+        if mad > 0:
+            z = (x - med) / mad
+        else:
+            # More than half the values are identical: fall back to the mean
+            # absolute deviation so isolated departures are still detected.
+            mean_ad = np.mean(np.abs(x - med)) * 1.2533
+            z = (x - med) / mean_ad if mean_ad > 0 else np.zeros_like(x)
+    else:
+        z = zscore(x)
+    return [{"index": int(i), "value": float(x[i]), "zscore": float(z[i])} for i in np.where(np.abs(z) > threshold)[0]]
+
+
+def iqr_anomalies(values: ArrayLike, k: float = 1.5) -> list[dict[str, Any]]:
+    """Tukey fence outliers."""
+    x = as_array(values, "values", min_length=4)
+    q1, q3 = np.quantile(x, [0.25, 0.75])
+    lo, hi = q1 - k * (q3 - q1), q3 + k * (q3 - q1)
+    return [{"index": int(i), "value": float(x[i]), "side": "high" if x[i] > hi else "low"}
+            for i in np.where((x < lo) | (x > hi))[0]]
+
+
+def isolation_forest_anomalies(features: Any, contamination: float = 0.05, seed: int = 0,
+                               names: Optional[Sequence[str]] = None) -> dict[str, Any]:
+    """Multivariate anomaly detection with scikit-learn's IsolationForest."""
+    x = as_matrix(features, "features", min_rows=10)
+    from sklearn.ensemble import IsolationForest
+
+    model = IsolationForest(contamination=contamination, random_state=seed, n_estimators=200)
+    labels = model.fit_predict(x)
+    scores = -model.score_samples(x)
+    idx = np.where(labels == -1)[0]
+    rows = [{"index": int(i), "score": float(scores[i]), "label": names[i] if names else None} for i in idx]
+    return {"anomalies": sorted(rows, key=lambda r: -r["score"]), "scores": scores.tolist(),
+            "threshold": float(np.min(scores[idx])) if len(idx) else None}
+
+
+def benford_analysis(values: ArrayLike, alpha: float = 0.05) -> dict[str, Any]:
+    """First-digit Benford's law test (chi-square and mean absolute deviation)."""
+    x = np.abs(as_array(values, "values", min_length=50))
+    x = x[x >= 1]
+    require(len(x) >= 50, "at least 50 values >= 1 are required for a Benford test")
+    first = np.array([int(str(int(v))[0]) for v in x])
+    observed = np.array([(first == d).mean() for d in range(1, 10)])
+    expected = np.log10(1 + 1 / np.arange(1, 10))
+    chi2 = float(len(x) * np.sum((observed - expected) ** 2 / expected))
+    p = float(sstats.chi2.sf(chi2, 8))
+    mad = float(np.mean(np.abs(observed - expected)))
+    conformity = ("close conformity" if mad < 0.006 else "acceptable conformity" if mad < 0.012
+                  else "marginal conformity" if mad < 0.015 else "nonconformity")
+    return {"observed": observed.tolist(), "expected": expected.tolist(), "chi_square": chi2, "p_value": p,
+            "mad": mad, "conformity": conformity, "suspicious": p < alpha and mad >= 0.015, "n": int(len(x))}
+
+
+def ratio_anomalies(company_ratios: Mapping[str, float], peer_ratios: Mapping[str, Sequence[float]],
+                    threshold: float = 2.0) -> list[dict[str, Any]]:
+    """Ratios that deviate strongly from the peer distribution (robust z-score)."""
+    out = []
+    for name, value in company_ratios.items():
+        peers = np.asarray(peer_ratios.get(name, []), dtype=float)
+        peers = peers[np.isfinite(peers)]
+        if len(peers) < 3 or not math.isfinite(value):
+            continue
+        med = float(np.median(peers))
+        mad = float(np.median(np.abs(peers - med)) * 1.4826) or float(peers.std(ddof=1)) or 1e-9
+        z = (value - med) / mad
+        if abs(z) >= threshold:
+            out.append({"ratio": name, "value": value, "peer_median": med, "robust_z": z,
+                        "direction": "above peers" if z > 0 else "below peers"})
+    return sorted(out, key=lambda r: -abs(r["robust_z"]))
+
+
+def statement_anomalies(company: CompanyFinancials, growth_threshold: float = 0.5) -> list[dict[str, Any]]:
+    """Red flags across periods: divergent growth rates and unusual line item jumps."""
+    flags: list[dict[str, Any]] = []
+    periods = company.periods
+    for prev, curr in zip(periods, periods[1:]):
+        rev_g = pct_change(curr.income.revenue, prev.income.revenue)
+        rec_g = pct_change(curr.balance.receivables, prev.balance.receivables)
+        inv_g = pct_change(curr.balance.inventory, prev.balance.inventory)
+        ni_g = pct_change(curr.income.net_income, prev.income.net_income)
+        ocf_g = pct_change(curr.cash_flow.operating_cash_flow, prev.cash_flow.operating_cash_flow)
+        if math.isfinite(rec_g) and math.isfinite(rev_g) and rec_g - rev_g > 0.2:
+            flags.append({"period": curr.period, "flag": "receivables growing much faster than revenue",
+                          "receivables_growth": rec_g, "revenue_growth": rev_g})
+        if math.isfinite(inv_g) and math.isfinite(rev_g) and inv_g - rev_g > 0.25:
+            flags.append({"period": curr.period, "flag": "inventory build-up outpacing sales",
+                          "inventory_growth": inv_g, "revenue_growth": rev_g})
+        if math.isfinite(ni_g) and math.isfinite(ocf_g) and ni_g > 0.1 and ocf_g < -0.1:
+            flags.append({"period": curr.period, "flag": "earnings up while operating cash flow fell",
+                          "net_income_growth": ni_g, "ocf_growth": ocf_g})
+        for item in ("selling_general_admin", "research_development", "other_operating_expense"):
+            g = pct_change(getattr(curr.income, item), getattr(prev.income, item))
+            if math.isfinite(g) and abs(g) > growth_threshold and getattr(prev.income, item) > 0:
+                flags.append({"period": curr.period, "flag": f"{item.replace('_', ' ')} changed by {g:+.0%}",
+                              "growth": g})
+        gm_prev = safe_divide(prev.income.gross_profit, prev.income.revenue)
+        gm_curr = safe_divide(curr.income.gross_profit, curr.income.revenue)
+        if math.isfinite(gm_prev) and math.isfinite(gm_curr) and abs(gm_curr - gm_prev) > 0.05:
+            flags.append({"period": curr.period, "flag": f"gross margin moved {gm_curr - gm_prev:+.1%}",
+                          "previous": gm_prev, "current": gm_curr})
+    return flags
+
+
+def transaction_anomalies(amounts: ArrayLike, timestamps: Optional[Sequence[Any]] = None, *, round_threshold: float = 0.2,
+                          z_threshold: float = 3.5) -> dict[str, Any]:
+    """Journal-entry style tests: outliers, round-number concentration, duplicates and weekend postings."""
+    x = as_array(amounts, "amounts", min_length=10)
+    outliers = zscore_anomalies(x, z_threshold)
+    round_share = float(np.mean(np.isclose(np.mod(np.abs(x), 1000), 0)))
+    counts = Counter(np.round(x, 2).tolist())
+    duplicates = [{"amount": k, "count": v} for k, v in counts.items() if v > 1]
+    weekend = 0
+    if timestamps is not None:
+        weekend = int(sum(1 for t in pd.to_datetime(list(timestamps)) if t.weekday() >= 5))
+    flags = []
+    if round_share > round_threshold:
+        flags.append(f"{round_share:.0%} of amounts are round thousands")
+    if duplicates:
+        flags.append(f"{len(duplicates)} duplicated amounts")
+    if weekend:
+        flags.append(f"{weekend} entries posted on weekends")
+    if outliers:
+        flags.append(f"{len(outliers)} statistical outliers")
+    return {"outliers": outliers, "round_number_share": round_share, "duplicates": duplicates[:20],
+            "weekend_entries": weekend, "benford": benford_analysis(x) if np.sum(np.abs(x) >= 1) >= 50 else None,
+            "flags": flags}
+
+
+def price_anomalies(close: ArrayLike, volume: Optional[ArrayLike] = None, window: int = 20,
+                    threshold: float = 4.0) -> list[dict[str, Any]]:
+    """Unusual price moves, optionally confirmed by abnormal volume."""
+    c = as_array(close, "close", min_length=window + 2)
+    r = simple_returns(c)
+    s = pd.Series(r)
+    z = ((s - s.rolling(window).mean().shift(1)) / s.rolling(window).std().shift(1)).to_numpy()
+    rel_vol = relative_volume(volume, window)[1:] if volume is not None else None
+    out = []
+    for i in np.where(np.abs(np.nan_to_num(z)) > threshold)[0]:
+        row = {"index": int(i + 1), "return": float(r[i]), "zscore": float(z[i])}
+        if rel_vol is not None and math.isfinite(rel_vol[i]):
+            row["relative_volume"] = float(rel_vol[i])
+            row["volume_confirmed"] = bool(rel_vol[i] > 2)
+        out.append(row)
+    return out
