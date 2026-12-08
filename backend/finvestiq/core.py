@@ -10621,7 +10621,6 @@ def aroon(high: ArrayLike, low: ArrayLike, window: int = 25) -> dict[str, np.nda
     for i in range(window, len(h)):
         seg_h = h[i - window : i + 1]
         seg_l = lo[i - window : i + 1]
-        up[i] = 100 * (window - (window - int(np.argmax(seg_h[::-1][::-1])))) / window
         up[i] = 100 * int(np.argmax(seg_h)) / window
         down[i] = 100 * int(np.argmin(seg_l)) / window
     return {"up": up, "down": down, "oscillator": up - down}
@@ -10680,3 +10679,238 @@ def trix(close: ArrayLike, window: int = 15) -> np.ndarray:
     out = np.full(len(c), np.nan)
     out[1:] = e3[1:] / e3[:-1] - 1
     return out * 100
+
+
+# =============================================================================
+# SECTION 53. TECHNICAL INDICATORS: VOLATILITY AND VOLUME
+# =============================================================================
+
+
+def true_range(high: ArrayLike, low: ArrayLike, close: ArrayLike) -> np.ndarray:
+    """True range (first value is high - low)."""
+    h, lo, c = as_array(high, "high"), as_array(low, "low"), as_array(close, "close")
+    ensure_same_length(h, lo, c, names=["high", "low", "close"])
+    prev = np.concatenate([[c[0]], c[:-1]])
+    tr = np.maximum.reduce([h - lo, np.abs(h - prev), np.abs(lo - prev)])
+    tr[0] = h[0] - lo[0]
+    return tr
+
+
+def atr(high: ArrayLike, low: ArrayLike, close: ArrayLike, window: int = 14) -> np.ndarray:
+    """Average True Range (Wilder smoothing)."""
+    return wilder_smoothing(true_range(high, low, close), window)
+
+
+def normalized_atr(high: ArrayLike, low: ArrayLike, close: ArrayLike, window: int = 14) -> np.ndarray:
+    """ATR as a percentage of the closing price."""
+    return 100 * atr(high, low, close, window) / as_array(close, "close")
+
+
+def bollinger_bands(close: ArrayLike, window: int = 20, num_std: float = 2.0) -> dict[str, np.ndarray]:
+    """Bollinger Bands with %B and bandwidth (population standard deviation)."""
+    c = as_array(close, "close")
+    mid = sma(c, window)
+    sd = pd.Series(c).rolling(window).std(ddof=0).to_numpy()
+    upper = mid + num_std * sd
+    lower = mid - num_std * sd
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pct_b = (c - lower) / (upper - lower)
+        bandwidth = (upper - lower) / mid
+    return {"middle": mid, "upper": upper, "lower": lower, "percent_b": pct_b, "bandwidth": bandwidth}
+
+
+def keltner_channels(high: ArrayLike, low: ArrayLike, close: ArrayLike, window: int = 20,
+                     atr_window: int = 10, multiplier: float = 2.0) -> dict[str, np.ndarray]:
+    """Keltner channels around an EMA using ATR."""
+    mid = ema(as_array(close, "close"), window)
+    a = atr(high, low, close, atr_window)
+    return {"middle": mid, "upper": mid + multiplier * a, "lower": mid - multiplier * a}
+
+
+def donchian_channels(high: ArrayLike, low: ArrayLike, window: int = 20) -> dict[str, np.ndarray]:
+    """Highest high / lowest low channel."""
+    upper = pd.Series(as_array(high, "high")).rolling(window).max().to_numpy()
+    lower = pd.Series(as_array(low, "low")).rolling(window).min().to_numpy()
+    return {"upper": upper, "lower": lower, "middle": (upper + lower) / 2}
+
+
+def squeeze_indicator(high: ArrayLike, low: ArrayLike, close: ArrayLike, window: int = 20) -> np.ndarray:
+    """True when Bollinger Bands sit inside Keltner channels (volatility squeeze)."""
+    bb = bollinger_bands(close, window)
+    kc = keltner_channels(high, low, close, window, window, 1.5)
+    return (bb["upper"] < kc["upper"]) & (bb["lower"] > kc["lower"])
+
+
+def on_balance_volume(close: ArrayLike, volume: ArrayLike) -> np.ndarray:
+    """Cumulative OBV."""
+    c, v = as_array(close, "close"), as_array(volume, "volume")
+    ensure_same_length(c, v, names=["close", "volume"])
+    direction = np.sign(np.diff(c))
+    return np.concatenate([[0.0], np.cumsum(direction * v[1:])])
+
+
+def vwap(high: ArrayLike, low: ArrayLike, close: ArrayLike, volume: ArrayLike,
+         session_ids: Optional[ArrayLike] = None) -> np.ndarray:
+    """Volume weighted average price, reset at each session when ids are given."""
+    tp = (as_array(high, "high") + as_array(low, "low") + as_array(close, "close")) / 3
+    v = as_array(volume, "volume")
+    if session_ids is None:
+        return np.cumsum(tp * v) / np.maximum(np.cumsum(v), EPSILON)
+    frame = pd.DataFrame({"pv": tp * v, "v": v, "s": np.asarray(session_ids)})
+    return (frame.groupby("s")["pv"].cumsum() / frame.groupby("s")["v"].cumsum()).to_numpy()
+
+
+def money_flow_index(high: ArrayLike, low: ArrayLike, close: ArrayLike, volume: ArrayLike, window: int = 14) -> np.ndarray:
+    """Volume-weighted RSI analogue (0-100)."""
+    tp = (as_array(high, "high") + as_array(low, "low") + as_array(close, "close")) / 3
+    mf = tp * as_array(volume, "volume")
+    up = np.concatenate([[0.0], np.where(np.diff(tp) > 0, mf[1:], 0.0)])
+    down = np.concatenate([[0.0], np.where(np.diff(tp) < 0, mf[1:], 0.0)])
+    pos = pd.Series(up).rolling(window).sum()
+    neg = pd.Series(down).rolling(window).sum()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = 100 - 100 / (1 + pos / neg)
+    return out.where(neg != 0, 100.0).to_numpy()
+
+
+def accumulation_distribution(high: ArrayLike, low: ArrayLike, close: ArrayLike, volume: ArrayLike) -> np.ndarray:
+    """Chaikin accumulation/distribution line."""
+    h, lo, c, v = (as_array(x, n) for x, n in ((high, "high"), (low, "low"), (close, "close"), (volume, "volume")))
+    rng = h - lo
+    clv = np.where(rng > 0, ((c - lo) - (h - c)) / np.where(rng > 0, rng, 1.0), 0.0)
+    return np.cumsum(clv * v)
+
+
+def chaikin_money_flow(high: ArrayLike, low: ArrayLike, close: ArrayLike, volume: ArrayLike, window: int = 20) -> np.ndarray:
+    """Chaikin money flow over a rolling window."""
+    h, lo, c, v = (as_array(x, n) for x, n in ((high, "high"), (low, "low"), (close, "close"), (volume, "volume")))
+    rng = h - lo
+    mfv = np.where(rng > 0, ((c - lo) - (h - c)) / np.where(rng > 0, rng, 1.0), 0.0) * v
+    return (pd.Series(mfv).rolling(window).sum() / pd.Series(v).rolling(window).sum()).to_numpy()
+
+
+def volume_profile(close: ArrayLike, volume: ArrayLike, bins: int = 24) -> dict[str, Any]:
+    """Volume traded at each price bucket with the point of control."""
+    c, v = as_array(close, "close"), as_array(volume, "volume")
+    hist, edges = np.histogram(c, bins=bins, weights=v)
+    poc_idx = int(np.argmax(hist))
+    order = np.argsort(hist)[::-1]
+    cum = 0.0
+    value_area = []
+    for idx in order:
+        cum += hist[idx]
+        value_area.append(int(idx))
+        if cum >= 0.7 * hist.sum():
+            break
+    return {"edges": edges.tolist(), "volume": hist.tolist(),
+            "point_of_control": float((edges[poc_idx] + edges[poc_idx + 1]) / 2),
+            "value_area_low": float(edges[min(value_area)]), "value_area_high": float(edges[max(value_area) + 1])}
+
+
+def relative_volume(volume: ArrayLike, window: int = 20) -> np.ndarray:
+    """Volume relative to its trailing average (excluding today)."""
+    v = pd.Series(as_array(volume, "volume"))
+    return (v / v.rolling(window).mean().shift(1)).to_numpy()
+
+
+def ohlc_frame(data: Union[pd.DataFrame, Mapping[str, ArrayLike]]) -> pd.DataFrame:
+    """Normalise column names of an OHLCV dataset to open/high/low/close/volume."""
+    frame = pd.DataFrame(data).copy()
+    frame.columns = [str(col).strip().lower() for col in frame.columns]
+    rename = {"adj close": "close", "adj_close": "close", "o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"}
+    frame = frame.rename(columns={k: v for k, v in rename.items() if k in frame.columns})
+    require("close" in frame.columns, "dataset requires a close column")
+    for col in ("open", "high", "low"):
+        if col not in frame.columns:
+            frame[col] = frame["close"]
+    if "volume" not in frame.columns:
+        frame["volume"] = 0.0
+    frame[["high", "low"]] = np.column_stack([frame[["open", "high", "close"]].max(axis=1),
+                                              frame[["open", "low", "close"]].min(axis=1)])
+    return frame
+
+
+INDICATOR_CATALOG: dict[str, str] = {
+    "sma": "Simple moving average", "ema": "Exponential moving average", "wma": "Weighted moving average",
+    "hma": "Hull moving average", "kama": "Kaufman adaptive moving average", "rsi": "Relative Strength Index",
+    "macd": "Moving average convergence divergence", "stochastic": "Stochastic oscillator",
+    "williams_r": "Williams %R", "cci": "Commodity Channel Index", "adx": "Average Directional Index",
+    "aroon": "Aroon", "psar": "Parabolic SAR", "ichimoku": "Ichimoku cloud", "trix": "TRIX",
+    "roc": "Rate of change", "atr": "Average True Range", "bollinger": "Bollinger Bands",
+    "keltner": "Keltner channels", "donchian": "Donchian channels", "obv": "On-balance volume",
+    "vwap": "Volume weighted average price", "mfi": "Money Flow Index", "cmf": "Chaikin money flow",
+    "ad": "Accumulation/distribution",
+}
+
+
+def compute_indicators(data: Union[pd.DataFrame, Mapping[str, ArrayLike]], indicators: Optional[Sequence[str]] = None,
+                       params: Optional[Mapping[str, Mapping[str, Any]]] = None) -> pd.DataFrame:
+    """Compute a set of indicators on OHLCV data and return them as columns."""
+    f = ohlc_frame(data)
+    names = list(indicators) if indicators else ["sma", "ema", "rsi", "macd", "bollinger", "atr", "stochastic", "obv"]
+    p = {k: dict(v) for k, v in (params or {}).items()}
+    h, lo, c, v = f["high"].to_numpy(float), f["low"].to_numpy(float), f["close"].to_numpy(float), f["volume"].to_numpy(float)
+    out = pd.DataFrame(index=f.index)
+    for name in names:
+        kw = p.get(name, {})
+        if name == "sma":
+            out[f"sma_{kw.get('window', 20)}"] = sma(c, kw.get("window", 20))
+        elif name == "ema":
+            out[f"ema_{kw.get('window', 20)}"] = ema(c, kw.get("window", 20))
+        elif name == "wma":
+            out["wma"] = wma(c, kw.get("window", 20))
+        elif name == "hma":
+            out["hma"] = hull_moving_average(c, kw.get("window", 20))
+        elif name == "kama":
+            out["kama"] = kama(c, kw.get("window", 10))
+        elif name == "rsi":
+            out["rsi"] = rsi(c, kw.get("window", 14))
+        elif name == "macd":
+            m = macd(c, kw.get("fast", 12), kw.get("slow", 26), kw.get("signal", 9))
+            out["macd"], out["macd_signal"], out["macd_hist"] = m["macd"], m["signal"], m["histogram"]
+        elif name == "stochastic":
+            s = stochastic_oscillator(h, lo, c, kw.get("k_window", 14), kw.get("d_window", 3))
+            out["stoch_k"], out["stoch_d"] = s["k"], s["d"]
+        elif name == "williams_r":
+            out["williams_r"] = williams_r(h, lo, c, kw.get("window", 14))
+        elif name == "cci":
+            out["cci"] = commodity_channel_index(h, lo, c, kw.get("window", 20))
+        elif name == "adx":
+            a = adx(h, lo, c, kw.get("window", 14))
+            out["adx"], out["plus_di"], out["minus_di"] = a["adx"], a["plus_di"], a["minus_di"]
+        elif name == "aroon":
+            a = aroon(h, lo, kw.get("window", 25))
+            out["aroon_up"], out["aroon_down"] = a["up"], a["down"]
+        elif name == "psar":
+            out["psar"] = parabolic_sar(h, lo)
+        elif name == "ichimoku":
+            for key, val in ichimoku(h, lo, c).items():
+                out[f"ichimoku_{key}"] = val
+        elif name == "trix":
+            out["trix"] = trix(c, kw.get("window", 15))
+        elif name == "roc":
+            out["roc"] = rate_of_change(c, kw.get("window", 12))
+        elif name == "atr":
+            out["atr"] = atr(h, lo, c, kw.get("window", 14))
+        elif name == "bollinger":
+            b = bollinger_bands(c, kw.get("window", 20), kw.get("num_std", 2.0))
+            out["bb_upper"], out["bb_middle"], out["bb_lower"], out["bb_pct_b"] = b["upper"], b["middle"], b["lower"], b["percent_b"]
+        elif name == "keltner":
+            k = keltner_channels(h, lo, c)
+            out["kc_upper"], out["kc_lower"] = k["upper"], k["lower"]
+        elif name == "donchian":
+            d = donchian_channels(h, lo, kw.get("window", 20))
+            out["dc_upper"], out["dc_lower"] = d["upper"], d["lower"]
+        elif name == "obv":
+            out["obv"] = on_balance_volume(c, v)
+        elif name == "vwap":
+            out["vwap"] = vwap(h, lo, c, v)
+        elif name == "mfi":
+            out["mfi"] = money_flow_index(h, lo, c, v, kw.get("window", 14))
+        elif name == "cmf":
+            out["cmf"] = chaikin_money_flow(h, lo, c, v, kw.get("window", 20))
+        elif name == "ad":
+            out["ad"] = accumulation_distribution(h, lo, c, v)
+        else:
+            raise ValidationError(f"unknown indicator '{name}'", details={"available": sorted(INDICATOR_CATALOG)})
+    return out
