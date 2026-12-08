@@ -2561,3 +2561,244 @@ def earnings_quality(period: FinancialPeriod, previous: Optional[FinancialPeriod
         red_flags=red,
         strengths=good,
     )
+
+
+# =============================================================================
+# SECTION 10. COST OF CAPITAL
+# =============================================================================
+
+
+def capm_cost_of_equity(
+    risk_free: float,
+    beta: float,
+    market_risk_premium: float,
+    *,
+    size_premium: float = 0.0,
+    country_risk_premium: float = 0.0,
+    specific_risk_premium: float = 0.0,
+) -> float:
+    """Build-up CAPM: rf + beta * MRP + size + country + company specific."""
+    return risk_free + beta * market_risk_premium + size_premium + country_risk_premium + specific_risk_premium
+
+
+def fama_french_cost_of_equity(
+    risk_free: float,
+    betas: Mapping[str, float],
+    premiums: Mapping[str, float],
+) -> float:
+    """Multi-factor cost of equity: rf + sum(beta_k * premium_k)."""
+    missing = set(betas) - set(premiums)
+    require(not missing, "a premium is required for every factor beta", missing=sorted(missing))
+    return risk_free + sum(betas[k] * premiums[k] for k in betas)
+
+
+def gordon_implied_cost_of_equity(price: float, next_dividend: float, growth: float) -> float:
+    """Market-implied cost of equity from the Gordon growth model."""
+    ensure_positive(price, "price")
+    return next_dividend / price + growth
+
+
+def bond_yield_plus_premium(bond_yield: float, premium: float = 0.035) -> float:
+    """Bond-yield-plus-risk-premium approach to the cost of equity."""
+    return bond_yield + premium
+
+
+def unlever_beta(levered_beta: float, debt_to_equity: float, tax_rate: float, debt_beta: float = 0.0) -> float:
+    """Hamada unlevering (with optional debt beta)."""
+    return (levered_beta + debt_beta * (1 - tax_rate) * debt_to_equity) / (1 + (1 - tax_rate) * debt_to_equity)
+
+
+def relever_beta(unlevered_beta: float, debt_to_equity: float, tax_rate: float, debt_beta: float = 0.0) -> float:
+    """Hamada relevering (with optional debt beta)."""
+    return unlevered_beta + (unlevered_beta - debt_beta) * (1 - tax_rate) * debt_to_equity
+
+
+def blume_adjusted_beta(raw_beta: float, weight: float = 2.0 / 3.0) -> float:
+    """Blume adjustment pulling beta towards 1."""
+    return weight * raw_beta + (1 - weight) * 1.0
+
+
+def vasicek_adjusted_beta(raw_beta: float, beta_se: float, prior_mean: float = 1.0, prior_sd: float = 0.5) -> float:
+    """Bayesian (Vasicek) shrinkage of a regression beta."""
+    ensure_positive(beta_se, "beta_se")
+    ensure_positive(prior_sd, "prior_sd")
+    w = prior_sd**2 / (prior_sd**2 + beta_se**2)
+    return w * raw_beta + (1 - w) * prior_mean
+
+
+def estimate_beta(asset_returns: ArrayLike, market_returns: ArrayLike) -> dict[str, float]:
+    """OLS beta with standard error, alpha and R-squared."""
+    y = as_array(asset_returns, "asset_returns", min_length=3)
+    x = as_array(market_returns, "market_returns", min_length=3)
+    ensure_same_length(y, x, names=["asset", "market"])
+    var_x = np.var(x, ddof=1)
+    require(var_x > EPSILON, "market returns have zero variance")
+    beta = float(np.cov(y, x, ddof=1)[0, 1] / var_x)
+    alpha = float(y.mean() - beta * x.mean())
+    resid = y - alpha - beta * x
+    n = len(y)
+    s2 = float(resid @ resid / (n - 2)) if n > 2 else float("nan")
+    se = math.sqrt(s2 / (var_x * (n - 1))) if n > 2 else float("nan")
+    ss_tot = float(((y - y.mean()) ** 2).sum())
+    r2 = 1 - float(resid @ resid) / ss_tot if ss_tot > 0 else float("nan")
+    return {"beta": beta, "alpha": alpha, "beta_se": se, "r_squared": r2, "observations": n}
+
+
+SYNTHETIC_RATING_TABLE: list[tuple[float, str, float]] = [
+    # (minimum interest coverage, rating, default spread) for large firms.
+    (8.50, "AAA", 0.0059),
+    (6.50, "AA", 0.0070),
+    (5.50, "A+", 0.0092),
+    (4.25, "A", 0.0107),
+    (3.00, "A-", 0.0121),
+    (2.50, "BBB", 0.0156),
+    (2.25, "BB+", 0.0200),
+    (2.00, "BB", 0.0240),
+    (1.75, "B+", 0.0351),
+    (1.50, "B", 0.0421),
+    (1.25, "B-", 0.0515),
+    (0.80, "CCC", 0.0820),
+    (0.65, "CC", 0.0864),
+    (0.20, "C", 0.1134),
+    (-1e18, "D", 0.1512),
+]
+
+
+def synthetic_rating(interest_coverage: float) -> tuple[str, float]:
+    """Map interest coverage to a synthetic credit rating and default spread."""
+    if not math.isfinite(interest_coverage):
+        return "AAA", SYNTHETIC_RATING_TABLE[0][2]
+    for threshold, rating, spread in SYNTHETIC_RATING_TABLE:
+        if interest_coverage >= threshold:
+            return rating, spread
+    return "D", SYNTHETIC_RATING_TABLE[-1][2]
+
+
+def pre_tax_cost_of_debt(
+    risk_free: float,
+    *,
+    interest_coverage: Optional[float] = None,
+    credit_spread: Optional[float] = None,
+    interest_expense: Optional[float] = None,
+    average_debt: Optional[float] = None,
+) -> float:
+    """Cost of debt from an explicit spread, a synthetic rating, or the book rate."""
+    if credit_spread is not None:
+        return risk_free + credit_spread
+    if interest_coverage is not None:
+        return risk_free + synthetic_rating(interest_coverage)[1]
+    if interest_expense is not None and average_debt:
+        return interest_expense / average_debt
+    raise ValidationError("provide a credit spread, interest coverage, or interest expense with debt")
+
+
+@dataclass
+class WACCResult(ResultBase):
+    wacc: float
+    cost_of_equity: float
+    after_tax_cost_of_debt: float
+    cost_of_preferred: float
+    weight_equity: float
+    weight_debt: float
+    weight_preferred: float
+
+
+def wacc(
+    equity_value: float,
+    debt_value: float,
+    cost_of_equity: float,
+    cost_of_debt: float,
+    tax_rate: float,
+    *,
+    preferred_value: float = 0.0,
+    cost_of_preferred: float = 0.0,
+) -> WACCResult:
+    """Weighted average cost of capital using market-value weights."""
+    ensure_positive(equity_value, "equity_value", allow_zero=True)
+    ensure_positive(debt_value, "debt_value", allow_zero=True)
+    total = equity_value + debt_value + preferred_value
+    require(total > 0, "total capital must be positive")
+    we, wd, wp = equity_value / total, debt_value / total, preferred_value / total
+    kd_after = cost_of_debt * (1 - tax_rate)
+    return WACCResult(
+        wacc=we * cost_of_equity + wd * kd_after + wp * cost_of_preferred,
+        cost_of_equity=cost_of_equity,
+        after_tax_cost_of_debt=kd_after,
+        cost_of_preferred=cost_of_preferred,
+        weight_equity=we,
+        weight_debt=wd,
+        weight_preferred=wp,
+    )
+
+
+def optimal_capital_structure(
+    unlevered_beta: float,
+    risk_free: float,
+    market_risk_premium: float,
+    tax_rate: float,
+    ebit: float,
+    firm_value: float,
+    debt_ratios: Optional[Sequence[float]] = None,
+) -> list[dict[str, float]]:
+    """WACC across debt ratios, with synthetic ratings driving the cost of debt.
+
+    Interest coverage is computed from EBIT and the implied interest bill
+    using the spread for the previous rating iteration (fixed-point loop).
+    """
+    ratios = debt_ratios or [i / 10 for i in range(0, 10)]
+    rows: list[dict[str, float]] = []
+    for dr in ratios:
+        require(0 <= dr < 1, "debt ratios must lie in [0, 1)")
+        debt = dr * firm_value
+        equity = firm_value - debt
+        de = debt / equity
+        beta = relever_beta(unlevered_beta, de, tax_rate)
+        ke = risk_free + beta * market_risk_premium
+        spread = SYNTHETIC_RATING_TABLE[0][2]
+        rating = "AAA"
+        for _ in range(20):
+            interest = debt * (risk_free + spread)
+            coverage = ebit / interest if interest > 0 else float("inf")
+            new_rating, new_spread = synthetic_rating(coverage)
+            if new_rating == rating:
+                break
+            rating, spread = new_rating, new_spread
+        kd = risk_free + spread
+        effective_tax = tax_rate if dr == 0 else min(tax_rate, tax_rate * ebit / max(debt * kd, EPSILON))
+        result = wacc(equity, debt, ke, kd, effective_tax)
+        rows.append(
+            {
+                "debt_ratio": dr,
+                "beta": beta,
+                "cost_of_equity": ke,
+                "rating": rating,
+                "cost_of_debt": kd,
+                "wacc": result.wacc,
+            }
+        )
+    return rows
+
+
+def equity_risk_premium_implied(
+    index_level: float,
+    expected_cash_yield: float,
+    growth_years: int,
+    growth_rate: float,
+    terminal_growth: float,
+    risk_free: float,
+) -> float:
+    """Implied ERP from a two-stage model of index cash returns (Damodaran style)."""
+    ensure_positive(index_level, "index_level")
+    base_cash = index_level * expected_cash_yield
+
+    def value_at(r: float) -> float:
+        total = 0.0
+        cash = base_cash
+        for t in range(1, growth_years + 1):
+            cash *= 1 + growth_rate
+            total += cash / (1 + r) ** t
+        terminal = cash * (1 + terminal_growth) / (r - terminal_growth)
+        return total + terminal / (1 + r) ** growth_years - index_level
+
+    r = sopt.brentq(value_at, terminal_growth + 1e-4, 1.0)
+    return r - risk_free
