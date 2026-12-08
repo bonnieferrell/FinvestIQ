@@ -13481,3 +13481,347 @@ class FinancialQueryEngine:
         return ("I can answer questions about prices, performance, volatility, risk (VaR), technical indicators, "
                 "comparisons, correlations, portfolio optimisation, forecasts, valuation and financial terms.",
                 {}, ["What is the Sharpe ratio?", "Compare AAPL and MSFT over 6 months", "What is the 99% VaR of SPY?"])
+
+
+# =============================================================================
+# SECTION 67. AUTOMATED RESEARCH REPORTS
+# =============================================================================
+
+
+@dataclass
+class ReportSection(ResultBase):
+    title: str
+    body: str
+    data: dict[str, Any] = field(default_factory=dict)
+    charts: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class ResearchReport(ResultBase):
+    title: str
+    subject: str
+    generated_at: str
+    rating: Optional[str]
+    summary: str
+    sections: list[ReportSection]
+    disclaimer: str = ("This report was generated automatically from quantitative models and the data provided. "
+                       "It is for informational purposes only and is not investment advice.")
+
+    def to_markdown(self) -> str:
+        lines = [f"# {self.title}", "", f"*Generated {self.generated_at}*", ""]
+        if self.rating:
+            lines += [f"**Model rating:** {self.rating}", ""]
+        lines += ["## Summary", "", self.summary, ""]
+        for sec in self.sections:
+            lines += [f"## {sec.title}", "", sec.body, ""]
+            if sec.data:
+                rows = [(k, v) for k, v in sec.data.items() if isinstance(v, (int, float, str)) and not isinstance(v, bool)]
+                if rows:
+                    lines += ["| Metric | Value |", "|---|---|"]
+                    for k, v in rows:
+                        shown = f"{v:,.4g}" if isinstance(v, float) else str(v)
+                        lines.append(f"| {k.replace('_', ' ')} | {shown} |")
+                    lines.append("")
+        lines += ["---", "", f"_{self.disclaimer}_", ""]
+        return "\n".join(lines)
+
+    def to_html(self) -> str:
+        import html as _html
+
+        md = self.to_markdown()
+        out = []
+        in_table = False
+        for line in md.splitlines():
+            esc = _html.escape(line)
+            if line.startswith("|"):
+                cells = [c.strip() for c in line.strip("|").split("|")]
+                if set("".join(cells)) <= set("-"):
+                    continue
+                if not in_table:
+                    out.append("<table>")
+                    in_table = True
+                out.append("<tr>" + "".join(f"<td>{_html.escape(c)}</td>" for c in cells) + "</tr>")
+                continue
+            if in_table:
+                out.append("</table>")
+                in_table = False
+            if line.startswith("# "):
+                out.append(f"<h1>{_html.escape(line[2:])}</h1>")
+            elif line.startswith("## "):
+                out.append(f"<h2>{_html.escape(line[3:])}</h2>")
+            elif line.strip() == "---":
+                out.append("<hr/>")
+            elif line.strip():
+                esc = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", esc)
+                esc = re.sub(r"(?<!\*)\*(?!\*)(.+?)\*", r"<em>\1</em>", esc)
+                esc = re.sub(r"_(.+?)_", r"<em>\1</em>", esc)
+                out.append(f"<p>{esc}</p>")
+        if in_table:
+            out.append("</table>")
+        return "<article class=\"finvestiq-report\">" + "\n".join(out) + "</article>"
+
+
+def _rating_from_score(score: float) -> str:
+    if score >= 75:
+        return "Strong"
+    if score >= 60:
+        return "Favourable"
+    if score >= 40:
+        return "Neutral"
+    if score >= 25:
+        return "Cautious"
+    return "Weak"
+
+
+def company_research_report(company: CompanyFinancials, *, wacc_rate: Optional[float] = None,
+                            terminal_growth: float = 0.025, peers: Optional[Sequence[CompanyProfile]] = None,
+                            narrative_text: Optional[str] = None) -> ResearchReport:
+    """Fundamental research report built from a company's statements."""
+    latest = company.latest
+    prev = company.previous
+    ratios = {r.name: r.value for r in compute_ratios(latest, prev)}
+    sections: list[ReportSection] = []
+    score = 50.0
+    inc = latest.income
+    growth = pct_change(inc.revenue, prev.income.revenue) if prev else float("nan")
+    body = (f"Revenue was {format_money(inc.revenue)} with a gross margin of {format_pct(ratios.get('gross_margin'))}, "
+            f"an operating margin of {format_pct(ratios.get('operating_margin'))} and a net margin of "
+            f"{format_pct(ratios.get('net_margin'))}.")
+    if math.isfinite(growth):
+        body += f" Revenue changed {growth:+.1%} versus the prior period."
+        score += clamp(growth * 100, -15, 15)
+    sections.append(ReportSection("Business Performance", body, {
+        "revenue": inc.revenue, "revenue_growth": growth, "gross_margin": ratios.get("gross_margin"),
+        "operating_margin": ratios.get("operating_margin"), "net_margin": ratios.get("net_margin")}))
+    dupont = dupont_five_step(inc, latest.balance, prev.balance if prev else None)
+    diagnosis = " ".join(roe_driver_diagnosis(dupont))
+    sections.append(ReportSection("Returns and DuPont Analysis",
+                                  f"Return on equity is {format_pct(dupont.roe)}. {diagnosis}", dupont.to_dict()))
+    score += clamp((dupont.roe - 0.10) * 100, -10, 15) if math.isfinite(dupont.roe) else 0
+    health = (f"The current ratio is {ratios.get('current_ratio', float('nan')):.2f}, debt to equity is "
+              f"{ratios.get('debt_to_equity', float('nan')):.2f} and interest coverage is "
+              f"{ratios.get('interest_coverage', float('nan')):.1f}x.")
+    nd = ratios.get("net_debt_to_ebitda", float("nan"))
+    if math.isfinite(nd):
+        health += f" Net debt is {nd:.1f}x EBITDA."
+        score += 5 if nd < 2 else -10 if nd > 4 else 0
+    sections.append(ReportSection("Financial Health", health, {k: ratios.get(k) for k in (
+        "current_ratio", "quick_ratio", "debt_to_equity", "interest_coverage", "net_debt_to_ebitda")}))
+    cfa = analyze_cash_flows(latest, prev)
+    sections.append(ReportSection("Cash Flow", f"Free cash flow was {format_money(cfa.free_cash_flow)} with cash "
+                                  f"conversion of {cfa.cash_conversion:.2f}x. Pattern: {cfa.pattern}. "
+                                  + " ".join(cfa.observations), {"fcff": cfa.fcff, "fcfe": cfa.fcfe,
+                                                                 "free_cash_flow": cfa.free_cash_flow}))
+    eq = earnings_quality(latest, prev)
+    score += (eq.score - 50) * 0.3
+    sections.append(ReportSection("Earnings Quality",
+                                  f"Earnings quality grade {eq.grade} ({eq.score:.0f}/100). "
+                                  + (" Red flags: " + " ".join(eq.red_flags) if eq.red_flags else " No major red flags."),
+                                  {"score": eq.score, "grade": eq.grade, "sloan_accrual_ratio": eq.sloan_accrual_ratio}))
+    if wacc_rate is not None and len(company.periods) >= 2:
+        try:
+            dcf = dcf_from_company(company, wacc_rate=wacc_rate, terminal_growth=terminal_growth)
+            text = (f"A {len(dcf.projections)}-year DCF at a {wacc_rate:.1%} WACC and {terminal_growth:.1%} terminal "
+                    f"growth gives an enterprise value of {format_money(dcf.enterprise_value)} and "
+                    f"{dcf.value_per_share:,.2f} per share. The terminal value represents "
+                    f"{dcf.terminal_value_share:.0%} of enterprise value.")
+            data = {"enterprise_value": dcf.enterprise_value, "equity_value": dcf.equity_value,
+                    "value_per_share": dcf.value_per_share}
+            if latest.share_price:
+                upside = dcf.value_per_share / latest.share_price - 1
+                text += f" Against the share price of {latest.share_price:,.2f} that implies {upside:+.1%}."
+                data["upside"] = upside
+                score += clamp(upside * 50, -15, 15)
+            sections.append(ReportSection("Valuation", text, data))
+        except (ValidationError, ConvergenceError) as exc:
+            sections.append(ReportSection("Valuation", f"DCF valuation was not possible: {exc.message}"))
+    if peers:
+        target = CompanyProfile.from_financials(company)
+        comp = compare_companies([target, *peers])
+        sections.append(ReportSection("Peer Comparison", " ".join(comparison_narrative(comp)),
+                                      {"rank": comp["ranking"].index(target.ticker) + 1,
+                                       "composite_score": comp["composite_scores"][target.ticker]}))
+    if narrative_text:
+        summ = summarize_earnings_report(narrative_text, company=company.name or company.ticker)
+        sections.append(ReportSection("Management Commentary", " ".join(summ.key_points[:3]) +
+                                      f" Overall tone: {summ.sentiment.label}.", {"tone": summ.sentiment.tone}))
+    score = clamp(score, 0, 100)
+    rating = _rating_from_score(score)
+    summary = (f"{company.name or company.ticker} receives a model rating of {rating} ({score:.0f}/100) based on "
+               f"growth, profitability, balance sheet strength, cash generation and earnings quality.")
+    return ResearchReport(title=f"{company.name or company.ticker} ({company.ticker}) Fundamental Research",
+                          subject=company.ticker, generated_at=_dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+                          rating=rating, summary=summary, sections=sections)
+
+
+def market_research_report(symbol: str, provider: Optional[MarketDataProvider] = None,
+                           benchmark: str = "SPY") -> ResearchReport:
+    """Quantitative market report: price action, technicals, risk and forecast."""
+    prov = provider or get_market_data_provider()
+    hist = prov.get_history(symbol)
+    bench = prov.get_history(benchmark)["close"].to_numpy(float)
+    snap = analyze_equity(symbol, hist, market_close=bench, dates=list(hist.index))
+    c = hist["close"].to_numpy(float)
+    r = simple_returns(c)
+    n = min(len(r), len(bench) - 1)
+    perf = performance_report(r[-n:], benchmark_returns=simple_returns(bench)[-n:])
+    var = historical_var(r, 0.99)
+    sr = support_resistance_levels(hist["high"], hist["low"], hist["close"])
+    sections = [
+        ReportSection("Price Action", f"{symbol.upper()} closed at {snap.last_price:,.2f}, {snap.change_1m:+.1%} over one "
+                      f"month and {snap.change_3m:+.1%} over three months. It trades {snap.distance_from_high:.1%} from its "
+                      f"52-week high.", {"last_price": snap.last_price, "change_1m": snap.change_1m,
+                                         "change_3m": snap.change_3m, "high_52w": snap.high_52w, "low_52w": snap.low_52w}),
+        ReportSection("Technical Picture", f"The trend is {snap.trend} and RSI(14) is {snap.rsi_14:.1f}. "
+                      + ("; ".join(snap.signals) + "." if snap.signals else ""),
+                      {"nearest_support": sr["support"][0]["level"] if sr["support"] else None,
+                       "nearest_resistance": sr["resistance"][0]["level"] if sr["resistance"] else None}),
+        ReportSection("Risk and Performance", f"Annualised volatility is {perf.annual_volatility:.1%}, the Sharpe ratio is "
+                      f"{perf.sharpe_ratio:.2f} and the maximum drawdown is {perf.max_drawdown:.1%}. Beta to {benchmark} "
+                      f"is {perf.beta:.2f}. One-day 99% VaR is {var.var:.2%}.",
+                      {"annual_return": perf.annual_return, "volatility": perf.annual_volatility,
+                       "sharpe_ratio": perf.sharpe_ratio, "beta": perf.beta, "var_99": var.var}),
+    ]
+    trend_score = detect_trend(c).score
+    score = clamp(50 + trend_score * 0.3 + perf.sharpe_ratio * 8, 0, 100)
+    return ResearchReport(title=f"{symbol.upper()} Market Intelligence Report", subject=symbol.upper(),
+                          generated_at=_dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+                          rating=_rating_from_score(score),
+                          summary=f"{symbol.upper()} is in a {snap.trend} with {snap.regime} conditions; "
+                                  f"risk-adjusted performance versus {benchmark} gives a model score of {score:.0f}/100.",
+                          sections=sections)
+
+
+def portfolio_research_report(portfolio: Portfolio, provider: Optional[MarketDataProvider] = None) -> ResearchReport:
+    """Portfolio review combining risk report, optimisation suggestion and diversification."""
+    prov = provider or get_market_data_provider()
+    closes = prov.get_closes(portfolio.symbols)
+    rets = closes.pct_change().dropna()
+    risk = build_risk_report(portfolio, rets)
+    mu, cov = estimate_inputs(rets, cov_method="ledoit_wolf")
+    current = portfolio.weight_vector(list(closes.columns))
+    cur_stats = portfolio_statistics(current, mu, cov)
+    opt = maximum_sharpe_portfolio(mu, cov, names=list(closes.columns),
+                                   constraints=OptimizationConstraints(max_weight=0.4))
+    sections = [
+        ReportSection("Risk Profile", " ".join(risk.commentary), risk_dashboard_payload(risk)["headline"]),
+        ReportSection("Diversification", f"The portfolio has {len(portfolio.holdings)} holdings, an effective number of "
+                      f"{risk.concentration['effective_holdings']:.1f} positions and a diversification ratio of "
+                      f"{cur_stats['diversification_ratio']:.2f}.", {"hhi": risk.concentration["hhi"]}),
+        ReportSection("Optimisation Opportunity", f"Historical estimates suggest a maximum-Sharpe allocation (40% cap) "
+                      f"with Sharpe {opt.sharpe_ratio:.2f} versus {cur_stats['sharpe_ratio']:.2f} today. Estimates of "
+                      f"expected returns are noisy; treat this as a starting point for review.",
+                      {"current_sharpe": cur_stats["sharpe_ratio"], "optimized_sharpe": opt.sharpe_ratio}),
+    ]
+    return ResearchReport(title=f"Portfolio Review: {portfolio.name}", subject=portfolio.name,
+                          generated_at=_dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+                          rating=risk.risk_rating.title() + " risk", summary=risk.commentary[0], sections=sections)
+
+
+# =============================================================================
+# SECTION 68. ANALYTICAL EXPLANATIONS
+# =============================================================================
+
+
+def explain_ratio(name: str, value: float, benchmark: Optional[float] = None) -> str:
+    """One-paragraph explanation of a ratio value."""
+    meta = _RATIO_META.get(name)
+    formula = meta[1] if meta else name
+    hib = meta[2] if meta else None
+    if not math.isfinite(value):
+        return f"{name.replace('_', ' ').title()} could not be calculated because an input is zero or missing."
+    pct_style = name.endswith(("margin", "yield")) or name in {"roe", "roa", "roic", "payout_ratio"}
+    shown = f"{value:.1%}" if pct_style else f"{value:,.2f}"
+    text = f"{name.replace('_', ' ').title()} is {shown}, calculated as {formula}."
+    if benchmark is not None and hib is not None:
+        better = value >= benchmark if hib else value <= benchmark
+        ref = f"{benchmark:.1%}" if pct_style else f"{benchmark:,.2f}"
+        text += f" This is {'better' if better else 'worse'} than the reference level of {ref}."
+    return text
+
+
+def explain_var(result: VaRResult) -> str:
+    """Plain-language explanation of a VaR result."""
+    amount = f" ({result.var_amount:,.0f})" if result.var_amount else ""
+    es_amount = f" ({result.es_amount:,.0f})" if result.es_amount else ""
+    return (f"Using the {result.method.replace('_', ' ')} method, there is a {1 - result.confidence:.0%} chance of "
+            f"losing more than {result.var:.2%}{amount} over {result.horizon_days} day(s). When such a loss does occur, "
+            f"the average loss is expected to be {result.expected_shortfall:.2%}{es_amount}.")
+
+
+def explain_optimization(result: OptimizationResult) -> str:
+    """Narrative for an optimisation result."""
+    top = sorted(result.weights.items(), key=lambda kv: -abs(kv[1]))[:3]
+    holdings = ", ".join(f"{k} ({v:.0%})" for k, v in top)
+    risk_top = max(result.risk_contributions.items(), key=lambda kv: kv[1]) if result.risk_contributions else None
+    text = (f"The {result.method.replace('_', ' ')} portfolio's largest positions are {holdings}. It targets an "
+            f"expected return of {result.expected_return:.1%} with {result.volatility:.1%} volatility, a Sharpe ratio "
+            f"of {result.sharpe_ratio:.2f}.")
+    if risk_top:
+        text += f" {risk_top[0]} contributes the largest share of risk ({risk_top[1]:.0%})."
+    if not result.success:
+        text += f" Note: the optimiser reported '{result.message}'."
+    return text
+
+
+def explain_dcf(result: DCFResult, share_price: Optional[float] = None) -> str:
+    """Narrative for a DCF valuation."""
+    text = (f"The forecast cash flows are worth {format_money(result.pv_forecast)} today and the terminal value adds "
+            f"{format_money(result.pv_terminal_value)}, giving an enterprise value of {format_money(result.enterprise_value)} "
+            f"and {result.value_per_share:,.2f} per share. {result.terminal_value_share:.0%} of the value comes from "
+            f"beyond the forecast horizon")
+    text += ", so the result is sensitive to the terminal assumptions." if result.terminal_value_share > 0.75 else "."
+    if share_price:
+        gap = result.value_per_share / share_price - 1
+        text += f" Relative to the market price of {share_price:,.2f} this suggests {gap:+.1%}."
+    return text
+
+
+def explain_performance(report: PerformanceReport) -> str:
+    """Narrative for a performance report."""
+    text = (f"The strategy earned {report.annual_return:.1%} a year with {report.annual_volatility:.1%} volatility, "
+            f"a Sharpe ratio of {report.sharpe_ratio:.2f} and a Sortino ratio of {report.sortino_ratio:.2f}. The worst "
+            f"peak-to-trough loss was {report.max_drawdown:.1%}.")
+    if report.beta is not None and report.jensens_alpha is not None:
+        text += (f" Against its benchmark, beta is {report.beta:.2f} and Jensen's alpha is {report.jensens_alpha:.2%} "
+                 f"a year with an information ratio of {report.information_ratio:.2f}.")
+    if report.skewness < -0.5:
+        text += " Returns are negatively skewed, so large losses are more common than large gains."
+    if report.excess_kurtosis > 3:
+        text += " Fat tails mean normal-distribution risk estimates understate extreme moves."
+    return text
+
+
+def explain_test(result: TestResult) -> str:
+    """Explain a hypothesis test outcome for a non-statistician."""
+    return (f"The {result.test} returned a statistic of {result.statistic:.3f} with a p-value of {result.p_value:.4f}. "
+            f"Because the p-value is {'below' if result.reject_null else 'above'} {result.alpha:.0%}, we "
+            f"{'reject' if result.reject_null else 'cannot reject'} the null hypothesis that {result.null_hypothesis}: "
+            f"{result.conclusion}.")
+
+
+def explain_garch(result: GarchResult) -> str:
+    """Narrative for a fitted GARCH model."""
+    return (f"The {result.model.upper()} model finds a volatility persistence of {result.persistence:.3f}; shocks to "
+            f"volatility decay with a half-life of about {result.half_life:.0f} periods. Long-run volatility is "
+            f"{result.long_run_volatility:.1%} and the next-period forecast is {result.forecast_volatility[0]:.1%}"
+            + (" with a negative-return leverage effect." if result.gamma > 0.01 and result.model != "egarch" else "."))
+
+
+def explain(obj: Any, **kwargs: Any) -> str:
+    """Dispatch to the right explanation for a result object."""
+    if isinstance(obj, VaRResult):
+        return explain_var(obj)
+    if isinstance(obj, OptimizationResult):
+        return explain_optimization(obj)
+    if isinstance(obj, DCFResult):
+        return explain_dcf(obj, kwargs.get("share_price"))
+    if isinstance(obj, PerformanceReport):
+        return explain_performance(obj)
+    if isinstance(obj, TestResult):
+        return explain_test(obj)
+    if isinstance(obj, GarchResult):
+        return explain_garch(obj)
+    if isinstance(obj, RatioValue):
+        return explain_ratio(obj.name, obj.value, obj.benchmark)
+    raise ValidationError(f"no explanation available for {type(obj).__name__}")
