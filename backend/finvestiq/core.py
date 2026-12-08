@@ -3056,3 +3056,153 @@ def dcf_from_company(
             shares_outstanding=inc.shares_diluted or inc.shares_basic or 1.0,
         )
     )
+
+
+# =============================================================================
+# SECTION 12. DIVIDEND DISCOUNT MODELS
+# =============================================================================
+
+
+def gordon_growth_value(current_dividend: float, required_return: float, growth: float) -> float:
+    """Constant-growth DDM: D1 / (r - g) with D1 = D0 * (1 + g)."""
+    require(required_return > growth, "required return must exceed growth")
+    return current_dividend * (1 + growth) / (required_return - growth)
+
+
+def two_stage_ddm(
+    current_dividend: float,
+    required_return: float,
+    high_growth: float,
+    high_growth_years: int,
+    stable_growth: float,
+    *,
+    stable_required_return: Optional[float] = None,
+) -> dict[str, Any]:
+    """Two-stage DDM with an optional different discount rate in maturity."""
+    ensure_int(high_growth_years, "high_growth_years", minimum=1)
+    r_stable = stable_required_return if stable_required_return is not None else required_return
+    require(r_stable > stable_growth, "stable required return must exceed stable growth")
+    dividends = []
+    pv_dividends = 0.0
+    dividend = current_dividend
+    for t in range(1, high_growth_years + 1):
+        dividend *= 1 + high_growth
+        dividends.append(dividend)
+        pv_dividends += dividend / (1 + required_return) ** t
+    terminal = dividend * (1 + stable_growth) / (r_stable - stable_growth)
+    pv_terminal = terminal / (1 + required_return) ** high_growth_years
+    return {
+        "dividends": dividends,
+        "pv_dividends": pv_dividends,
+        "terminal_price": terminal,
+        "pv_terminal": pv_terminal,
+        "value": pv_dividends + pv_terminal,
+    }
+
+
+def h_model_value(
+    current_dividend: float,
+    required_return: float,
+    initial_growth: float,
+    stable_growth: float,
+    half_life_years: float,
+) -> float:
+    """Fuller-Hsia H-model with linearly declining growth.
+
+    V = D0 * [(1 + gL) + H * (gS - gL)] / (r - gL), where H is half the
+    length of the high-growth period.
+    """
+    require(required_return > stable_growth, "required return must exceed stable growth")
+    return current_dividend * ((1 + stable_growth) + half_life_years * (initial_growth - stable_growth)) / (
+        required_return - stable_growth
+    )
+
+
+def three_stage_ddm(
+    current_dividend: float,
+    required_return: float,
+    high_growth: float,
+    high_years: int,
+    transition_years: int,
+    stable_growth: float,
+) -> dict[str, Any]:
+    """Three-stage DDM with linear growth decline during the transition."""
+    ensure_int(high_years, "high_years", minimum=0)
+    ensure_int(transition_years, "transition_years", minimum=0)
+    require(required_return > stable_growth, "required return must exceed stable growth")
+    path: list[float] = [high_growth] * high_years
+    for k in range(1, transition_years + 1):
+        path.append(high_growth - (high_growth - stable_growth) * k / (transition_years + 1))
+    dividend = current_dividend
+    dividends: list[float] = []
+    pv = 0.0
+    for t, g in enumerate(path, start=1):
+        dividend *= 1 + g
+        dividends.append(dividend)
+        pv += dividend / (1 + required_return) ** t
+    n = len(path)
+    terminal = dividend * (1 + stable_growth) / (required_return - stable_growth)
+    pv_terminal = terminal / (1 + required_return) ** n
+    return {
+        "growth_path": path,
+        "dividends": dividends,
+        "pv_dividends": pv,
+        "terminal_price": terminal,
+        "pv_terminal": pv_terminal,
+        "value": pv + pv_terminal,
+    }
+
+
+def sustainable_growth_rate(roe: float, payout_ratio: float) -> float:
+    """g = ROE x retention ratio."""
+    ensure_in_range(payout_ratio, -1.0, 2.0, "payout_ratio")
+    return roe * (1 - payout_ratio)
+
+
+def implied_growth_from_price(price: float, current_dividend: float, required_return: float) -> float:
+    """Growth implied by the Gordon model given the market price."""
+    ensure_positive(price, "price")
+    return (price * required_return - current_dividend) / (price + current_dividend)
+
+
+def present_value_growth_opportunities(price: float, eps: float, required_return: float) -> dict[str, float]:
+    """Split price into no-growth value (E/r) and PVGO."""
+    ensure_positive(required_return, "required_return")
+    no_growth = eps / required_return
+    return {
+        "no_growth_value": no_growth,
+        "pvgo": price - no_growth,
+        "pvgo_share": safe_divide(price - no_growth, price),
+    }
+
+
+def justified_pe(payout_ratio: float, required_return: float, growth: float, *, leading: bool = True) -> float:
+    """Justified P/E from the Gordon model (leading or trailing)."""
+    require(required_return > growth, "required return must exceed growth")
+    base = payout_ratio / (required_return - growth)
+    return base if leading else base * (1 + growth)
+
+
+def justified_pb(roe: float, required_return: float, growth: float) -> float:
+    """Justified P/B = (ROE - g) / (r - g)."""
+    require(required_return > growth, "required return must exceed growth")
+    return (roe - growth) / (required_return - growth)
+
+
+def dividend_safety(eps: float, dps: float, fcf_per_share: float, net_debt_to_ebitda: float) -> dict[str, Any]:
+    """Score dividend sustainability on coverage and balance-sheet strength."""
+    eps_cover = safe_divide(eps, dps)
+    fcf_cover = safe_divide(fcf_per_share, dps)
+    score = 0
+    reasons = []
+    if math.isfinite(eps_cover) and eps_cover >= 1.5:
+        score += 1
+        reasons.append("earnings cover the dividend at least 1.5x")
+    if math.isfinite(fcf_cover) and fcf_cover >= 1.2:
+        score += 1
+        reasons.append("free cash flow covers the dividend at least 1.2x")
+    if math.isfinite(net_debt_to_ebitda) and net_debt_to_ebitda < 2.5:
+        score += 1
+        reasons.append("leverage is moderate")
+    label = {3: "safe", 2: "adequate", 1: "at risk", 0: "unsafe"}[score]
+    return {"eps_coverage": eps_cover, "fcf_coverage": fcf_cover, "score": score, "label": label, "reasons": reasons}
