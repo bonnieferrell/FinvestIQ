@@ -206,8 +206,11 @@ keeps the dependency graph acyclic and makes the file navigable:
     190. Household lifetime cash-flow simulation
     191. Subscription revenue and cohort modelling
     192. Venture financing instruments and exit waterfalls
-    193. Operation registry
-    194. Platform facade
+    193. Credit scorecard development
+    194. Journal entry testing and forensic analytics
+    195. Cost-volume-profit and pricing analytics
+    196. Operation registry
+    197. Platform facade
 
 All monetary quantities are plain floats in a single currency unless a
 function documents otherwise.  Rates are decimals (0.05 means 5%).
@@ -25505,7 +25508,504 @@ def founder_dilution_path(rounds: Sequence[Mapping[str, float]], founder_shares:
 
 
 # =============================================================================
-# SECTION 193. OPERATION REGISTRY
+# SECTION 193. CREDIT SCORECARD DEVELOPMENT
+# =============================================================================
+
+
+def _bin_edges_quantile(x: np.ndarray, bins: int) -> np.ndarray:
+    qs = np.unique(np.quantile(x, np.linspace(0, 1, bins + 1)))
+    if len(qs) < 2:
+        qs = np.array([x.min(), x.max() + 1e-9])
+    qs[0], qs[-1] = -np.inf, np.inf
+    return qs
+
+
+def weight_of_evidence_table(feature: ArrayLike, target: ArrayLike, *, bins: int = 10, categorical: bool = False,
+                             smoothing: float = 0.5) -> pd.DataFrame:
+    """WoE and information value by bin. ``target`` is 1 for bad (default), 0 for good.
+
+    WoE = ln(%good / %bad); a Laplace-style ``smoothing`` count avoids infinite values in empty cells.
+    """
+    y = as_array(target, "target")
+    require(set(np.unique(y)) <= {0.0, 1.0}, "target must be binary (0 good, 1 bad)")
+    if categorical:
+        x = pd.Series(list(feature), dtype="object").astype(str)
+        require(len(x) == len(y), "feature and target lengths differ")
+        groups = x
+        labels = sorted(groups.unique())
+    else:
+        xv = as_array(feature, "feature", allow_nan=True)
+        ensure_same_length(xv, y, names=["feature", "target"])
+        finite = np.isfinite(xv)
+        edges = _bin_edges_quantile(xv[finite], bins) if finite.any() else np.array([-np.inf, np.inf])
+        idx = np.digitize(xv, edges[1:-1], right=True)
+        groups = pd.Series([f"[{edges[i]:.6g}, {edges[i + 1]:.6g})" if finite[k] else "missing"
+                            for k, i in enumerate(idx)])
+        labels = [f"[{edges[i]:.6g}, {edges[i + 1]:.6g})" for i in range(len(edges) - 1)]
+        if (~finite).any():
+            labels.append("missing")
+    df = pd.DataFrame({"bin": groups.to_numpy(), "bad": y})
+    total_bad = float(y.sum())
+    total_good = float(len(y) - total_bad)
+    require(total_bad > 0 and total_good > 0, "target needs both goods and bads")
+    rows = []
+    for label in labels:
+        g = df[df["bin"] == label]
+        bad = float(g["bad"].sum())
+        good = float(len(g) - bad)
+        pg = (good + smoothing) / (total_good + smoothing * len(labels))
+        pb = (bad + smoothing) / (total_bad + smoothing * len(labels))
+        woe = math.log(pg / pb)
+        rows.append({"bin": label, "count": int(len(g)), "goods": good, "bads": bad, "bad_rate": safe_divide(bad, len(g), 0.0),
+                     "dist_good": pg, "dist_bad": pb, "woe": woe, "iv_contribution": (pg - pb) * woe})
+    table = pd.DataFrame(rows)
+    table.attrs["information_value"] = float(table["iv_contribution"].sum())
+    table.attrs["edges"] = None if categorical else edges
+    return table
+
+
+def information_value_strength(iv: float) -> str:
+    """Conventional reading of information value."""
+    if iv < 0.02:
+        return "useless"
+    if iv < 0.1:
+        return "weak"
+    if iv < 0.3:
+        return "medium"
+    if iv < 0.5:
+        return "strong"
+    return "suspicious (check for leakage)"
+
+
+def merge_bins_monotonic(table: pd.DataFrame, *, max_iterations: int = 50) -> list[list[str]]:
+    """Group adjacent numeric bins until bad rates are monotonic (pool-adjacent-violators style)."""
+    groups = [[b] for b in table["bin"] if b != "missing"]
+    stats = {r["bin"]: (r["goods"], r["bads"]) for _, r in table.iterrows()}
+
+    def rate(group: list[str]) -> float:
+        g = sum(stats[b][0] for b in group)
+        b = sum(stats[x][1] for x in group)
+        return safe_divide(b, g + b, 0.0)
+
+    rates = [rate(g) for g in groups]
+    increasing = np.corrcoef(np.arange(len(rates)), rates)[0, 1] >= 0 if len(rates) > 2 and np.std(rates) > 0 else True
+    for _ in range(max_iterations):
+        rates = [rate(g) for g in groups]
+        violation = next((i for i in range(len(rates) - 1)
+                          if (rates[i + 1] < rates[i] if increasing else rates[i + 1] > rates[i])), None)
+        if violation is None:
+            break
+        groups[violation] = groups[violation] + groups.pop(violation + 1)
+    return groups
+
+
+def woe_transform(feature: ArrayLike, table: pd.DataFrame) -> np.ndarray:
+    """Replace raw values with the WoE of their bin, using the edges stored on the table."""
+    edges = table.attrs.get("edges")
+    if edges is None:
+        mapping = dict(zip(table["bin"], table["woe"]))
+        return np.array([mapping.get(str(v), 0.0) for v in feature], dtype=float)
+    x = as_array(feature, "feature", allow_nan=True)
+    idx = np.digitize(x, edges[1:-1], right=True)
+    numeric = table[table["bin"] != "missing"]["woe"].to_numpy()
+    missing_woe = float(table.loc[table["bin"] == "missing", "woe"].iloc[0]) if (table["bin"] == "missing").any() else 0.0
+    return np.where(np.isfinite(x), numeric[np.clip(idx, 0, len(numeric) - 1)], missing_woe)
+
+
+@dataclass
+class Scorecard(ResultBase):
+    features: list[str]
+    coefficients: dict[str, float]
+    intercept: float
+    tables: dict[str, list[dict[str, Any]]]
+    base_score: float
+    base_odds: float
+    pdo: float
+    points: dict[str, dict[str, float]]
+    information_values: dict[str, float]
+
+
+def build_scorecard(data: pd.DataFrame, target: str, features: Sequence[str], *, bins: int = 8,
+                    base_score: float = 600.0, base_odds: float = 50.0, pdo: float = 20.0,
+                    categorical: Sequence[str] = (), l2: float = 1e-4) -> Scorecard:
+    """WoE logistic scorecard scaled so ``base_score`` points equal ``base_odds``:1 good:bad and every
+    ``pdo`` points double the odds."""
+    require(target in data.columns, f"target column '{target}' not found")
+    y = data[target].to_numpy(dtype=float)
+    tables, X = {}, []
+    for f in features:
+        require(f in data.columns, f"feature '{f}' not found")
+        t = weight_of_evidence_table(data[f].to_numpy() if f in categorical else data[f].to_numpy(dtype=float), y,
+                                     bins=bins, categorical=f in categorical)
+        tables[f] = t
+        X.append(woe_transform(data[f].to_numpy() if f in categorical else data[f].to_numpy(dtype=float), t))
+    Xm = np.column_stack(X)
+    # Logistic regression of P(bad) on WoE values (ridge-penalised Newton-Raphson).
+    Z = np.column_stack([np.ones(len(y)), Xm])
+    beta = np.zeros(Z.shape[1])
+    for _ in range(100):
+        p = 1 / (1 + np.exp(-Z @ beta))
+        W = p * (1 - p)
+        grad = Z.T @ (y - p) - l2 * np.r_[0.0, beta[1:]]
+        H = (Z * W[:, None]).T @ Z + l2 * np.diag(np.r_[0.0, np.ones(len(beta) - 1)])
+        step = np.linalg.solve(H, grad)
+        beta += step
+        if np.max(np.abs(step)) < 1e-10:
+            break
+    factor = pdo / math.log(2)
+    offset = base_score - factor * math.log(base_odds)
+    n = len(features)
+    # Score = offset + factor * ln(good/bad odds) = offset - factor * (b0 + sum b_i * woe_i).
+    points: dict[str, dict[str, float]] = {}
+    for i, f in enumerate(features):
+        points[f] = {row["bin"]: float(-(beta[i + 1] * row["woe"] + beta[0] / n) * factor + offset / n)
+                     for _, row in tables[f].iterrows()}
+    return Scorecard(features=list(features), coefficients={f: float(beta[i + 1]) for i, f in enumerate(features)},
+                     intercept=float(beta[0]), tables={f: t.to_dict(orient="records") for f, t in tables.items()},
+                     base_score=base_score, base_odds=base_odds, pdo=pdo, points=points,
+                     information_values={f: float(t.attrs["information_value"]) for f, t in tables.items()})
+
+
+def score_applicants(card: Scorecard, data: pd.DataFrame, *, categorical: Sequence[str] = ()) -> pd.DataFrame:
+    """Total points, implied odds and probability of default for each row."""
+    total = np.zeros(len(data))
+    for f in card.features:
+        table = pd.DataFrame(card.tables[f])
+        if f in categorical:
+            labels = data[f].astype(str).to_numpy()
+        else:
+            x = data[f].to_numpy(dtype=float)
+            numeric_bins = [b for b in table["bin"] if b != "missing"]
+            uppers = [float(b.split(",")[1].strip(" )")) for b in numeric_bins]
+            idx = np.searchsorted(np.array(uppers), x, side="left")
+            labels = np.where(np.isfinite(x), np.array(numeric_bins, dtype=object)[np.clip(idx, 0, len(numeric_bins) - 1)], "missing")
+        total += np.array([card.points[f].get(str(l), 0.0) for l in labels])
+    factor = card.pdo / math.log(2)
+    offset = card.base_score - factor * math.log(card.base_odds)
+    odds = np.exp((total - offset) / factor)
+    return pd.DataFrame({"score": total, "odds_good_bad": odds, "probability_of_default": 1 / (1 + odds)}, index=data.index)
+
+
+def discrimination_metrics(scores: ArrayLike, target: ArrayLike, *, higher_is_better: bool = True) -> dict[str, float]:
+    """AUC (Mann-Whitney), Gini and the Kolmogorov-Smirnov statistic for a score."""
+    s = as_array(scores, "scores")
+    y = as_array(target, "target")
+    ensure_same_length(s, y, names=["scores", "target"])
+    risk = -s if higher_is_better else s
+    bad, good = risk[y == 1], risk[y == 0]
+    require(len(bad) > 0 and len(good) > 0, "need both goods and bads")
+    ranks = sstats.rankdata(np.concatenate([bad, good]))
+    auc = (ranks[: len(bad)].sum() - len(bad) * (len(bad) + 1) / 2) / (len(bad) * len(good))
+    order = np.argsort(risk)[::-1]
+    yb = y[order]
+    cum_bad = np.cumsum(yb) / yb.sum()
+    cum_good = np.cumsum(1 - yb) / (1 - yb).sum()
+    ks = float(np.max(np.abs(cum_bad - cum_good)))
+    return {"auc": float(auc), "gini": float(2 * auc - 1), "ks": ks}
+
+
+def population_stability_index(expected: ArrayLike, actual: ArrayLike, *, bins: int = 10) -> dict[str, Any]:
+    """PSI between a development sample and a recent sample of the same variable or score."""
+    e = as_array(expected, "expected")
+    a = as_array(actual, "actual")
+    edges = _bin_edges_quantile(e, bins)
+    pe = np.histogram(e, bins=edges)[0] / len(e)
+    pa = np.histogram(a, bins=edges)[0] / len(a)
+    pe = np.clip(pe, 1e-6, None)
+    pa = np.clip(pa, 1e-6, None)
+    contrib = (pa - pe) * np.log(pa / pe)
+    psi = float(contrib.sum())
+    return {"psi": psi, "status": "stable" if psi < 0.1 else "monitor" if psi < 0.25 else "significant shift",
+            "bins": [{"expected": float(x), "actual": float(z), "contribution": float(c)} for x, z, c in zip(pe, pa, contrib)]}
+
+
+def cutoff_strategy(scores: ArrayLike, target: ArrayLike, cutoffs: Sequence[float], *, profit_per_good: float = 1.0,
+                    loss_per_bad: float = 5.0) -> list[dict[str, float]]:
+    """Approval rate, bad rate among approvals and expected profit for candidate score cut-offs."""
+    s = as_array(scores, "scores")
+    y = as_array(target, "target")
+    out = []
+    for c in cutoffs:
+        approved = s >= c
+        n = int(approved.sum())
+        bads = float(y[approved].sum())
+        goods = n - bads
+        out.append({"cutoff": float(c), "approval_rate": n / len(s), "bad_rate": safe_divide(bads, n, 0.0),
+                    "expected_profit": goods * profit_per_good - bads * loss_per_bad})
+    return out
+
+
+# =============================================================================
+# SECTION 194. JOURNAL ENTRY TESTING AND FORENSIC ANALYTICS
+# =============================================================================
+
+
+def _je_frame(entries: Union[pd.DataFrame, Sequence[Mapping[str, Any]]]) -> pd.DataFrame:
+    df = entries.copy() if isinstance(entries, pd.DataFrame) else pd.DataFrame(list(entries))
+    for col in ("entry_id", "date", "account", "amount"):
+        require(col in df.columns, f"journal entries need a '{col}' column")
+    df["date"] = pd.to_datetime(df["date"])
+    df["amount"] = df["amount"].astype(float)
+    if "user" not in df.columns:
+        df["user"] = "unknown"
+    if "description" not in df.columns:
+        df["description"] = ""
+    return df
+
+
+def unbalanced_entries(entries: Union[pd.DataFrame, Sequence[Mapping[str, Any]]], *, tolerance: float = 0.005) -> list[dict[str, Any]]:
+    """Journal entries whose debit and credit lines (signed amounts) do not net to zero."""
+    df = _je_frame(entries)
+    sums = df.groupby("entry_id")["amount"].sum()
+    bad = sums[sums.abs() > tolerance]
+    return [{"entry_id": k, "imbalance": float(v)} for k, v in bad.items()]
+
+
+def round_amount_entries(entries: Union[pd.DataFrame, Sequence[Mapping[str, Any]]], *, multiple: float = 1000.0,
+                         min_amount: float = 10_000.0) -> pd.DataFrame:
+    """Lines with large amounts that are exact multiples of a round number."""
+    df = _je_frame(entries)
+    amt = df["amount"].abs()
+    mask = (amt >= min_amount) & (np.isclose(np.mod(amt, multiple), 0.0) | np.isclose(np.mod(amt, multiple), multiple))
+    return df[mask]
+
+
+def threshold_avoidance(entries: Union[pd.DataFrame, Sequence[Mapping[str, Any]]], threshold: float, *,
+                        band: float = 0.05) -> dict[str, Any]:
+    """Look for amounts clustering just below an approval threshold compared with just above it."""
+    df = _je_frame(entries)
+    # One observation per entry: its largest line, which is what an approval limit applies to.
+    per_entry = df.loc[df["amount"].abs().groupby(df["entry_id"]).idxmax()]
+    amt = per_entry["amount"].abs()
+    below = per_entry[(amt >= threshold * (1 - band)) & (amt < threshold)]
+    above = per_entry[(amt >= threshold) & (amt < threshold * (1 + band))]
+    ratio = safe_divide(len(below), max(len(above), 1))
+    # Binomial test: under no manipulation, below/above counts in symmetric bands are roughly equal.
+    n = len(below) + len(above)
+    p_value = float(sstats.binomtest(len(below), n, 0.5, alternative="greater").pvalue) if n > 0 else 1.0
+    by_user = below.groupby("user").size().sort_values(ascending=False).head(5).to_dict()
+    return {"threshold": threshold, "just_below": int(len(below)), "just_above": int(len(above)), "ratio": ratio,
+            "p_value": p_value, "suspicious": p_value < 0.05 and len(below) >= 5, "top_users_below": by_user}
+
+
+def timing_anomalies(entries: Union[pd.DataFrame, Sequence[Mapping[str, Any]]], *, period_end_days: int = 3,
+                     holidays: Sequence[str] = ()) -> dict[str, Any]:
+    """Entries posted on weekends, holidays, outside business hours or in the period-end window."""
+    df = _je_frame(entries)
+    hol = {pd.Timestamp(h).date() for h in holidays}
+    weekend = df["date"].dt.dayofweek >= 5
+    holiday = df["date"].dt.date.isin(hol)
+    has_time = (df["date"].dt.hour + df["date"].dt.minute).sum() > 0
+    after_hours = ((df["date"].dt.hour < 7) | (df["date"].dt.hour >= 20)) if has_time else pd.Series(False, index=df.index)
+    month_end = df["date"] + pd.offsets.MonthEnd(0)
+    period_end = (month_end - df["date"]).dt.days < period_end_days
+    flags = pd.DataFrame({"weekend": weekend, "holiday": holiday, "after_hours": after_hours, "period_end": period_end})
+    entry_flags = flags.groupby(df["entry_id"]).any()
+    return {"counts": {k: int(v) for k, v in entry_flags.sum().items()},
+            "share_of_entries": {k: float(v) for k, v in entry_flags.mean().items()},
+            "flagged_entries": entry_flags[entry_flags[["weekend", "holiday", "after_hours"]].any(axis=1)].index.tolist()}
+
+
+def duplicate_entries(entries: Union[pd.DataFrame, Sequence[Mapping[str, Any]]], *, window_days: int = 3) -> list[dict[str, Any]]:
+    """Same account and amount posted by different entries within a short window (possible duplicates)."""
+    df = _je_frame(entries).sort_values("date")
+    out = []
+    for (account, amount), grp in df.groupby(["account", "amount"]):
+        if len(grp) < 2 or grp["entry_id"].nunique() < 2:
+            continue
+        dates = grp["date"].to_numpy()
+        ids = grp["entry_id"].to_numpy()
+        for i in range(1, len(grp)):
+            gap = (dates[i] - dates[i - 1]).astype("timedelta64[D]").astype(int)
+            if gap <= window_days and ids[i] != ids[i - 1]:
+                out.append({"account": account, "amount": float(amount), "first_entry": ids[i - 1], "second_entry": ids[i],
+                            "days_apart": int(gap)})
+    return out
+
+
+def sequence_gaps(entry_numbers: Sequence[Union[int, str]]) -> dict[str, Any]:
+    """Missing and duplicated document numbers in what should be an unbroken sequence."""
+    nums = sorted(int(re.sub(r"\D", "", str(n))) for n in entry_numbers if re.sub(r"\D", "", str(n)))
+    require(len(nums) > 0, "no numeric entry numbers found")
+    counts = Counter(nums)
+    present = set(nums)
+    missing = [n for n in range(nums[0], nums[-1] + 1) if n not in present]
+    return {"first": nums[0], "last": nums[-1], "missing": missing[:500], "missing_count": len(missing),
+            "duplicates": sorted(n for n, c in counts.items() if c > 1)}
+
+
+def user_activity_profile(entries: Union[pd.DataFrame, Sequence[Mapping[str, Any]]], *, rare_account_threshold: int = 3
+                          ) -> list[dict[str, Any]]:
+    """Per-user posting volume and postings to accounts that user rarely touches."""
+    df = _je_frame(entries)
+    out = []
+    for user, grp in df.groupby("user"):
+        acct_counts = grp["account"].value_counts()
+        rare = acct_counts[acct_counts <= rare_account_threshold]
+        global_users = df.groupby("account")["user"].nunique()
+        exclusive = [a for a in grp["account"].unique() if global_users.get(a, 0) == 1]
+        out.append({"user": user, "entries": int(grp["entry_id"].nunique()), "lines": int(len(grp)),
+                    "total_absolute_amount": float(grp["amount"].abs().sum()),
+                    "rare_accounts": rare.index.tolist()[:20], "exclusive_accounts": exclusive[:20]})
+    return sorted(out, key=lambda r: -r["total_absolute_amount"])
+
+
+def journal_entry_risk_scores(entries: Union[pd.DataFrame, Sequence[Mapping[str, Any]]], *, approval_threshold: Optional[float] = None,
+                              keywords: Sequence[str] = ("adjust", "correction", "reclass", "plug", "override", "manual", "misc")
+                              ) -> pd.DataFrame:
+    """Combine red flags into an entry-level risk score for audit sampling."""
+    df = _je_frame(entries)
+    timing = timing_anomalies(df)
+    flagged_time = set(timing["flagged_entries"])
+    rounds = set(round_amount_entries(df)["entry_id"])
+    unbalanced = {u["entry_id"] for u in unbalanced_entries(df)}
+    dups = {d["second_entry"] for d in duplicate_entries(df)}
+    kw = re.compile("|".join(re.escape(k) for k in keywords), re.I) if keywords else None
+    rows = []
+    amount_p99 = float(df["amount"].abs().quantile(0.99)) if len(df) > 1 else float("inf")
+    for eid, grp in df.groupby("entry_id"):
+        flags = []
+        if eid in unbalanced:
+            flags.append(("unbalanced", 5))
+        if eid in flagged_time:
+            flags.append(("unusual_timing", 2))
+        if eid in rounds:
+            flags.append(("round_amount", 1))
+        if eid in dups:
+            flags.append(("possible_duplicate", 3))
+        if kw and grp["description"].astype(str).str.contains(kw).any():
+            flags.append(("keyword", 1))
+        big = float(grp["amount"].abs().max())
+        if big >= amount_p99:
+            flags.append(("large_amount", 2))
+        if approval_threshold and approval_threshold * 0.95 <= big < approval_threshold:
+            flags.append(("just_below_threshold", 3))
+        rows.append({"entry_id": eid, "date": grp["date"].min().date().isoformat(), "user": grp["user"].iloc[0],
+                     "max_line_amount": big, "risk_score": sum(w for _, w in flags), "flags": [f for f, _ in flags]})
+    return pd.DataFrame(rows).sort_values("risk_score", ascending=False).reset_index(drop=True)
+
+
+# =============================================================================
+# SECTION 195. COST-VOLUME-PROFIT AND PRICING ANALYTICS
+# =============================================================================
+
+
+def cvp_analysis(price: float, variable_cost: float, fixed_costs: float, *, volume: Optional[float] = None,
+                 target_profit: float = 0.0, tax_rate: float = 0.0) -> dict[str, Any]:
+    """Break-even and target volumes, margin of safety and operating leverage."""
+    ensure_positive(price, "price")
+    cm = price - variable_cost
+    require(cm > 0, "price must exceed variable cost for a break-even to exist")
+    cm_ratio = cm / price
+    pre_tax_target = target_profit / (1 - tax_rate) if tax_rate < 1 else float("inf")
+    out: dict[str, Any] = {"contribution_margin": cm, "contribution_margin_ratio": cm_ratio,
+                           "breakeven_units": fixed_costs / cm, "breakeven_revenue": fixed_costs / cm_ratio,
+                           "target_units": (fixed_costs + pre_tax_target) / cm,
+                           "target_revenue": (fixed_costs + pre_tax_target) / cm_ratio}
+    if volume is not None:
+        revenue = price * volume
+        ebit = cm * volume - fixed_costs
+        out.update({"revenue": revenue, "operating_income": ebit, "net_income": ebit * (1 - tax_rate) if ebit > 0 else ebit,
+                    "margin_of_safety_units": volume - out["breakeven_units"],
+                    "margin_of_safety_ratio": safe_divide(volume - out["breakeven_units"], volume),
+                    "degree_of_operating_leverage": safe_divide(cm * volume, ebit)})
+    return out
+
+
+def multi_product_breakeven(products: Mapping[str, Mapping[str, float]], fixed_costs: float) -> dict[str, Any]:
+    """Break-even for a sales mix. Each product: ``price``, ``variable_cost`` and ``mix`` (unit share)."""
+    mix_total = sum(p["mix"] for p in products.values())
+    require(mix_total > 0, "sales mix must be positive")
+    weighted_cm = sum((p["price"] - p["variable_cost"]) * p["mix"] / mix_total for p in products.values())
+    require(weighted_cm > 0, "weighted contribution margin must be positive")
+    total_units = fixed_costs / weighted_cm
+    by_product = {name: {"units": total_units * p["mix"] / mix_total, "revenue": total_units * p["mix"] / mix_total * p["price"]}
+                  for name, p in products.items()}
+    return {"weighted_contribution_margin": weighted_cm, "breakeven_units": total_units,
+            "breakeven_revenue": sum(v["revenue"] for v in by_product.values()), "by_product": by_product}
+
+
+def estimate_price_elasticity(prices: ArrayLike, quantities: ArrayLike, *, controls: Optional[ArrayLike] = None) -> dict[str, Any]:
+    """Constant-elasticity demand: ln Q = a + e ln P (+ controls), fitted by OLS."""
+    p = as_array(prices, "prices", min_length=3)
+    q = as_array(quantities, "quantities", min_length=3)
+    ensure_same_length(p, q, names=["prices", "quantities"])
+    require(np.all(p > 0) and np.all(q > 0), "prices and quantities must be positive")
+    X = [np.ones(len(p)), np.log(p)]
+    if controls is not None:
+        C = as_matrix(controls, "controls")
+        require(C.shape[0] == len(p), "controls must have one row per observation")
+        X.extend(C.T)
+    Xm = np.column_stack(X)
+    beta, *_ = np.linalg.lstsq(Xm, np.log(q), rcond=None)
+    resid = np.log(q) - Xm @ beta
+    dof = max(len(q) - Xm.shape[1], 1)
+    sigma2 = float(resid @ resid / dof)
+    cov = sigma2 * np.linalg.pinv(Xm.T @ Xm)
+    e = float(beta[1])
+    se = float(math.sqrt(cov[1, 1]))
+    r2 = 1 - float(resid @ resid) / float(np.sum((np.log(q) - np.log(q).mean()) ** 2))
+    return {"elasticity": e, "std_error": se, "t_stat": safe_divide(e, se), "intercept": float(beta[0]), "r_squared": r2,
+            "interpretation": "elastic" if e < -1 else "inelastic" if e > -1 else "unit elastic"}
+
+
+def optimal_price_constant_elasticity(elasticity: float, marginal_cost: float) -> dict[str, float]:
+    """Profit-maximising price under constant elasticity: P* = MC * e / (1 + e), valid for e < -1."""
+    require(elasticity < -1, "optimal price only exists for elastic demand (elasticity < -1)")
+    markup = elasticity / (1 + elasticity)
+    price = marginal_cost * markup
+    return {"optimal_price": price, "markup_over_cost": markup - 1, "lerner_index": -1 / elasticity}
+
+
+def price_change_impact(price: float, volume: float, variable_cost: float, price_change: float, *, elasticity: float
+                        ) -> dict[str, float]:
+    """Profit effect of a price change with an elasticity-driven volume response, and the break-even volume change."""
+    new_price = price * (1 + price_change)
+    new_volume = volume * (1 + price_change) ** elasticity
+    old_cm = (price - variable_cost) * volume
+    new_cm = (new_price - variable_cost) * new_volume
+    breakeven_volume_change = -price_change * price / (new_price - variable_cost) if new_price > variable_cost else float("nan")
+    return {"new_price": new_price, "new_volume": new_volume, "volume_change": new_volume / volume - 1,
+            "contribution_before": old_cm, "contribution_after": new_cm, "contribution_change": new_cm - old_cm,
+            "breakeven_volume_change": breakeven_volume_change}
+
+
+def price_waterfall(list_price: float, adjustments: Mapping[str, float], *, unit_cost: Optional[float] = None) -> dict[str, Any]:
+    """Walk from list price to pocket price through discounts, rebates and allowances (each a share of list)."""
+    steps, current = [], float(list_price)
+    for name, pct in adjustments.items():
+        reduction = list_price * float(pct)
+        current -= reduction
+        steps.append({"step": name, "reduction": reduction, "price_after": current})
+    out = {"list_price": list_price, "pocket_price": current, "leakage": list_price - current,
+           "leakage_share": safe_divide(list_price - current, list_price), "steps": steps}
+    if unit_cost is not None:
+        out["pocket_margin"] = safe_divide(current - unit_cost, current)
+    return out
+
+
+def make_or_buy(volume: float, *, internal_variable_cost: float, avoidable_fixed_costs: float, purchase_price: float,
+                opportunity_cost: float = 0.0) -> dict[str, Any]:
+    """Relevant-cost comparison of producing in-house versus outsourcing."""
+    make = internal_variable_cost * volume + avoidable_fixed_costs + opportunity_cost
+    buy = purchase_price * volume
+    indifference = safe_divide(avoidable_fixed_costs + opportunity_cost, purchase_price - internal_variable_cost) \
+        if purchase_price > internal_variable_cost else float("inf")
+    return {"cost_to_make": make, "cost_to_buy": buy, "decision": "make" if make < buy else "buy", "saving": abs(buy - make),
+            "indifference_volume": indifference}
+
+
+def special_order_decision(units: float, offered_price: float, variable_cost: float, *, spare_capacity: float,
+                           displaced_contribution_per_unit: float = 0.0, incremental_fixed_costs: float = 0.0) -> dict[str, Any]:
+    """Accept a one-off order if it adds contribution after any displaced sales and setup costs."""
+    displaced = max(units - spare_capacity, 0.0)
+    incremental = (offered_price - variable_cost) * units - displaced * displaced_contribution_per_unit - incremental_fixed_costs
+    min_price = variable_cost + (displaced * displaced_contribution_per_unit + incremental_fixed_costs) / units
+    return {"incremental_profit": incremental, "accept": incremental > 0, "displaced_units": displaced, "minimum_acceptable_price": min_price}
+
+
+# =============================================================================
+# SECTION 196. OPERATION REGISTRY
 # =============================================================================
 
 
@@ -26527,6 +27027,54 @@ def _op_waterfall(p: Mapping[str, Any]) -> Any:
                                  management_carve_out=_p_float(p, "management_carve_out", 0.0))
 
 
+@operation("corporate.cvp", "corporate", required=("price", "variable_cost", "fixed_costs"), optional=("volume", "target_profit", "tax_rate"),
+           description="Break-even, target volume, margin of safety and operating leverage")
+def _op_cvp(p: Mapping[str, Any]) -> Any:
+    return cvp_analysis(_p_float(p, "price"), _p_float(p, "variable_cost"), _p_float(p, "fixed_costs"),
+                        volume=p.get("volume"), target_profit=_p_float(p, "target_profit", 0.0), tax_rate=_p_float(p, "tax_rate", 0.0))
+
+
+@operation("corporate.price_elasticity", "corporate", required=("prices", "quantities"), optional=("marginal_cost",),
+           description="Estimate price elasticity and the profit-maximising price")
+def _op_elasticity(p: Mapping[str, Any]) -> Any:
+    est = estimate_price_elasticity(p["prices"], p["quantities"])
+    if p.get("marginal_cost") is not None and est["elasticity"] < -1:
+        est["optimal"] = optimal_price_constant_elasticity(est["elasticity"], _p_float(p, "marginal_cost"))
+    return est
+
+
+@operation("financial.journal_entry_testing", "financial", required=("entries",), optional=("approval_threshold", "top"),
+           description="Forensic journal entry tests and risk-ranked audit sample")
+def _op_je(p: Mapping[str, Any]) -> Any:
+    entries = _p_list(p, "entries")
+    scores = journal_entry_risk_scores(entries, approval_threshold=p.get("approval_threshold"))
+    out = {"unbalanced": unbalanced_entries(entries), "timing": timing_anomalies(entries),
+           "duplicates": duplicate_entries(entries), "top_risk": scores.head(_p_int(p, "top", 25, 1, 500)).to_dict(orient="records")}
+    if p.get("approval_threshold"):
+        out["threshold_avoidance"] = threshold_avoidance(entries, _p_float(p, "approval_threshold"))
+    return out
+
+
+@operation("risk.credit_scorecard", "risk", permission=Permission.VIEW_RISK, required=("rows", "target", "features"),
+           optional=("categorical", "bins", "base_score", "base_odds", "pdo"), heavy=True,
+           description="Build a WoE logistic credit scorecard and report its discrimination")
+def _op_scorecard(p: Mapping[str, Any]) -> Any:
+    data = pd.DataFrame(_p_list(p, "rows"))
+    categorical = list(p.get("categorical", []))
+    card = build_scorecard(data, str(p["target"]), list(p["features"]), bins=_p_int(p, "bins", 8, 2, 30),
+                           base_score=_p_float(p, "base_score", 600.0), base_odds=_p_float(p, "base_odds", 50.0),
+                           pdo=_p_float(p, "pdo", 20.0), categorical=categorical)
+    scored = score_applicants(card, data, categorical=categorical)
+    return {"scorecard": card, "discrimination": discrimination_metrics(scored["score"], data[str(p["target"])]),
+            "iv_strength": {f: information_value_strength(v) for f, v in card.information_values.items()}}
+
+
+@operation("risk.population_stability", "risk", permission=Permission.VIEW_RISK, required=("expected", "actual"), optional=("bins",),
+           description="Population stability index between two samples")
+def _op_psi(p: Mapping[str, Any]) -> Any:
+    return population_stability_index(p["expected"], p["actual"], bins=_p_int(p, "bins", 10, 2, 50))
+
+
 @operation("system.reference_checks", "system", permission=Permission.VIEW_MARKET_DATA, cacheable=True,
            description="Validate core algorithms against textbook reference values")
 def _op_refcheck(p: Mapping[str, Any]) -> Any:
@@ -26540,7 +27088,7 @@ def _op_list(p: Mapping[str, Any]) -> Any:
 
 
 # =============================================================================
-# SECTION 194. PLATFORM FACADE
+# SECTION 197. PLATFORM FACADE
 # =============================================================================
 
 
