@@ -201,8 +201,11 @@ keeps the dependency graph acyclic and makes the file navigable:
     185. Transaction categorisation and personal budgeting
     186. Receivables, payables and expected credit loss
     187. Insurance needs analysis
-    188. Operation registry
-    189. Platform facade
+    188. Education funding
+    189. Estate planning projections
+    190. Household lifetime cash-flow simulation
+    191. Operation registry
+    192. Platform facade
 
 All monetary quantities are plain floats in a single currency unless a
 function documents otherwise.  Rates are decimals (0.05 means 5%).
@@ -24616,7 +24619,470 @@ def insurance_review(profile: HouseholdProfile) -> dict[str, Any]:
 
 
 # =============================================================================
-# SECTION 188. OPERATION REGISTRY
+# SECTION 188. EDUCATION FUNDING
+# =============================================================================
+
+
+@dataclass
+class EducationGoal(ResultBase):
+    child: str
+    child_age: int
+    annual_cost_today: float
+    start_age: int = 18
+    years_of_study: int = 4
+    current_savings: float = 0.0
+    share_to_fund: float = 1.0
+
+
+def projected_education_costs(goal: EducationGoal, *, cost_inflation: float = 0.05) -> list[dict[str, float]]:
+    """Nominal cost of each study year given tuition inflation."""
+    years_until = max(goal.start_age - goal.child_age, 0)
+    rows = []
+    for k in range(goal.years_of_study):
+        t = years_until + k
+        cost = goal.annual_cost_today * (1 + cost_inflation) ** t * goal.share_to_fund
+        rows.append({"study_year": k + 1, "years_from_now": t, "nominal_cost": cost})
+    return rows
+
+
+def education_funding_plan(goal: EducationGoal, *, cost_inflation: float = 0.05, expected_return: float = 0.06,
+                           return_in_school: float = 0.03, contribution_growth: float = 0.0,
+                           lump_sum_today: float = 0.0) -> dict[str, Any]:
+    """Monthly saving needed to fund every study year, with a lower return once withdrawals begin."""
+    costs = projected_education_costs(goal, cost_inflation=cost_inflation)
+    years_until = max(goal.start_age - goal.child_age, 0)
+    # Value of all study-year costs at the start of study, discounted at the in-school return.
+    need_at_start = sum(c["nominal_cost"] / (1 + return_in_school) ** (c["years_from_now"] - years_until) for c in costs)
+    existing_at_start = (goal.current_savings + lump_sum_today) * (1 + expected_return) ** years_until
+    gap_at_start = max(need_at_start - existing_at_start, 0.0)
+    months = years_until * 12
+    r = (1 + expected_return) ** (1 / 12) - 1
+    g = (1 + contribution_growth) ** (1 / 12) - 1
+    if gap_at_start == 0:
+        monthly = 0.0
+    elif months == 0:
+        monthly = float("nan")
+    elif abs(r - g) < EPSILON:
+        monthly = gap_at_start / (months * (1 + r) ** (months - 1))
+    else:
+        factor = ((1 + r) ** months - (1 + g) ** months) / (r - g)
+        monthly = gap_at_start / factor
+    total_cost = sum(c["nominal_cost"] for c in costs)
+    return {"child": goal.child, "years_until_start": years_until, "costs": costs, "total_nominal_cost": total_cost,
+            "funding_needed_at_start": need_at_start, "projected_savings_at_start": existing_at_start,
+            "gap_at_start": gap_at_start, "monthly_contribution": monthly, "funded_ratio": safe_divide(existing_at_start, need_at_start, 1.0)}
+
+
+def education_glide_path(years_until_start: int, *, start_equity: float = 0.9, end_equity: float = 0.2) -> list[dict[str, float]]:
+    """Age-based 529-style allocation that de-risks linearly into the first year of study."""
+    years = ensure_int(years_until_start, "years_until_start", minimum=0)
+    path = []
+    for y in range(years + 1):
+        frac = 1.0 if years == 0 else y / years
+        equity = start_equity + (end_equity - start_equity) * frac
+        path.append({"years_from_now": y, "equity": equity, "bonds": (1 - equity) * 0.7, "cash": (1 - equity) * 0.3})
+    return path
+
+
+def multi_child_education_plan(goals: Sequence[EducationGoal], monthly_budget: float, **kwargs: Any) -> dict[str, Any]:
+    """Fund several children: show each child's need and split a limited budget by urgency-weighted need."""
+    require(len(goals) > 0, "at least one education goal is required")
+    plans = [education_funding_plan(g, **kwargs) for g in goals]
+    needs = np.array([0.0 if math.isnan(p["monthly_contribution"]) else p["monthly_contribution"] for p in plans])
+    total_need = float(needs.sum())
+    if total_need <= monthly_budget or total_need == 0:
+        alloc = needs
+    else:
+        urgency = np.array([1.0 / max(p["years_until_start"], 1) for p in plans])
+        weights = needs * urgency
+        alloc = monthly_budget * weights / weights.sum()
+        # Never allocate more than a child needs; redistribute the excess.
+        for _ in range(len(plans)):
+            excess = np.maximum(alloc - needs, 0)
+            if excess.sum() < 1e-9:
+                break
+            alloc = np.minimum(alloc, needs)
+            room = needs - alloc
+            alloc += excess.sum() * room / room.sum() if room.sum() > 0 else 0
+    rows = []
+    for p, a, need in zip(plans, alloc, needs):
+        rows.append({"child": p["child"], "monthly_need": float(need), "allocated": float(a),
+                     "coverage": safe_divide(float(a), float(need), 1.0)})
+    return {"plans": plans, "allocation": rows, "total_monthly_need": total_need, "budget": monthly_budget,
+            "shortfall": max(total_need - monthly_budget, 0.0)}
+
+
+def student_loan_affordability(total_borrowed: float, rate: float, *, years: int = 10, expected_salary: float,
+                               max_payment_share: float = 0.1) -> dict[str, float]:
+    """Compare the standard repayment with a share of expected gross salary."""
+    payment = annuity_payment(total_borrowed, rate / 12, years * 12)
+    affordable = expected_salary / 12 * max_payment_share
+    return {"monthly_payment": payment, "affordable_payment": affordable, "payment_to_income": payment * 12 / expected_salary,
+            "affordable": payment <= affordable, "max_affordable_debt": pv_annuity(affordable, rate / 12, years * 12)}
+
+
+# =============================================================================
+# SECTION 189. ESTATE PLANNING PROJECTIONS
+# =============================================================================
+
+
+@dataclass
+class EstateAsset(ResultBase):
+    name: str
+    value: float
+    growth: float = 0.05
+    asset_type: str = "investment"  # investment, property, business, retirement, life_insurance, cash
+    owner: str = "client"
+    liquid: bool = True
+    in_trust: bool = False
+
+
+def project_estate(assets: Sequence[EstateAsset], years: int, *, annual_gifts: float = 0.0,
+                   gift_growth: float = 0.0) -> pd.DataFrame:
+    """Year-by-year value of the taxable estate, removing annual gifts from liquid assets pro rata."""
+    years = ensure_int(years, "years", minimum=0)
+    values = np.array([a.value for a in assets], dtype=float)
+    growth = np.array([a.growth for a in assets], dtype=float)
+    liquid = np.array([a.liquid and not a.in_trust for a in assets])
+    taxable = np.array([not a.in_trust for a in assets])
+    rows = [{"year": 0, "gross_estate": float(values.sum()), "taxable_estate": float(values[taxable].sum()), "gifts": 0.0}]
+    gifts_total = 0.0
+    for y in range(1, years + 1):
+        values = values * (1 + growth)
+        gift = annual_gifts * (1 + gift_growth) ** (y - 1)
+        pool = values[liquid].sum()
+        if gift > 0 and pool > 0:
+            gift = min(gift, pool)
+            values[liquid] -= gift * values[liquid] / pool
+        else:
+            gift = 0.0
+        gifts_total += gift
+        rows.append({"year": y, "gross_estate": float(values.sum()), "taxable_estate": float(values[taxable].sum()),
+                     "gifts": gift})
+    df = pd.DataFrame(rows)
+    df["cumulative_gifts"] = df["gifts"].cumsum()
+    return df
+
+
+def estate_tax(taxable_estate: float, *, exemption: float = 13_610_000.0, rate: float = 0.40, debts: float = 0.0,
+               expenses_share: float = 0.03, marital_deduction: float = 0.0, charitable_deduction: float = 0.0,
+               prior_taxable_gifts: float = 0.0, portability: float = 0.0) -> dict[str, float]:
+    """Flat-rate estate tax above an exemption, after debts, administration costs and deductions.
+
+    ``portability`` is unused exemption transferred from a deceased spouse.  Prior taxable
+    gifts consume exemption first, as under a unified transfer tax.
+    """
+    gross = ensure_positive(taxable_estate, "taxable_estate", allow_zero=True)
+    expenses = gross * expenses_share
+    adjusted = max(gross - debts - expenses - marital_deduction - charitable_deduction, 0.0)
+    remaining_exemption = max(exemption + portability - prior_taxable_gifts, 0.0)
+    taxable = max(adjusted - remaining_exemption, 0.0)
+    tax = taxable * rate
+    return {"gross_estate": gross, "administration_expenses": expenses, "adjusted_estate": adjusted,
+            "exemption_available": remaining_exemption, "taxable_amount": taxable, "estate_tax": tax,
+            "net_to_heirs": adjusted - tax + marital_deduction, "effective_rate": safe_divide(tax, gross, 0.0)}
+
+
+def gifting_strategy_comparison(assets: Sequence[EstateAsset], years: int, annual_gift_options: Sequence[float],
+                                **tax_kwargs: Any) -> list[dict[str, float]]:
+    """Estate tax at the horizon for several annual gifting levels."""
+    out = []
+    for gift in annual_gift_options:
+        proj = project_estate(assets, years, annual_gifts=gift)
+        final = float(proj["taxable_estate"].iloc[-1])
+        tax = estate_tax(final, **tax_kwargs)
+        transferred = float(proj["cumulative_gifts"].iloc[-1])
+        out.append({"annual_gift": float(gift), "taxable_estate": final, "estate_tax": tax["estate_tax"],
+                    "gifted": transferred, "total_to_heirs": tax["net_to_heirs"] + transferred})
+    base = out[0]["estate_tax"] if out else 0.0
+    for row in out:
+        row["tax_saved"] = base - row["estate_tax"]
+    return out
+
+
+def grat_remainder(principal: float, term_years: int, section_7520_rate: float, asset_return: float, *,
+                   annuity_increase: float = 0.0, zeroed_out: bool = True, annuity_payout: Optional[float] = None
+                   ) -> dict[str, Any]:
+    """Grantor retained annuity trust: annuity schedule, taxable gift and remainder passed to beneficiaries."""
+    ensure_positive(principal, "principal")
+    term_years = ensure_int(term_years, "term_years", minimum=2)
+    rate = section_7520_rate
+    pv_factor = sum((1 + annuity_increase) ** k / (1 + rate) ** (k + 1) for k in range(term_years))
+    first = principal / pv_factor if zeroed_out else float(annuity_payout or 0.0)
+    require(first > 0, "annuity payout must be positive")
+    pv_annuity_stream = first * pv_factor
+    taxable_gift = max(principal - pv_annuity_stream, 0.0)
+    value, schedule = principal, []
+    for k in range(term_years):
+        value *= 1 + asset_return
+        payment = first * (1 + annuity_increase) ** k
+        paid = min(payment, value)
+        value -= paid
+        schedule.append({"year": k + 1, "payment": paid, "trust_value": value})
+    return {"first_annuity_payment": first, "pv_retained_annuity": pv_annuity_stream, "taxable_gift": taxable_gift,
+            "remainder_to_beneficiaries": value, "schedule": schedule,
+            "wealth_transferred_tax_free": max(value - taxable_gift, 0.0)}
+
+
+def estate_liquidity_analysis(assets: Sequence[EstateAsset], *, estate_tax_due: float, debts: float = 0.0,
+                              final_expenses: float = 25_000.0, life_insurance_proceeds: float = 0.0) -> dict[str, Any]:
+    """Can the estate pay its obligations without a forced sale of illiquid assets?"""
+    liquid = sum(a.value for a in assets if a.liquid and not a.in_trust)
+    illiquid = sum(a.value for a in assets if not a.liquid and not a.in_trust)
+    obligations = estate_tax_due + debts + final_expenses
+    available = liquid + life_insurance_proceeds
+    shortfall = max(obligations - available, 0.0)
+    forced = [a.name for a in sorted((a for a in assets if not a.liquid and not a.in_trust), key=lambda a: a.value)] if shortfall > 0 else []
+    return {"liquid_assets": liquid, "illiquid_assets": illiquid, "obligations": obligations,
+            "available_liquidity": available, "shortfall": shortfall, "coverage": safe_divide(available, obligations, float("inf")),
+            "assets_at_risk_of_forced_sale": forced}
+
+
+def beneficiary_distribution(net_estate: float, shares: Mapping[str, float], *, specific_bequests: Optional[Mapping[str, float]] = None,
+                             per_stirpes: Optional[Mapping[str, Sequence[str]]] = None,
+                             predeceased: Sequence[str] = ()) -> dict[str, float]:
+    """Split the residuary estate after specific bequests; a predeceased beneficiary's share passes to descendants."""
+    require(abs(sum(shares.values()) - 1.0) < 1e-6, "residuary shares must sum to 1")
+    out: dict[str, float] = defaultdict(float)
+    remaining = net_estate
+    for name, amount in (specific_bequests or {}).items():
+        paid = min(amount, remaining)
+        out[name] += paid
+        remaining -= paid
+    gone = set(predeceased)
+    surviving_total = 0.0
+    for name, share in shares.items():
+        if name in gone:
+            heirs = list((per_stirpes or {}).get(name, []))
+            if heirs:
+                for h in heirs:
+                    out[h] += remaining * share / len(heirs)
+                surviving_total += share
+            continue
+        out[name] += remaining * share
+        surviving_total += share
+    # Lapsed shares with no descendants are redistributed among the remaining residuary takers.
+    lapsed = 1.0 - surviving_total
+    if lapsed > 1e-12 and surviving_total > 0:
+        for name, share in shares.items():
+            if name not in gone:
+                out[name] += remaining * lapsed * share / surviving_total
+    return dict(out)
+
+
+# =============================================================================
+# SECTION 190. HOUSEHOLD LIFETIME CASH-FLOW SIMULATION
+# =============================================================================
+
+
+@dataclass
+class HouseholdPlan(ResultBase):
+    current_age: int
+    retirement_age: int
+    life_expectancy: int
+    salary: float
+    salary_growth: float = 0.03
+    savings_rate: float = 0.15
+    employer_match: float = 0.03
+    living_expenses: float = 0.0  # pre-retirement annual spending, 0 = salary minus savings and tax
+    retirement_spending: float = 0.0  # 0 = 75% of final salary
+    pension_income: float = 0.0
+    social_security_at_fra: float = 0.0
+    full_retirement_age: int = 67
+    claim_age: int = 67
+    taxable_assets: float = 0.0
+    tax_deferred_assets: float = 0.0
+    tax_free_assets: float = 0.0
+    effective_tax_rate: float = 0.2
+    retirement_tax_rate: float = 0.15
+    inflation: float = 0.025
+    expected_return: float = 0.06
+    volatility: float = 0.12
+    one_off_expenses: dict = field(default_factory=dict)  # age -> amount (today's money)
+
+
+def social_security_claiming_factor(claim_age: float, full_retirement_age: float = 67.0) -> float:
+    """Benefit multiple of the full-retirement-age amount for early or delayed claiming (US rules)."""
+    require(62 <= claim_age <= 70, "claim age must be between 62 and 70")
+    months = round((claim_age - full_retirement_age) * 12)
+    if months >= 0:
+        return 1.0 + months * (2 / 3) / 100  # 8% per year delayed credits
+    early = -months
+    first = min(early, 36)
+    rest = max(early - 36, 0)
+    return 1.0 - first * (5 / 9) / 100 - rest * (5 / 12) / 100
+
+
+def claiming_breakeven_curves(full_benefit: float, full_retirement_age: int = 67, *, discount_rate: float = 0.0,
+                              ages: Sequence[int] = (62, 67, 70), horizon: int = 100) -> dict[str, Any]:
+    """Cumulative (optionally discounted) benefits by claiming age and the crossover ages between them."""
+    curves = {}
+    for a in ages:
+        monthly = full_benefit * social_security_claiming_factor(a, full_retirement_age)
+        total, path = 0.0, []
+        for age in range(62, horizon + 1):
+            if age >= a:
+                total += monthly * 12 / (1 + discount_rate) ** (age - 62)
+            path.append(total)
+        curves[a] = path
+    crossovers = []
+    ordered = sorted(ages)
+    for early, late in zip(ordered[:-1], ordered[1:]):
+        e, l = curves[early], curves[late]
+        cross = next((62 + i for i in range(len(e)) if l[i] >= e[i] and i > late - 62), None)
+        crossovers.append({"early": early, "late": late, "breakeven_age": cross})
+    return {"cumulative": {str(k): v for k, v in curves.items()}, "ages": list(range(62, horizon + 1)), "crossovers": crossovers}
+
+
+def _withdraw_tax_efficiently(need: float, buckets: dict[str, float], tax_rate: float) -> tuple[float, float]:
+    """Draw taxable, then tax-deferred (grossed up for tax), then tax-free. Returns (unmet need, tax paid)."""
+    tax_paid = 0.0
+    take = min(need, buckets["taxable"])
+    buckets["taxable"] -= take
+    need -= take
+    if need > 0 and buckets["tax_deferred"] > 0:
+        gross = need / (1 - tax_rate)
+        take = min(gross, buckets["tax_deferred"])
+        buckets["tax_deferred"] -= take
+        tax_paid += take * tax_rate
+        need -= take * (1 - tax_rate)
+    if need > 0:
+        take = min(need, buckets["tax_free"])
+        buckets["tax_free"] -= take
+        need -= take
+    return max(need, 0.0), tax_paid
+
+
+def household_cash_flow_projection(plan: HouseholdPlan, *, returns: Optional[ArrayLike] = None) -> pd.DataFrame:
+    """Deterministic (or supplied-return) year-by-year projection of income, spending and asset buckets."""
+    require(plan.current_age < plan.retirement_age <= plan.life_expectancy, "ages must satisfy current < retirement <= life expectancy")
+    years = plan.life_expectancy - plan.current_age
+    rets = np.full(years, plan.expected_return) if returns is None else as_array(returns, "returns", min_length=years)
+    buckets = {"taxable": plan.taxable_assets, "tax_deferred": plan.tax_deferred_assets, "tax_free": plan.tax_free_assets}
+    salary = plan.salary
+    final_salary = plan.salary * (1 + plan.salary_growth) ** max(plan.retirement_age - plan.current_age - 1, 0)
+    retire_spend_today = plan.retirement_spending or final_salary * 0.75 / (1 + plan.inflation) ** (plan.retirement_age - plan.current_age)
+    ss_annual_today = plan.social_security_at_fra * 12 * social_security_claiming_factor(plan.claim_age, plan.full_retirement_age)
+    rows = []
+    for t in range(years):
+        age = plan.current_age + t
+        price = (1 + plan.inflation) ** t
+        start_total = sum(buckets.values())
+        working = age < plan.retirement_age
+        income = contributions = spending = tax = shortfall = 0.0
+        if working:
+            income = salary
+            employee = salary * plan.savings_rate
+            match = salary * min(plan.employer_match, plan.savings_rate)
+            contributions = employee + match
+            tax = (salary - employee) * plan.effective_tax_rate
+            spending = plan.living_expenses * price if plan.living_expenses else salary - employee - tax
+            surplus = salary - employee - tax - spending
+            buckets["tax_deferred"] += contributions
+            if surplus >= 0:
+                buckets["taxable"] += surplus
+            else:
+                unmet, extra_tax = _withdraw_tax_efficiently(-surplus, buckets, plan.retirement_tax_rate)
+                tax += extra_tax
+                shortfall += unmet
+            salary *= 1 + plan.salary_growth
+        else:
+            ss = ss_annual_today * price if age >= plan.claim_age else 0.0
+            pension = plan.pension_income * price
+            income = ss + pension
+            spending = retire_spend_today * price
+            guaranteed_tax = income * plan.retirement_tax_rate
+            need = spending + guaranteed_tax - income
+            tax = guaranteed_tax
+            if need > 0:
+                unmet, extra_tax = _withdraw_tax_efficiently(need, buckets, plan.retirement_tax_rate)
+                tax += extra_tax
+                shortfall += unmet
+            else:
+                buckets["taxable"] += -need
+        one_off = float(plan.one_off_expenses.get(age, plan.one_off_expenses.get(str(age), 0.0))) * price
+        if one_off:
+            unmet, extra_tax = _withdraw_tax_efficiently(one_off, buckets, plan.retirement_tax_rate)
+            tax += extra_tax
+            shortfall += unmet
+            spending += one_off
+        for k in buckets:
+            buckets[k] *= 1 + rets[t]
+        rows.append({"age": age, "phase": "working" if working else "retired", "income": income, "contributions": contributions,
+                     "spending": spending, "taxes": tax, "shortfall": shortfall, "start_assets": start_total,
+                     "taxable": buckets["taxable"], "tax_deferred": buckets["tax_deferred"], "tax_free": buckets["tax_free"],
+                     "end_assets": sum(buckets.values()), "real_end_assets": sum(buckets.values()) / ((1 + plan.inflation) ** (t + 1))})
+    return pd.DataFrame(rows)
+
+
+def household_monte_carlo(plan: HouseholdPlan, *, n_paths: int = 2000, seed: Optional[int] = 7,
+                          fat_tails: bool = False) -> dict[str, Any]:
+    """Probability the plan funds spending to life expectancy across random return paths."""
+    n_paths = ensure_int(n_paths, "n_paths", minimum=100)
+    years = plan.life_expectancy - plan.current_age
+    rng = np.random.default_rng(seed)
+    if fat_tails:
+        nu = 5.0
+        shocks = rng.standard_t(nu, size=(n_paths, years)) * math.sqrt((nu - 2) / nu)
+    else:
+        shocks = rng.standard_normal((n_paths, years))
+    # Lognormal with arithmetic mean equal to expected_return.
+    sigma = math.sqrt(math.log(1 + plan.volatility ** 2 / (1 + plan.expected_return) ** 2))
+    mu = math.log(1 + plan.expected_return) - sigma ** 2 / 2
+    paths = np.exp(mu + sigma * shocks) - 1
+    finals, depletion_ages, real_paths = [], [], []
+    for p in range(n_paths):
+        df = household_cash_flow_projection(plan, returns=paths[p])
+        finals.append(float(df["end_assets"].iloc[-1]))
+        failed = df[df["shortfall"] > 1e-6]
+        depletion_ages.append(int(failed["age"].iloc[0]) if len(failed) else None)
+        real_paths.append(df["real_end_assets"].to_numpy())
+    real = np.vstack(real_paths)
+    success = float(np.mean([d is None for d in depletion_ages]))
+    failed_ages = [d for d in depletion_ages if d is not None]
+    ages = list(range(plan.current_age, plan.life_expectancy))
+    return {"success_probability": success, "paths": n_paths,
+            "median_final_assets": float(np.median(finals)),
+            "final_assets_percentiles": {f"p{q}": float(np.percentile(finals, q)) for q in (5, 25, 50, 75, 95)},
+            "median_depletion_age": float(np.median(failed_ages)) if failed_ages else None,
+            "real_assets_fan": {"ages": ages, **{f"p{q}": np.percentile(real, q, axis=0).tolist() for q in (10, 50, 90)}},
+            "verdict": "on track" if success >= 0.85 else "needs attention" if success >= 0.7 else "at risk"}
+
+
+def retirement_age_sensitivity(plan: HouseholdPlan, ages: Sequence[int], *, n_paths: int = 500, seed: int = 11) -> list[dict[str, float]]:
+    """Success probability for alternative retirement ages."""
+    out = []
+    for a in ages:
+        alt = dataclasses.replace(plan, retirement_age=int(a))
+        if not (alt.current_age < alt.retirement_age <= alt.life_expectancy):
+            continue
+        res = household_monte_carlo(alt, n_paths=n_paths, seed=seed)
+        out.append({"retirement_age": int(a), "success_probability": res["success_probability"],
+                    "median_final_assets": res["median_final_assets"]})
+    return out
+
+
+def max_sustainable_retirement_spending(plan: HouseholdPlan, *, target_success: float = 0.85, n_paths: int = 400,
+                                        seed: int = 3, tolerance: float = 250.0) -> dict[str, float]:
+    """Bisection on today's-money retirement spending to hit a target probability of success."""
+    ensure_probability(target_success, "target_success")
+    low, high = 0.0, max(plan.salary * 2.0, 1.0)
+    best = 0.0
+    for _ in range(40):
+        mid = (low + high) / 2
+        res = household_monte_carlo(dataclasses.replace(plan, retirement_spending=mid), n_paths=n_paths, seed=seed)
+        if res["success_probability"] >= target_success:
+            best, low = mid, mid
+        else:
+            high = mid
+        if high - low < tolerance:
+            break
+    return {"target_success": target_success, "sustainable_annual_spending": best,
+            "replacement_ratio": safe_divide(best, plan.salary)}
+
+
+# =============================================================================
+# SECTION 191. OPERATION REGISTRY
 # =============================================================================
 
 
@@ -25521,6 +25987,55 @@ def _op_term_premium(p: Mapping[str, Any]) -> Any:
                                        rate=_p_float(p, "rate", 0.04))
 
 
+@operation("planning.education", "planning", required=("goals",), optional=("monthly_budget", "cost_inflation", "expected_return"),
+           description="Education savings plan for one or more children")
+def _op_education(p: Mapping[str, Any]) -> Any:
+    goals = [EducationGoal(**g) for g in _p_list(p, "goals")]
+    kwargs = {"cost_inflation": _p_float(p, "cost_inflation", 0.05), "expected_return": _p_float(p, "expected_return", 0.06)}
+    if p.get("monthly_budget") is not None:
+        return multi_child_education_plan(goals, _p_float(p, "monthly_budget"), **kwargs)
+    return [education_funding_plan(g, **kwargs) for g in goals]
+
+
+@operation("planning.estate", "planning", required=("assets", "years"),
+           optional=("gift_options", "exemption", "rate", "debts", "life_insurance_proceeds"),
+           description="Estate projection, estate tax, gifting comparison and liquidity check")
+def _op_estate(p: Mapping[str, Any]) -> Any:
+    assets = [EstateAsset(**a) for a in _p_list(p, "assets")]
+    years = _p_int(p, "years", 10, 0, 60)
+    tax_kwargs = {"exemption": _p_float(p, "exemption", 13_610_000.0), "rate": _p_float(p, "rate", 0.40),
+                  "debts": _p_float(p, "debts", 0.0)}
+    projection = project_estate(assets, years)
+    final = float(projection["taxable_estate"].iloc[-1])
+    tax = estate_tax(final, **tax_kwargs)
+    return {"projection": projection.to_dict(orient="records"), "estate_tax": tax,
+            "gifting": gifting_strategy_comparison(assets, years, [float(x) for x in p.get("gift_options", [0, 19_000, 38_000])], **tax_kwargs),
+            "liquidity": estate_liquidity_analysis(assets, estate_tax_due=tax["estate_tax"], debts=tax_kwargs["debts"],
+                                                   life_insurance_proceeds=_p_float(p, "life_insurance_proceeds", 0.0))}
+
+
+@operation("planning.household_simulation", "planning", permission=Permission.RUN_SIMULATIONS, required=("plan",),
+           optional=("paths", "seed", "retirement_ages"), heavy=True,
+           description="Lifetime household cash-flow Monte Carlo with retirement-age sensitivity")
+def _op_household(p: Mapping[str, Any]) -> Any:
+    plan = HouseholdPlan(**_p_mapping(p, "plan"))
+    paths = _p_int(p, "paths", 1000, 100, 10_000)
+    out = {"deterministic": household_cash_flow_projection(plan).to_dict(orient="records"),
+           "monte_carlo": household_monte_carlo(plan, n_paths=paths, seed=p.get("seed", 7))}
+    if p.get("retirement_ages"):
+        out["retirement_age_sensitivity"] = retirement_age_sensitivity(plan, [int(a) for a in p["retirement_ages"]],
+                                                                       n_paths=min(paths, 500))
+    return out
+
+
+@operation("planning.social_security", "planning", required=("full_benefit",), optional=("full_retirement_age", "discount_rate"),
+           description="Social Security claiming factors and break-even ages")
+def _op_social_security(p: Mapping[str, Any]) -> Any:
+    fra = _p_int(p, "full_retirement_age", 67, 65, 67)
+    return {"factors": {str(a): social_security_claiming_factor(a, fra) for a in range(62, 71)},
+            **claiming_breakeven_curves(_p_float(p, "full_benefit"), fra, discount_rate=_p_float(p, "discount_rate", 0.0))}
+
+
 @operation("corporate.receivables_aging", "corporate", required=("invoices", "as_of"), optional=("loss_rates", "forward_looking_adjustment"),
            description="Receivables aging, counterparty exposure and expected credit loss")
 def _op_aging(p: Mapping[str, Any]) -> Any:
@@ -25551,7 +26066,7 @@ def _op_list(p: Mapping[str, Any]) -> Any:
 
 
 # =============================================================================
-# SECTION 189. PLATFORM FACADE
+# SECTION 192. PLATFORM FACADE
 # =============================================================================
 
 
