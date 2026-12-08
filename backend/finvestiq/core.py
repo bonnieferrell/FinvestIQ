@@ -9707,3 +9707,232 @@ def recovery_time_estimate(drawdown: float, expected_return: float, periods: Uni
     require(expected_return > 0, "expected return must be positive to recover")
     per = deannualize_return(expected_return, periods_per_year(periods))
     return math.log(1 / (1 + drawdown)) / math.log1p(per)
+
+
+# =============================================================================
+# SECTION 46. STRESS TESTING
+# =============================================================================
+
+
+@dataclass
+class StressScenario(ResultBase):
+    """Factor or asset-class shocks applied instantaneously.
+
+    ``shocks`` maps a risk factor (asset class, sector, symbol or
+    ``rates_bp``/``fx_usd``/``vol_points``) to a return shock (or basis
+    point move for rates).
+    """
+
+    name: str
+    shocks: dict[str, float]
+    description: str = ""
+    historical: bool = False
+
+
+HISTORICAL_STRESS_SCENARIOS: list[StressScenario] = [
+    StressScenario("Global Financial Crisis (2008)",
+                   {"equity": -0.50, "fixed_income": 0.06, "real_assets": -0.35, "commodity": -0.45,
+                    "crypto": 0.0, "credit": -0.25, "Financials": -0.75, "rates_bp": -200.0},
+                   "Peak-to-trough moves from Oct 2007 to Mar 2009.", True),
+    StressScenario("COVID-19 Crash (2020)",
+                   {"equity": -0.34, "fixed_income": 0.03, "real_assets": -0.40, "commodity": -0.30,
+                    "crypto": -0.50, "Energy": -0.55, "Industrials": -0.40, "rates_bp": -150.0},
+                   "February to March 2020 drawdown.", True),
+    StressScenario("Dot-com Bust (2000-2002)",
+                   {"equity": -0.49, "fixed_income": 0.10, "Technology": -0.78, "commodity": 0.05,
+                    "rates_bp": -450.0}, "Mar 2000 to Oct 2002.", True),
+    StressScenario("2022 Inflation Shock",
+                   {"equity": -0.25, "fixed_income": -0.17, "Technology": -0.35, "crypto": -0.65,
+                    "commodity": 0.20, "rates_bp": 300.0}, "Rate hiking cycle of 2022.", True),
+    StressScenario("1987 Black Monday",
+                   {"equity": -0.22, "fixed_income": 0.02, "rates_bp": -50.0}, "Single-day crash of Oct 19 1987.", True),
+    StressScenario("Taper Tantrum (2013)",
+                   {"equity": -0.06, "fixed_income": -0.05, "real_assets": -0.12, "rates_bp": 100.0},
+                   "May-June 2013 bond sell-off.", True),
+]
+
+
+def hypothetical_scenarios() -> list[StressScenario]:
+    """Forward-looking hypothetical shocks maintained by the risk team."""
+    return [
+        StressScenario("Equity -20%", {"equity": -0.20}, "Broad equity sell-off."),
+        StressScenario("Rates +200bp", {"rates_bp": 200.0, "equity": -0.08, "real_assets": -0.10},
+                       "Parallel shift up in yields."),
+        StressScenario("USD +10%", {"fx_usd": 0.10, "commodity": -0.08}, "Broad dollar strength."),
+        StressScenario("Credit spreads +300bp", {"credit": -0.12, "equity": -0.15, "fixed_income": -0.03},
+                       "Credit event with flight to quality."),
+        StressScenario("Crypto winter", {"crypto": -0.70, "Technology": -0.10}, "Collapse in digital assets."),
+        StressScenario("Oil shock +50%", {"commodity": 0.35, "Energy": 0.25, "Consumer Discretionary": -0.12,
+                                          "equity": -0.05}, "Supply disruption."),
+    ]
+
+
+def _holding_shock(holding: Holding, scenario: StressScenario, duration: Optional[float] = None) -> float:
+    shocks = scenario.shocks
+    for key in (holding.symbol, holding.sector, holding.asset_class):
+        if key in shocks:
+            base = shocks[key]
+            break
+    else:
+        base = 0.0
+    if holding.asset_class == "fixed_income" and "rates_bp" in shocks:
+        dur = duration if duration is not None else 6.0
+        base_rate = -dur * shocks["rates_bp"] / 1e4
+        base = base_rate if holding.symbol not in shocks else base
+    if "fx_usd" in shocks and holding.currency != "USD":
+        base = (1 + base) * (1 - shocks["fx_usd"]) - 1
+    if holding.beta is not None and holding.asset_class == "equity" and holding.symbol not in shocks \
+            and holding.sector not in shocks and "equity" in shocks:
+        base = holding.beta * shocks["equity"]
+    return base
+
+
+def run_stress_test(portfolio: Portfolio, scenario: StressScenario,
+                    durations: Optional[Mapping[str, float]] = None) -> dict[str, Any]:
+    """Apply a scenario to every holding and report the P&L."""
+    total = portfolio.total_value
+    require(total > 0, "portfolio value must be positive")
+    rows = []
+    pnl_total = 0.0
+    for h in portfolio.holdings:
+        shock = _holding_shock(h, scenario, (durations or {}).get(h.symbol))
+        pnl = h.market_value * shock
+        pnl_total += pnl
+        rows.append({"symbol": h.symbol, "asset_class": h.asset_class, "sector": h.sector,
+                     "market_value": h.market_value, "shock": shock, "pnl": pnl})
+    rows.sort(key=lambda r: r["pnl"])
+    return {"scenario": scenario.name, "description": scenario.description, "pnl": pnl_total,
+            "return": pnl_total / total, "post_stress_value": total + pnl_total,
+            "worst_positions": rows[:5], "positions": rows}
+
+
+def stress_test_suite(portfolio: Portfolio, scenarios: Optional[Sequence[StressScenario]] = None,
+                      durations: Optional[Mapping[str, float]] = None) -> list[dict[str, Any]]:
+    """Run historical and hypothetical scenarios, worst first."""
+    scs = list(scenarios) if scenarios is not None else HISTORICAL_STRESS_SCENARIOS + hypothetical_scenarios()
+    results = [run_stress_test(portfolio, s, durations) for s in scs]
+    return sorted(results, key=lambda r: r["return"])
+
+
+def historical_replay(weights: ArrayLike, asset_returns: Any, window_start: int, window_end: int) -> dict[str, Any]:
+    """Replay a historical window of asset returns on today's weights."""
+    w = as_array(weights, "weights")
+    r = as_matrix(asset_returns, "asset_returns", min_rows=2)
+    require(0 <= window_start < window_end <= r.shape[0], "invalid replay window")
+    port = r[window_start:window_end] @ w
+    wealth = np.cumprod(1 + port)
+    return {"cumulative_return": float(wealth[-1] - 1), "max_drawdown": float(max_drawdown(port)["max_drawdown"]),
+            "worst_day": float(port.min()), "path": wealth.tolist()}
+
+
+def reverse_stress_test(portfolio: Portfolio, loss_threshold: float, factor: str = "equity",
+                        bounds: tuple[float, float] = (-0.99, 0.0)) -> dict[str, Any]:
+    """Find the shock to one factor that produces a given portfolio loss."""
+    require(0 < loss_threshold < 1, "loss threshold must be a fraction in (0, 1)")
+
+    def gap(shock: float) -> float:
+        return run_stress_test(portfolio, StressScenario("reverse", {factor: shock}))["return"] + loss_threshold
+
+    lo, hi = bounds
+    if gap(lo) * gap(hi) > 0:
+        return {"factor": factor, "found": False,
+                "message": f"no {factor} shock within bounds produces a {loss_threshold:.0%} loss"}
+    shock = float(sopt.brentq(gap, lo, hi))
+    return {"factor": factor, "found": True, "required_shock": shock, "loss_threshold": loss_threshold}
+
+
+def correlation_stress(cov: Any, stressed_correlation: float = 0.9, vol_multiplier: float = 1.5) -> np.ndarray:
+    """Covariance with correlations pushed towards a crisis level and vols scaled."""
+    c = as_matrix(cov, "cov", square=True)
+    vols = np.sqrt(np.diag(c)) * vol_multiplier
+    corr = correlation_from_covariance(c)
+    stressed = corr + (stressed_correlation - corr) * (1 - np.eye(len(vols)))
+    stressed = np.where(np.eye(len(vols)) == 1, 1.0, np.maximum(corr, stressed))
+    return nearest_psd(stressed * np.outer(vols, vols))
+
+
+def sensitivity_ladder(portfolio: Portfolio, factor: str = "equity",
+                       shocks: Sequence[float] = (-0.3, -0.2, -0.1, -0.05, 0.05, 0.1, 0.2)) -> list[dict[str, float]]:
+    """Portfolio P&L across a ladder of shocks to one factor."""
+    return [{"shock": s, **{k: v for k, v in run_stress_test(portfolio, StressScenario("ladder", {factor: s})).items()
+                            if k in ("pnl", "return")}} for s in shocks]
+
+
+# =============================================================================
+# SECTION 47. LIQUIDITY RISK
+# =============================================================================
+
+
+def days_to_liquidate(quantity: float, adv: float, participation: float = 0.2) -> float:
+    """Trading days needed to exit a position at a share of average daily volume."""
+    ensure_positive(adv, "adv")
+    ensure_in_range(participation, 1e-6, 1.0, "participation")
+    return abs(quantity) / (adv * participation)
+
+
+def liquidity_profile(portfolio: Portfolio, participation: float = 0.2,
+                      buckets: Sequence[int] = (1, 5, 20, 60)) -> dict[str, Any]:
+    """Share of portfolio value that can be liquidated within each horizon."""
+    total = portfolio.invested_value
+    require(total > 0, "portfolio has no invested value")
+    rows = []
+    liquid_by_bucket = {b: 0.0 for b in buckets}
+    unknown = 0.0
+    for h in portfolio.holdings:
+        if not h.adv:
+            unknown += abs(h.market_value)
+            rows.append({"symbol": h.symbol, "days_to_liquidate": None, "market_value": h.market_value})
+            continue
+        days = days_to_liquidate(h.quantity, h.adv, participation)
+        rows.append({"symbol": h.symbol, "days_to_liquidate": days, "market_value": h.market_value})
+        for b in buckets:
+            liquid_by_bucket[b] += abs(h.market_value) * min(1.0, b / days)
+    gross = sum(abs(h.market_value) for h in portfolio.holdings)
+    return {
+        "participation": participation,
+        "liquidity_buckets": {f"{b}d": v / gross for b, v in liquid_by_bucket.items()},
+        "unknown_liquidity_share": unknown / gross,
+        "positions": sorted(rows, key=lambda r: -(r["days_to_liquidate"] or 0)),
+        "weighted_days_to_liquidate": float(sum((r["days_to_liquidate"] or 0) * abs(r["market_value"]) for r in rows) / gross),
+    }
+
+
+def liquidity_adjusted_var(var_amount: float, position_value: float, spread: float, spread_volatility: float = 0.0,
+                           confidence_multiplier: float = 2.33) -> dict[str, float]:
+    """Bangia et al. LVaR: VaR plus half the (stressed) bid-ask spread cost."""
+    cost = 0.5 * position_value * (spread + confidence_multiplier * spread_volatility)
+    return {"var": var_amount, "liquidity_cost": cost, "lvar": var_amount + cost,
+            "liquidity_share": safe_divide(cost, var_amount + cost)}
+
+
+def market_impact_cost(order_value: float, adv_value: float, daily_volatility: float,
+                       coefficient: float = 0.1) -> dict[str, float]:
+    """Square-root market impact model: cost = c * sigma * sqrt(Q / ADV)."""
+    ensure_positive(adv_value, "adv_value")
+    participation = abs(order_value) / adv_value
+    impact = coefficient * daily_volatility * math.sqrt(participation)
+    return {"participation": participation, "impact_pct": impact, "impact_cost": impact * abs(order_value)}
+
+
+def amihud_illiquidity(returns: ArrayLike, dollar_volume: ArrayLike) -> float:
+    """Amihud (2002) ratio: mean |r| / dollar volume (scaled by 1e6)."""
+    r = as_array(returns, "returns")
+    v = as_array(dollar_volume, "dollar_volume")
+    ensure_same_length(r, v, names=["returns", "dollar_volume"])
+    require(bool(np.all(v > 0)), "dollar volume must be positive")
+    return float(np.mean(np.abs(r) / v) * 1e6)
+
+
+def roll_spread_estimate(prices: ArrayLike) -> float:
+    """Roll (1984) effective spread from negative serial covariance of price changes."""
+    dp = np.diff(as_array(prices, "prices", min_length=10))
+    cov = float(np.cov(dp[1:], dp[:-1])[0, 1])
+    return 2 * math.sqrt(-cov) if cov < 0 else 0.0
+
+
+def funding_liquidity_coverage(liquid_assets: float, stressed_outflows_30d: float) -> dict[str, Any]:
+    """Liquidity coverage ratio style metric."""
+    ensure_positive(stressed_outflows_30d, "stressed_outflows_30d")
+    lcr = liquid_assets / stressed_outflows_30d
+    return {"coverage_ratio": lcr, "compliant": lcr >= 1.0,
+            "buffer": liquid_assets - stressed_outflows_30d}
