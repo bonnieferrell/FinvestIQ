@@ -7105,3 +7105,269 @@ def trade_statistics(trades: Sequence[Trade], prices: pd.DataFrame) -> dict[str,
         "largest_loss": float(arr.min()),
         "average_holding_periods": float(np.mean(holding)) if holding else 0.0,
     }
+
+
+# =============================================================================
+# SECTION 32. STRATEGY LIBRARY
+# =============================================================================
+
+
+class Strategy:
+    """Base class: strategies turn a price DataFrame into target weights."""
+
+    name: str = "strategy"
+    parameters: dict[str, Any]
+
+    def __init__(self, **parameters: Any) -> None:
+        self.parameters = parameters
+
+    def generate_weights(self, prices: pd.DataFrame) -> pd.DataFrame:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    def describe(self) -> dict[str, Any]:
+        return {"name": self.name, "parameters": dict(self.parameters), "doc": (self.__doc__ or "").strip()}
+
+
+class BuyAndHoldStrategy(Strategy):
+    """Equal-weight buy and hold (rebalanced only through drift tolerance)."""
+
+    name = "buy_and_hold"
+
+    def generate_weights(self, prices: pd.DataFrame) -> pd.DataFrame:
+        n = prices.shape[1]
+        return pd.DataFrame(1.0 / n, index=prices.index, columns=prices.columns)
+
+
+class MovingAverageCrossoverStrategy(Strategy):
+    """Long when the fast moving average is above the slow one."""
+
+    name = "ma_crossover"
+
+    def __init__(self, fast: int = 20, slow: int = 100, allow_short: bool = False) -> None:
+        require(0 < fast < slow, "fast window must be shorter than the slow window")
+        super().__init__(fast=fast, slow=slow, allow_short=allow_short)
+
+    def generate_weights(self, prices: pd.DataFrame) -> pd.DataFrame:
+        fast = prices.rolling(self.parameters["fast"]).mean()
+        slow = prices.rolling(self.parameters["slow"]).mean()
+        signal = (fast > slow).astype(float)
+        if self.parameters["allow_short"]:
+            signal = signal - (fast < slow).astype(float)
+        signal[slow.isna()] = 0.0
+        return signals_to_weights(signal)
+
+
+class TimeSeriesMomentumStrategy(Strategy):
+    """Go long (short) assets with positive (negative) trailing returns, vol scaled."""
+
+    name = "ts_momentum"
+
+    def __init__(self, lookback: int = 252, vol_window: int = 63, target_vol: float = 0.10,
+                 allow_short: bool = True) -> None:
+        super().__init__(lookback=lookback, vol_window=vol_window, target_vol=target_vol, allow_short=allow_short)
+
+    def generate_weights(self, prices: pd.DataFrame) -> pd.DataFrame:
+        p = self.parameters
+        trailing = prices / prices.shift(p["lookback"]) - 1
+        signal = np.sign(trailing)
+        if not p["allow_short"]:
+            signal = signal.clip(lower=0)
+        vol = prices.pct_change().rolling(p["vol_window"]).std() * math.sqrt(TRADING_DAYS_PER_YEAR)
+        raw = signal * (p["target_vol"] / vol)
+        n = prices.shape[1]
+        weights = (raw / n).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+        gross = weights.abs().sum(axis=1)
+        scale = np.where(gross > 1.0, 1.0 / gross, 1.0)
+        return weights.mul(scale, axis=0)
+
+
+class CrossSectionalMomentumStrategy(Strategy):
+    """Long the top quantile and (optionally) short the bottom quantile by 12-1 momentum."""
+
+    name = "xs_momentum"
+
+    def __init__(self, lookback: int = 252, skip: int = 21, quantile: float = 0.3,
+                 rebalance: int = 21, long_short: bool = False) -> None:
+        super().__init__(lookback=lookback, skip=skip, quantile=quantile, rebalance=rebalance,
+                         long_short=long_short)
+
+    def generate_weights(self, prices: pd.DataFrame) -> pd.DataFrame:
+        p = self.parameters
+        mom = prices.shift(p["skip"]) / prices.shift(p["lookback"]) - 1
+        weights = pd.DataFrame(0.0, index=prices.index, columns=prices.columns)
+        last = None
+        for i, date in enumerate(prices.index):
+            if i % p["rebalance"] == 0:
+                row = mom.loc[date].dropna()
+                w = pd.Series(0.0, index=prices.columns)
+                if len(row) >= 2:
+                    k = max(1, int(len(row) * p["quantile"]))
+                    ranked = row.sort_values()
+                    longs = ranked.index[-k:]
+                    w[longs] = 1.0 / k if not p["long_short"] else 0.5 / k
+                    if p["long_short"]:
+                        w[ranked.index[:k]] = -0.5 / k
+                last = w
+            if last is not None:
+                weights.loc[date] = last
+        return weights
+
+
+class MeanReversionStrategy(Strategy):
+    """Bollinger-style z-score mean reversion: buy oversold, sell overbought."""
+
+    name = "mean_reversion"
+
+    def __init__(self, window: int = 20, entry_z: float = 2.0, exit_z: float = 0.5,
+                 allow_short: bool = True) -> None:
+        require(entry_z > exit_z >= 0, "entry_z must exceed exit_z")
+        super().__init__(window=window, entry_z=entry_z, exit_z=exit_z, allow_short=allow_short)
+
+    def generate_weights(self, prices: pd.DataFrame) -> pd.DataFrame:
+        p = self.parameters
+        mean = prices.rolling(p["window"]).mean()
+        std = prices.rolling(p["window"]).std()
+        z = (prices - mean) / std
+        position = pd.DataFrame(0.0, index=prices.index, columns=prices.columns)
+        state = np.zeros(prices.shape[1])
+        for i in range(len(prices)):
+            zi = z.iloc[i].to_numpy()
+            for j, val in enumerate(zi):
+                if not math.isfinite(val):
+                    continue
+                if state[j] == 0:
+                    if val < -p["entry_z"]:
+                        state[j] = 1
+                    elif val > p["entry_z"] and p["allow_short"]:
+                        state[j] = -1
+                elif (state[j] == 1 and val > -p["exit_z"]) or (state[j] == -1 and val < p["exit_z"]):
+                    state[j] = 0
+            position.iloc[i] = state
+        return signals_to_weights(position)
+
+
+class BreakoutStrategy(Strategy):
+    """Donchian channel breakout with a shorter exit channel."""
+
+    name = "breakout"
+
+    def __init__(self, entry_window: int = 55, exit_window: int = 20) -> None:
+        require(exit_window < entry_window, "exit window must be shorter than entry window")
+        super().__init__(entry_window=entry_window, exit_window=exit_window)
+
+    def generate_weights(self, prices: pd.DataFrame) -> pd.DataFrame:
+        p = self.parameters
+        upper = prices.rolling(p["entry_window"]).max().shift(1)
+        exit_low = prices.rolling(p["exit_window"]).min().shift(1)
+        pos = pd.DataFrame(0.0, index=prices.index, columns=prices.columns)
+        state = np.zeros(prices.shape[1])
+        for i in range(len(prices)):
+            px = prices.iloc[i].to_numpy()
+            up = upper.iloc[i].to_numpy()
+            lo = exit_low.iloc[i].to_numpy()
+            for j in range(len(px)):
+                if state[j] == 0 and math.isfinite(up[j]) and px[j] > up[j]:
+                    state[j] = 1
+                elif state[j] == 1 and math.isfinite(lo[j]) and px[j] < lo[j]:
+                    state[j] = 0
+            pos.iloc[i] = state
+        return signals_to_weights(pos)
+
+
+class PairsTradingStrategy(Strategy):
+    """Trade the spread of two cointegrated assets on z-score thresholds."""
+
+    name = "pairs"
+
+    def __init__(self, asset_y: str, asset_x: str, window: int = 60, entry_z: float = 2.0,
+                 exit_z: float = 0.5) -> None:
+        super().__init__(asset_y=asset_y, asset_x=asset_x, window=window, entry_z=entry_z, exit_z=exit_z)
+
+    def generate_weights(self, prices: pd.DataFrame) -> pd.DataFrame:
+        p = self.parameters
+        y = np.log(prices[p["asset_y"]])
+        x = np.log(prices[p["asset_x"]])
+        beta = y.rolling(p["window"]).cov(x) / x.rolling(p["window"]).var()
+        spread = y - beta * x
+        z = (spread - spread.rolling(p["window"]).mean()) / spread.rolling(p["window"]).std()
+        weights = pd.DataFrame(0.0, index=prices.index, columns=prices.columns)
+        state = 0
+        for i, date in enumerate(prices.index):
+            zi = z.iloc[i]
+            b = beta.iloc[i]
+            if not (math.isfinite(zi) and math.isfinite(b)):
+                continue
+            if state == 0:
+                state = -1 if zi > p["entry_z"] else 1 if zi < -p["entry_z"] else 0
+            elif (state == 1 and zi > -p["exit_z"]) or (state == -1 and zi < p["exit_z"]):
+                state = 0
+            gross = 1 + abs(b)
+            weights.loc[date, p["asset_y"]] = state / gross
+            weights.loc[date, p["asset_x"]] = -state * b / gross
+        return weights
+
+
+class RiskParityStrategy(Strategy):
+    """Periodically rebalanced inverse-volatility (naive risk parity) allocation."""
+
+    name = "risk_parity"
+
+    def __init__(self, window: int = 63, rebalance: int = 21) -> None:
+        super().__init__(window=window, rebalance=rebalance)
+
+    def generate_weights(self, prices: pd.DataFrame) -> pd.DataFrame:
+        p = self.parameters
+        vol = prices.pct_change().rolling(p["window"]).std()
+        inv = 1.0 / vol.replace(0, np.nan)
+        w = inv.div(inv.sum(axis=1), axis=0)
+        mask = np.arange(len(w)) % p["rebalance"] == 0
+        w[~mask] = np.nan
+        return w.ffill().fillna(0.0)
+
+
+STRATEGY_REGISTRY: dict[str, type[Strategy]] = {
+    cls.name: cls
+    for cls in (
+        BuyAndHoldStrategy,
+        MovingAverageCrossoverStrategy,
+        TimeSeriesMomentumStrategy,
+        CrossSectionalMomentumStrategy,
+        MeanReversionStrategy,
+        BreakoutStrategy,
+        PairsTradingStrategy,
+        RiskParityStrategy,
+    )
+}
+
+
+def build_strategy(name: str, **parameters: Any) -> Strategy:
+    """Instantiate a registered strategy by name."""
+    require(name in STRATEGY_REGISTRY, f"unknown strategy '{name}'", available=sorted(STRATEGY_REGISTRY))
+    return STRATEGY_REGISTRY[name](**parameters)
+
+
+def run_strategy_backtest(
+    name: str,
+    prices: pd.DataFrame,
+    *,
+    parameters: Optional[Mapping[str, Any]] = None,
+    initial_capital: float = 1_000_000.0,
+    cost_model: Optional[TransactionCostModel] = None,
+    rebalance_threshold: float = 0.0,
+    benchmark: Optional[pd.Series] = None,
+) -> dict[str, Any]:
+    """Convenience wrapper: build strategy, backtest it and compare to a benchmark."""
+    strat = build_strategy(name, **(parameters or {}))
+    weights = strat.generate_weights(prices)
+    allow_short = bool((weights < 0).any().any())
+    bt = Backtester(prices, initial_capital=initial_capital, cost_model=cost_model, allow_short=allow_short,
+                    max_leverage=max(1.0, float(weights.abs().sum(axis=1).max())))
+    result = bt.run(weights, rebalance_threshold=rebalance_threshold)
+    out: dict[str, Any] = {"strategy": strat.describe(), "result": result}
+    if benchmark is not None:
+        bench = benchmark.reindex(prices.index).ffill()
+        bench_ret = bench.pct_change().fillna(0.0).to_numpy()[1:]
+        strat_ret = np.asarray(result.returns[1:])
+        out["benchmark_metrics"] = backtest_metrics(bench_ret)
+        out["excess_return"] = result.metrics["annual_return"] - out["benchmark_metrics"]["annual_return"]
+    return out
