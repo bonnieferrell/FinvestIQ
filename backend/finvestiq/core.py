@@ -19686,3 +19686,373 @@ def data_quality_report(issues: Sequence[DataQualityIssue]) -> dict[str, Any]:
     return {"score": score, "issues": len(issues), "by_severity": dict(counts),
             "status": "healthy" if score >= 90 else "degraded" if score >= 60 else "poor",
             "details": [i.to_dict() for i in issues]}
+
+
+# =============================================================================
+# SECTION 118. EXOTIC OPTIONS
+# =============================================================================
+
+
+def digital_option_price(spot: float, strike: float, t: float, rate: float, vol: float,
+                         option_type: Union[OptionType, str] = OptionType.CALL, payout: float = 1.0,
+                         dividend: float = 0.0) -> float:
+    """Cash-or-nothing digital option (closed form)."""
+    _, d2 = _d1_d2(spot, strike, t, rate, vol, dividend)
+    kind = OptionType(option_type)
+    prob = sstats.norm.cdf(d2) if kind is OptionType.CALL else sstats.norm.cdf(-d2)
+    return float(payout * math.exp(-rate * t) * prob)
+
+
+def barrier_option_price(spot: float, strike: float, barrier: float, t: float, rate: float, vol: float, *,
+                         kind: str = "down-and-out", option_type: Union[OptionType, str] = OptionType.CALL,
+                         dividend: float = 0.0, rebate: float = 0.0) -> float:
+    """Continuously monitored single-barrier options (Reiner-Rubinstein formulas, zero rebate by default)."""
+    ensure_positive(barrier, "barrier")
+    require(kind in {"down-and-out", "down-and-in", "up-and-out", "up-and-in"}, "unknown barrier type")
+    cp = OptionType(option_type)
+    phi = 1 if cp is OptionType.CALL else -1
+    eta = 1 if kind.startswith("down") else -1
+    if (eta == 1 and spot <= barrier) or (eta == -1 and spot >= barrier):
+        knocked_in = kind.endswith("in")
+        vanilla = black_scholes_price(spot, strike, t, rate, vol, cp, dividend)
+        return vanilla if knocked_in else rebate * math.exp(-rate * t)
+    s, k, h, r, q, v = spot, strike, barrier, rate, dividend, vol
+    mu = (r - q - 0.5 * v**2) / v**2
+    sqt = v * math.sqrt(t)
+    x1 = math.log(s / k) / sqt + (1 + mu) * sqt
+    x2 = math.log(s / h) / sqt + (1 + mu) * sqt
+    y1 = math.log(h**2 / (s * k)) / sqt + (1 + mu) * sqt
+    y2 = math.log(h / s) / sqt + (1 + mu) * sqt
+    N = sstats.norm.cdf
+    A = phi * s * math.exp(-q * t) * N(phi * x1) - phi * k * math.exp(-r * t) * N(phi * x1 - phi * sqt)
+    B = phi * s * math.exp(-q * t) * N(phi * x2) - phi * k * math.exp(-r * t) * N(phi * x2 - phi * sqt)
+    C = (phi * s * math.exp(-q * t) * (h / s) ** (2 * (mu + 1)) * N(eta * y1)
+         - phi * k * math.exp(-r * t) * (h / s) ** (2 * mu) * N(eta * y1 - eta * sqt))
+    D = (phi * s * math.exp(-q * t) * (h / s) ** (2 * (mu + 1)) * N(eta * y2)
+         - phi * k * math.exp(-r * t) * (h / s) ** (2 * mu) * N(eta * y2 - eta * sqt))
+    vanilla = black_scholes_price(spot, strike, t, rate, vol, cp, dividend)
+    if cp is OptionType.CALL:
+        if kind == "down-and-in":
+            price = C if k >= h else A - B + D
+        elif kind == "up-and-in":
+            price = A if k >= h else B - C + D
+        elif kind == "down-and-out":
+            price = A - C if k >= h else B - D
+        else:
+            price = 0.0 if k >= h else A - B + C - D
+    else:
+        if kind == "down-and-in":
+            price = B - C + D if k >= h else A
+        elif kind == "up-and-in":
+            price = A - B + D if k >= h else C
+        elif kind == "down-and-out":
+            price = A - B + C - D if k >= h else 0.0
+        else:
+            price = B - D if k >= h else A - C
+    return float(max(min(price, vanilla), 0.0))
+
+
+def barrier_option_mc(spot: float, strike: float, barrier: float, t: float, rate: float, vol: float, *,
+                      kind: str = "down-and-out", option_type: Union[OptionType, str] = OptionType.CALL,
+                      steps: int = 252, paths: int = 50_000, seed: Optional[int] = None) -> dict[str, float]:
+    """Monte Carlo barrier option with Brownian-bridge crossing correction."""
+    cp = OptionType(option_type)
+    rng = np.random.default_rng(seed)
+    dt = t / steps
+    s = np.full(paths, float(spot))
+    alive = np.ones(paths, dtype=bool) if kind.endswith("out") else np.zeros(paths, dtype=bool)
+    hit = np.zeros(paths, dtype=bool)
+    down = kind.startswith("down")
+    for _ in range(steps):
+        s_next = s * np.exp((rate - 0.5 * vol**2) * dt + vol * math.sqrt(dt) * rng.standard_normal(paths))
+        if down:
+            crossed = (s_next <= barrier) | (np.exp(-2 * np.log(np.maximum(s, barrier) / barrier) *
+                                                    np.log(np.maximum(s_next, barrier) / barrier) / (vol**2 * dt)) > rng.random(paths))
+        else:
+            crossed = (s_next >= barrier) | (np.exp(-2 * np.log(barrier / np.minimum(s, barrier)) *
+                                                    np.log(barrier / np.minimum(s_next, barrier)) / (vol**2 * dt)) > rng.random(paths))
+        hit |= crossed
+        s = s_next
+    payoff = np.maximum(s - strike, 0) if cp is OptionType.CALL else np.maximum(strike - s, 0)
+    payoff = payoff * (~hit if kind.endswith("out") else hit)
+    disc = math.exp(-rate * t) * payoff
+    return {"price": float(disc.mean()), "standard_error": float(disc.std(ddof=1) / math.sqrt(paths)),
+            "knock_probability": float(hit.mean())}
+
+
+def lookback_option_mc(spot: float, t: float, rate: float, vol: float, *, floating: bool = True,
+                       option_type: Union[OptionType, str] = OptionType.CALL, strike: Optional[float] = None,
+                       steps: int = 252, paths: int = 30_000, seed: Optional[int] = None) -> dict[str, float]:
+    """Lookback option by simulation (floating or fixed strike)."""
+    cp = OptionType(option_type)
+    p = simulate_gbm(spot, rate, vol, t, steps, paths, seed=seed)
+    if floating:
+        payoff = p[:, -1] - p.min(axis=1) if cp is OptionType.CALL else p.max(axis=1) - p[:, -1]
+    else:
+        require(strike is not None, "fixed-strike lookbacks need a strike")
+        payoff = np.maximum(p.max(axis=1) - strike, 0) if cp is OptionType.CALL else np.maximum(strike - p.min(axis=1), 0)
+    disc = math.exp(-rate * t) * payoff
+    return {"price": float(disc.mean()), "standard_error": float(disc.std(ddof=1) / math.sqrt(paths))}
+
+
+def basket_option_mc(spots: ArrayLike, weights: ArrayLike, strike: float, t: float, rate: float, cov: Any, *,
+                     option_type: Union[OptionType, str] = OptionType.CALL, paths: int = 50_000,
+                     seed: Optional[int] = None) -> dict[str, float]:
+    """European option on a weighted basket of correlated assets."""
+    s0 = as_array(spots, "spots")
+    w = as_array(weights, "weights")
+    c = nearest_psd(as_matrix(cov, "cov", square=True))
+    rng = np.random.default_rng(seed)
+    chol = np.linalg.cholesky(c + 1e-14 * np.eye(len(s0)))
+    z = rng.standard_normal((paths, len(s0))) @ chol.T
+    st = s0 * np.exp((rate - 0.5 * np.diag(c)) * t + math.sqrt(t) * z)
+    basket = st @ w
+    payoff = np.maximum(basket - strike, 0) if OptionType(option_type) is OptionType.CALL else np.maximum(strike - basket, 0)
+    disc = math.exp(-rate * t) * payoff
+    return {"price": float(disc.mean()), "standard_error": float(disc.std(ddof=1) / math.sqrt(paths))}
+
+
+# =============================================================================
+# SECTION 119. ACCOUNTING SCHEDULES
+# =============================================================================
+
+
+def depreciation_schedule(cost: float, salvage: float, life_years: int, method: str = "straight_line",
+                          *, units: Optional[Sequence[float]] = None, total_units: Optional[float] = None) -> list[dict[str, float]]:
+    """Straight-line, double-declining (switching to SL), sum-of-years-digits or units-of-production."""
+    ensure_positive(cost, "cost")
+    ensure_int(life_years, "life_years", minimum=1)
+    require(0 <= salvage < cost, "salvage must be below cost")
+    base = cost - salvage
+    rows = []
+    book = cost
+    syd = life_years * (life_years + 1) / 2
+    for year in range(1, life_years + 1):
+        if method == "straight_line":
+            dep = base / life_years
+        elif method == "double_declining":
+            ddb = book * 2 / life_years
+            sl = (book - salvage) / (life_years - year + 1)
+            dep = max(ddb, sl)
+            dep = min(dep, book - salvage)
+        elif method == "sum_of_years":
+            dep = base * (life_years - year + 1) / syd
+        elif method == "units_of_production":
+            require(units is not None and total_units, "units and total_units are required")
+            dep = base * units[year - 1] / total_units
+        else:
+            raise ValidationError(f"unknown depreciation method '{method}'")
+        book -= dep
+        rows.append({"year": year, "depreciation": dep, "accumulated": cost - book, "book_value": book})
+    return rows
+
+
+def inventory_costing(purchases: Sequence[tuple[float, float]], units_sold: float, method: str = "fifo") -> dict[str, float]:
+    """Cost of goods sold and ending inventory under FIFO, LIFO or weighted average.
+
+    ``purchases`` are (units, unit_cost) in chronological order.
+    """
+    total_units = sum(u for u, _ in purchases)
+    require(0 <= units_sold <= total_units, "cannot sell more units than purchased")
+    total_cost = sum(u * c for u, c in purchases)
+    if method == "weighted_average":
+        avg = total_cost / total_units
+        cogs = units_sold * avg
+    elif method in {"fifo", "lifo"}:
+        layers = list(purchases) if method == "fifo" else list(reversed(purchases))
+        remaining, cogs = units_sold, 0.0
+        for u, c in layers:
+            take = min(u, remaining)
+            cogs += take * c
+            remaining -= take
+            if remaining <= 0:
+                break
+    else:
+        raise ValidationError(f"unknown inventory method '{method}'")
+    return {"cogs": cogs, "ending_inventory": total_cost - cogs, "units_remaining": total_units - units_sold,
+            "average_unit_cost_sold": cogs / units_sold if units_sold else 0.0}
+
+
+def lease_liability_schedule(payment: float, rate: float, years: int, *, in_advance: bool = False) -> dict[str, Any]:
+    """IFRS 16 / ASC 842 style lease liability and right-of-use asset amortisation."""
+    pv = pv_annuity(payment, rate, years, due=in_advance)
+    liability = pv
+    rou = pv
+    rows = []
+    for year in range(1, years + 1):
+        if in_advance:
+            liability -= payment
+            interest = liability * rate
+            liability += interest
+        else:
+            interest = liability * rate
+            liability = liability + interest - payment
+        amort = pv / years
+        rou -= amort
+        rows.append({"year": year, "interest": interest, "payment": payment, "closing_liability": max(liability, 0.0),
+                     "rou_amortization": amort, "rou_asset": max(rou, 0.0), "total_expense": interest + amort})
+    return {"initial_liability": pv, "schedule": rows}
+
+
+def revenue_recognition_schedule(contract_value: float, start: Union[str, _dt.date], months: int,
+                                 milestones: Optional[Sequence[tuple[int, float]]] = None) -> list[dict[str, Any]]:
+    """Ratable (straight-line) or milestone-based revenue recognition with deferred revenue balance."""
+    ensure_int(months, "months", minimum=1)
+    d0 = parse_date(start)
+    recognized = 0.0
+    rows = []
+    for m in range(months):
+        if milestones:
+            amount = sum(contract_value * share for month, share in milestones if month == m + 1)
+        else:
+            amount = contract_value / months
+        recognized += amount
+        rows.append({"month": add_months(d0, m).isoformat(), "revenue": amount, "cumulative": recognized,
+                     "deferred_revenue": contract_value - recognized})
+    return rows
+
+
+def effective_interest_amortization(face: float, coupon_rate: float, price: float, years: int,
+                                    frequency: int = 1) -> list[dict[str, float]]:
+    """Amortised cost schedule of a bond bought at a premium or discount."""
+    y = bond_ytm(price, face, coupon_rate, years, frequency) / frequency
+    carrying = price
+    rows = []
+    for period in range(1, years * frequency + 1):
+        interest_income = carrying * y
+        coupon = face * coupon_rate / frequency
+        carrying += interest_income - coupon
+        rows.append({"period": period, "interest_income": interest_income, "coupon": coupon,
+                     "amortization": interest_income - coupon, "carrying_value": carrying})
+    return rows
+
+
+# =============================================================================
+# SECTION 120. DECENTRALISED FINANCE ANALYTICS
+# =============================================================================
+
+
+def impermanent_loss(price_ratio_change: float) -> float:
+    """Impermanent loss of a 50/50 constant-product LP position versus holding (negative = loss)."""
+    ensure_positive(price_ratio_change, "price_ratio_change")
+    r = price_ratio_change
+    return 2 * math.sqrt(r) / (1 + r) - 1
+
+
+def constant_product_swap(reserve_in: float, reserve_out: float, amount_in: float, fee: float = 0.003) -> dict[str, float]:
+    """Output amount and price impact for an x*y=k automated market maker."""
+    ensure_positive(reserve_in, "reserve_in")
+    ensure_positive(reserve_out, "reserve_out")
+    ensure_positive(amount_in, "amount_in")
+    effective_in = amount_in * (1 - fee)
+    out = reserve_out * effective_in / (reserve_in + effective_in)
+    spot = reserve_out / reserve_in
+    exec_price = out / amount_in
+    return {"amount_out": out, "spot_price": spot, "execution_price": exec_price,
+            "price_impact": 1 - exec_price / spot, "fee_paid": amount_in * fee}
+
+
+def lp_position_value(initial_value: float, price_ratio_change: float, fee_apr: float, days: float) -> dict[str, float]:
+    """LP value including fee income versus simply holding the two assets."""
+    hold = initial_value * (1 + price_ratio_change) / 2
+    il = impermanent_loss(price_ratio_change)
+    lp_no_fees = hold * (1 + il)
+    fees = lp_no_fees * fee_apr * days / 365
+    return {"hold_value": hold, "lp_value": lp_no_fees + fees, "impermanent_loss": il, "fee_income": fees,
+            "net_vs_hold": (lp_no_fees + fees) / hold - 1}
+
+
+def staking_yield(nominal_apr: float, compounding_per_year: int = 365, inflation_rate: float = 0.0,
+                  commission: float = 0.0) -> dict[str, float]:
+    """Effective staking APY net of validator commission and token inflation dilution."""
+    net_apr = nominal_apr * (1 - commission)
+    apy = (1 + net_apr / compounding_per_year) ** compounding_per_year - 1
+    return {"apy": apy, "real_yield": (1 + apy) / (1 + inflation_rate) - 1}
+
+
+def liquidation_price(collateral_amount: float, debt_value: float, liquidation_threshold: float) -> float:
+    """Collateral price at which a lending position becomes liquidatable."""
+    ensure_positive(collateral_amount, "collateral_amount")
+    ensure_in_range(liquidation_threshold, 0.01, 1.0, "liquidation_threshold")
+    return debt_value / (collateral_amount * liquidation_threshold)
+
+
+def health_factor(collateral_value: float, debt_value: float, liquidation_threshold: float) -> dict[str, Any]:
+    hf = safe_divide(collateral_value * liquidation_threshold, debt_value, float("inf"))
+    return {"health_factor": hf, "status": "liquidatable" if hf < 1 else "at risk" if hf < 1.2 else "healthy"}
+
+
+# =============================================================================
+# SECTION 121. STATE-SPACE MODELS AND BAYESIAN ESTIMATION
+# =============================================================================
+
+
+def local_level_kalman(values: ArrayLike, *, q: Optional[float] = None, r: Optional[float] = None) -> dict[str, Any]:
+    """Local level model y_t = mu_t + e_t, mu_t = mu_{t-1} + w_t with MLE noise variances when not given."""
+    y = as_array(values, "values", min_length=10)
+
+    def filt(qv: float, rv: float) -> tuple[np.ndarray, np.ndarray, float]:
+        n = len(y)
+        mu = np.empty(n)
+        p = np.empty(n)
+        m, pv = y[0], rv * 10
+        ll = 0.0
+        for t in range(n):
+            pv = pv + qv
+            f = pv + rv
+            e = y[t] - m
+            ll += -0.5 * (math.log(2 * math.pi * f) + e**2 / f)
+            k = pv / f
+            m = m + k * e
+            pv = (1 - k) * pv
+            mu[t], p[t] = m, pv
+        return mu, p, ll
+
+    if q is None or r is None:
+        var = float(np.var(np.diff(y)))
+        res = sopt.minimize(lambda x: -filt(math.exp(x[0]), math.exp(x[1]))[2], [math.log(var / 2 + 1e-12)] * 2,
+                            method="Nelder-Mead")
+        q, r = math.exp(res.x[0]), math.exp(res.x[1])
+    mu, p, ll = filt(q, r)
+    return {"level": mu.tolist(), "variance": p.tolist(), "q": q, "r": r, "signal_to_noise": q / r,
+            "log_likelihood": ll, "forecast": float(mu[-1]), "forecast_std": float(math.sqrt(p[-1] + q + r))}
+
+
+def bayesian_mean_return(returns: ArrayLike, prior_mean: float = 0.0, prior_std: float = 0.01,
+                         periods: Union[int, str] = "daily") -> dict[str, float]:
+    """Normal-normal conjugate update of the mean return (known variance = sample variance)."""
+    r = as_array(returns, "returns", min_length=5)
+    n = len(r)
+    s2 = float(r.var(ddof=1))
+    prior_prec = 1 / prior_std**2
+    data_prec = n / s2
+    post_var = 1 / (prior_prec + data_prec)
+    post_mean = post_var * (prior_prec * prior_mean + data_prec * float(r.mean()))
+    k = periods_per_year(periods)
+    return {"posterior_mean": post_mean, "posterior_std": math.sqrt(post_var),
+            "annualized_posterior_mean": post_mean * k, "shrinkage_to_prior": prior_prec / (prior_prec + data_prec),
+            "probability_positive": float(sstats.norm.sf(0, post_mean, math.sqrt(post_var)))}
+
+
+def bayesian_sharpe_probability(returns: ArrayLike, threshold_annual: float = 0.0, periods: Union[int, str] = "daily",
+                                draws: int = 20_000, seed: Optional[int] = None) -> dict[str, float]:
+    """Posterior probability that the annualised Sharpe ratio exceeds a threshold (Jeffreys prior)."""
+    r = as_array(returns, "returns", min_length=10)
+    n = len(r)
+    rng = np.random.default_rng(seed)
+    s2 = float(r.var(ddof=1))
+    sigma2 = (n - 1) * s2 / rng.chisquare(n - 1, draws)
+    mu = rng.normal(float(r.mean()), np.sqrt(sigma2 / n))
+    k = periods_per_year(periods)
+    sr = mu / np.sqrt(sigma2) * math.sqrt(k)
+    return {"posterior_median_sharpe": float(np.median(sr)), "probability_above_threshold": float((sr > threshold_annual).mean()),
+            "credible_interval_95": [float(np.quantile(sr, 0.025)), float(np.quantile(sr, 0.975))]}
+
+
+def beta_binomial_hit_rate(wins: int, trials: int, prior_alpha: float = 1.0, prior_beta: float = 1.0) -> dict[str, float]:
+    """Posterior of a strategy's hit rate under a Beta prior."""
+    ensure_int(wins, "wins", minimum=0)
+    ensure_int(trials, "trials", minimum=wins)
+    a, b = prior_alpha + wins, prior_beta + trials - wins
+    return {"posterior_mean": a / (a + b), "ci_low": float(sstats.beta.ppf(0.025, a, b)),
+            "ci_high": float(sstats.beta.ppf(0.975, a, b)), "probability_above_half": float(sstats.beta.sf(0.5, a, b))}
