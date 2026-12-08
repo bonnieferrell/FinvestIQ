@@ -3206,3 +3206,168 @@ def dividend_safety(eps: float, dps: float, fcf_per_share: float, net_debt_to_eb
         reasons.append("leverage is moderate")
     label = {3: "safe", 2: "adequate", 1: "at risk", 0: "unsafe"}[score]
     return {"eps_coverage": eps_cover, "fcf_coverage": fcf_cover, "score": score, "label": label, "reasons": reasons}
+
+
+# =============================================================================
+# SECTION 13. COMPARABLE COMPANY VALUATION
+# =============================================================================
+
+
+@dataclass
+class PeerMetrics(ResultBase):
+    """Market and fundamental data for one comparable company."""
+
+    ticker: str
+    market_cap: float
+    enterprise_value: float
+    revenue: float
+    ebitda: float
+    ebit: float
+    net_income: float
+    book_value: float
+    revenue_growth: float = 0.0
+    sector: str = ""
+
+    def multiples(self) -> dict[str, float]:
+        return {
+            "ev_revenue": safe_divide(self.enterprise_value, self.revenue),
+            "ev_ebitda": safe_divide(self.enterprise_value, self.ebitda) if self.ebitda > 0 else float("nan"),
+            "ev_ebit": safe_divide(self.enterprise_value, self.ebit) if self.ebit > 0 else float("nan"),
+            "pe": safe_divide(self.market_cap, self.net_income) if self.net_income > 0 else float("nan"),
+            "pb": safe_divide(self.market_cap, self.book_value) if self.book_value > 0 else float("nan"),
+        }
+
+
+@dataclass
+class MultipleSummary(ResultBase):
+    multiple: str
+    count: int
+    mean: float
+    median: float
+    harmonic_mean: float
+    low_quartile: float
+    high_quartile: float
+    trimmed_mean: float
+
+
+def summarize_multiples(peers: Sequence[PeerMetrics], *, trim: float = 0.1) -> dict[str, MultipleSummary]:
+    """Statistical summary of each multiple across a peer set (NaNs excluded)."""
+    require(len(peers) >= 2, "at least two peers are required")
+    table = pd.DataFrame([p.multiples() for p in peers])
+    out: dict[str, MultipleSummary] = {}
+    for col in table.columns:
+        vals = table[col].replace([np.inf, -np.inf], np.nan).dropna().to_numpy()
+        vals = vals[vals > 0]
+        if len(vals) == 0:
+            continue
+        out[col] = MultipleSummary(
+            multiple=col,
+            count=int(len(vals)),
+            mean=float(vals.mean()),
+            median=float(np.median(vals)),
+            harmonic_mean=harmonic_mean(vals),
+            low_quartile=float(np.quantile(vals, 0.25)),
+            high_quartile=float(np.quantile(vals, 0.75)),
+            trimmed_mean=float(sstats.trim_mean(vals, trim)) if len(vals) >= 3 else float(vals.mean()),
+        )
+    return out
+
+
+@dataclass
+class ComparablesValuation(ResultBase):
+    target: str
+    implied_values: dict[str, dict[str, float]]
+    football_field: list[dict[str, float]]
+    blended_equity_value: float
+    blended_value_per_share: float
+
+
+def comparable_valuation(
+    target: PeerMetrics,
+    peers: Sequence[PeerMetrics],
+    *,
+    net_debt: float,
+    shares_outstanding: float,
+    weights: Optional[Mapping[str, float]] = None,
+    statistic: str = "median",
+) -> ComparablesValuation:
+    """Value a target from peer multiples.
+
+    EV multiples are converted to equity by subtracting net debt.  The
+    football field reports the equity value per share implied by the low
+    quartile, the chosen statistic and the high quartile of each multiple.
+    """
+    ensure_positive(shares_outstanding, "shares_outstanding")
+    summary = summarize_multiples(peers)
+    drivers = {
+        "ev_revenue": (target.revenue, True),
+        "ev_ebitda": (target.ebitda, True),
+        "ev_ebit": (target.ebit, True),
+        "pe": (target.net_income, False),
+        "pb": (target.book_value, False),
+    }
+    implied: dict[str, dict[str, float]] = {}
+    field_rows: list[dict[str, float]] = []
+    for name, stats in summary.items():
+        metric, is_ev = drivers[name]
+        if metric <= 0:
+            continue
+        values = {}
+        for label, mult in (("low", stats.low_quartile), ("mid", getattr(stats, statistic)), ("high", stats.high_quartile)):
+            value = mult * metric
+            equity = value - net_debt if is_ev else value
+            values[label] = equity / shares_outstanding
+        implied[name] = values
+        field_rows.append({"multiple": name, **values})
+    require(bool(implied), "no usable multiples for the target")
+    w = dict(weights) if weights else {k: 1.0 for k in implied}
+    total_w = sum(w.get(k, 0.0) for k in implied)
+    require(total_w > 0, "weights must include at least one usable multiple")
+    blended_ps = sum(implied[k]["mid"] * w.get(k, 0.0) for k in implied) / total_w
+    return ComparablesValuation(
+        target=target.ticker,
+        implied_values=implied,
+        football_field=field_rows,
+        blended_equity_value=blended_ps * shares_outstanding,
+        blended_value_per_share=blended_ps,
+    )
+
+
+def regression_multiple(peers: Sequence[PeerMetrics], multiple: str = "ev_ebitda") -> dict[str, float]:
+    """Regress a multiple on revenue growth to growth-adjust peer valuations."""
+    pairs = [(p.revenue_growth, p.multiples()[multiple]) for p in peers]
+    pairs = [(g, m) for g, m in pairs if math.isfinite(m) and m > 0]
+    require(len(pairs) >= 3, "at least three valid peers are required for a regression")
+    x = np.array([g for g, _ in pairs])
+    y = np.array([m for _, m in pairs])
+    slope, intercept, r, p, se = sstats.linregress(x, y)
+    return {"intercept": float(intercept), "slope": float(slope), "r_squared": float(r**2),
+            "p_value": float(p), "std_err": float(se)}
+
+
+def peg_ratio(pe: float, growth_rate_pct: float) -> float:
+    """PEG ratio using growth expressed in percent (e.g. 15 for 15%)."""
+    return safe_divide(pe, growth_rate_pct)
+
+
+def select_peers(
+    universe: Sequence[PeerMetrics],
+    target: PeerMetrics,
+    *,
+    max_peers: int = 8,
+    size_band: float = 4.0,
+) -> list[PeerMetrics]:
+    """Choose peers in the same sector within a market cap band, nearest first."""
+    candidates = [
+        p for p in universe
+        if p.ticker != target.ticker
+        and (not target.sector or p.sector == target.sector)
+        and target.market_cap / size_band <= p.market_cap <= target.market_cap * size_band
+    ]
+
+    def distance(p: PeerMetrics) -> float:
+        size = abs(math.log(max(p.market_cap, 1.0) / max(target.market_cap, 1.0)))
+        growth = abs(p.revenue_growth - target.revenue_growth) * 5
+        return size + growth
+
+    return sorted(candidates, key=distance)[:max_peers]
