@@ -3847,3 +3847,198 @@ def abnormal_earnings_growth_value(
     require(r > agr_growth, "cost of equity must exceed AEG growth")
     aeg = eps_after + r * dps_next - (1 + r) * eps_next
     return (eps_next + aeg / (r - agr_growth)) / r
+
+
+# =============================================================================
+# SECTION 17. FIXED INCOME ANALYTICS
+# =============================================================================
+
+
+def bond_cash_flows(face: float, coupon_rate: float, years: float, frequency: int = 2) -> tuple[np.ndarray, np.ndarray]:
+    """Times (in years) and cash flows of a plain-vanilla bullet bond."""
+    ensure_positive(face, "face")
+    ensure_positive(years, "years")
+    ensure_int(frequency, "frequency", minimum=1)
+    n = int(round(years * frequency))
+    require(n >= 1, "bond must have at least one payment")
+    times = np.arange(1, n + 1) / frequency
+    cfs = np.full(n, face * coupon_rate / frequency)
+    cfs[-1] += face
+    return times, cfs
+
+
+def bond_price(face: float, coupon_rate: float, ytm: float, years: float, frequency: int = 2) -> float:
+    """Clean price of a bullet bond on a coupon date."""
+    times, cfs = bond_cash_flows(face, coupon_rate, years, frequency)
+    periods = times * frequency
+    return float(np.sum(cfs / (1 + ytm / frequency) ** periods))
+
+
+def bond_ytm(price: float, face: float, coupon_rate: float, years: float, frequency: int = 2) -> float:
+    """Yield to maturity solving the bond price equation."""
+    ensure_positive(price, "price")
+    func = lambda y: bond_price(face, coupon_rate, y, years, frequency) - price  # noqa: E731
+    return float(sopt.brentq(func, -0.99 * frequency + 1e-6, 5.0))
+
+
+def current_yield(annual_coupon: float, price: float) -> float:
+    return safe_divide(annual_coupon, price)
+
+
+def macaulay_duration(face: float, coupon_rate: float, ytm: float, years: float, frequency: int = 2) -> float:
+    """Macaulay duration in years."""
+    times, cfs = bond_cash_flows(face, coupon_rate, years, frequency)
+    dfs = (1 + ytm / frequency) ** (-times * frequency)
+    pv = cfs * dfs
+    return float(np.sum(times * pv) / np.sum(pv))
+
+
+def modified_duration(face: float, coupon_rate: float, ytm: float, years: float, frequency: int = 2) -> float:
+    """Modified duration = Macaulay / (1 + y/m)."""
+    return macaulay_duration(face, coupon_rate, ytm, years, frequency) / (1 + ytm / frequency)
+
+
+def bond_convexity(face: float, coupon_rate: float, ytm: float, years: float, frequency: int = 2) -> float:
+    """Annualised convexity of a bullet bond."""
+    times, cfs = bond_cash_flows(face, coupon_rate, years, frequency)
+    periods = times * frequency
+    y = ytm / frequency
+    price = np.sum(cfs / (1 + y) ** periods)
+    conv = np.sum(cfs * periods * (periods + 1) / (1 + y) ** (periods + 2)) / price
+    return float(conv / frequency**2)
+
+
+def effective_duration(price_func: Callable[[float], float], ytm: float, bump: float = 1e-4) -> float:
+    """Numerical (effective) duration from any pricing function of yield."""
+    p0, up, down = price_func(ytm), price_func(ytm + bump), price_func(ytm - bump)
+    return (down - up) / (2 * p0 * bump)
+
+
+def effective_convexity(price_func: Callable[[float], float], ytm: float, bump: float = 1e-4) -> float:
+    """Numerical (effective) convexity."""
+    p0, up, down = price_func(ytm), price_func(ytm + bump), price_func(ytm - bump)
+    return (down + up - 2 * p0) / (p0 * bump**2)
+
+
+def dv01(face: float, coupon_rate: float, ytm: float, years: float, frequency: int = 2) -> float:
+    """Dollar value of a basis point."""
+    up = bond_price(face, coupon_rate, ytm + 0.0001, years, frequency)
+    down = bond_price(face, coupon_rate, ytm - 0.0001, years, frequency)
+    return (down - up) / 2
+
+
+def price_change_estimate(modified_dur: float, convexity: float, price: float, dy: float) -> float:
+    """Duration-convexity approximation of a price move."""
+    return price * (-modified_dur * dy + 0.5 * convexity * dy**2)
+
+
+def accrued_interest(
+    face: float,
+    coupon_rate: float,
+    last_coupon: Union[str, _dt.date],
+    settlement: Union[str, _dt.date],
+    next_coupon: Union[str, _dt.date],
+    frequency: int = 2,
+    convention: Union[DayCount, str] = DayCount.ACT_ACT,
+) -> float:
+    """Accrued interest between coupon dates."""
+    accrued_frac = year_fraction(last_coupon, settlement, convention)
+    period_frac = year_fraction(last_coupon, next_coupon, convention)
+    require(period_frac > 0, "next coupon must follow the last coupon")
+    return face * coupon_rate / frequency * accrued_frac / period_frac
+
+
+def bootstrap_zero_curve(par_yields: Mapping[float, float], frequency: int = 1) -> dict[float, float]:
+    """Bootstrap annually compounded zero rates from par yields.
+
+    Keys are maturities in years that must form a regular grid of
+    ``1/frequency`` steps.
+    """
+    maturities = sorted(par_yields)
+    zeros: dict[float, float] = {}
+    dfs: dict[float, float] = {}
+    step = 1.0 / frequency
+    for i, m in enumerate(maturities):
+        require(abs(m - step * (i + 1)) < 1e-9, "maturities must form a regular grid starting at one period")
+        c = par_yields[m] / frequency
+        sum_prev = sum(c * dfs[maturities[j]] for j in range(i))
+        df = (1 - sum_prev) / (1 + c)
+        require(df > 0, "bootstrapped discount factor is not positive", maturity=m)
+        dfs[m] = df
+        zeros[m] = df ** (-1.0 / m) - 1.0
+    return zeros
+
+
+def forward_rate(zero_t1: float, t1: float, zero_t2: float, t2: float) -> float:
+    """Implied annual forward rate between t1 and t2 from zero rates."""
+    require(t2 > t1 >= 0, "t2 must exceed t1")
+    return ((1 + zero_t2) ** t2 / (1 + zero_t1) ** t1) ** (1.0 / (t2 - t1)) - 1.0
+
+
+def nelson_siegel(t: ArrayLike, beta0: float, beta1: float, beta2: float, tau: float) -> np.ndarray:
+    """Nelson-Siegel yield curve."""
+    tt = np.maximum(as_array(t, "t"), 1e-8)
+    x = tt / tau
+    factor = (1 - np.exp(-x)) / x
+    return beta0 + beta1 * factor + beta2 * (factor - np.exp(-x))
+
+
+def fit_nelson_siegel(maturities: ArrayLike, yields: ArrayLike) -> dict[str, float]:
+    """Least-squares Nelson-Siegel fit."""
+    m = as_array(maturities, "maturities", min_length=4)
+    y = as_array(yields, "yields", min_length=4)
+
+    def loss(params: np.ndarray) -> float:
+        b0, b1, b2, tau = params
+        if tau <= 0.05:
+            return 1e6
+        return float(np.sum((nelson_siegel(m, b0, b1, b2, tau) - y) ** 2))
+
+    res = sopt.minimize(loss, x0=[y[-1], y[0] - y[-1], 0.0, 2.0], method="Nelder-Mead",
+                        options={"maxiter": 5000, "xatol": 1e-8, "fatol": 1e-12})
+    b0, b1, b2, tau = res.x
+    return {"beta0": float(b0), "beta1": float(b1), "beta2": float(b2), "tau": float(tau),
+            "rmse": float(math.sqrt(res.fun / len(m)))}
+
+
+def credit_spread_pd(spread: float, recovery_rate: float = 0.4) -> float:
+    """Approximate annual default probability from a credit spread."""
+    ensure_in_range(recovery_rate, 0.0, 0.999, "recovery_rate")
+    return spread / (1 - recovery_rate)
+
+
+def expected_loss(pd_: float, lgd: float, ead: float) -> float:
+    """Expected credit loss = PD x LGD x EAD."""
+    ensure_in_range(pd_, 0.0, 1.0, "pd")
+    ensure_in_range(lgd, 0.0, 1.0, "lgd")
+    return pd_ * lgd * ead
+
+
+@dataclass
+class BondAnalytics(ResultBase):
+    price: float
+    ytm: float
+    current_yield: float
+    macaulay_duration: float
+    modified_duration: float
+    convexity: float
+    dv01: float
+
+
+def analyze_bond(face: float, coupon_rate: float, years: float, *, price: Optional[float] = None,
+                 ytm: Optional[float] = None, frequency: int = 2) -> BondAnalytics:
+    """Full analytics for a bullet bond given either its price or its yield."""
+    require((price is None) != (ytm is None), "provide exactly one of price or ytm")
+    if ytm is None:
+        ytm = bond_ytm(price, face, coupon_rate, years, frequency)  # type: ignore[arg-type]
+    if price is None:
+        price = bond_price(face, coupon_rate, ytm, years, frequency)
+    return BondAnalytics(
+        price=price,
+        ytm=ytm,
+        current_yield=current_yield(face * coupon_rate, price),
+        macaulay_duration=macaulay_duration(face, coupon_rate, ytm, years, frequency),
+        modified_duration=modified_duration(face, coupon_rate, ytm, years, frequency),
+        convexity=bond_convexity(face, coupon_rate, ytm, years, frequency),
+        dv01=dv01(face, coupon_rate, ytm, years, frequency),
+    )
