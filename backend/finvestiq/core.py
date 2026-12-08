@@ -17696,12 +17696,12 @@ def scenario_portfolio_outcomes(weights: Mapping[str, float], asset_returns: Map
            "p95_terminal_wealth": float(np.quantile(terminal, 0.95)), "probability_of_loss": float((terminal < 1).mean()),
            "median_max_drawdown": float(np.median((wealth / np.maximum.accumulate(wealth, axis=1) - 1).min(axis=1)))}
     if inflation is not None:
-        dt_infl = inflation[:, :-1] / port.shape[1] * (inflation.shape[1] - 1) / (inflation.shape[1] - 1)
-        price_level = np.cumprod(1 + inflation[:, :-1] / 12, axis=1)[:, -1]
+        # Inflation is an annualised rate sampled each step; convert with the step count per year.
+        steps_per_year = port.shape[1] / max(1, (inflation.shape[1] - 1)) * 12
+        price_level = np.cumprod(1 + inflation[:, :-1] / steps_per_year, axis=1)[:, -1]
         real = terminal / price_level
         out["median_real_terminal_wealth"] = float(np.median(real))
         out["probability_real_loss"] = float((real < 1).mean())
-        del dt_infl
     return out
 
 
@@ -17788,3 +17788,260 @@ def volatility_cone_option_signal(implied_vol: float, realized_vols: ArrayLike) 
     return {"implied_vol": implied_vol, "realized_median": float(np.median(rv)), "implied_percentile": pct,
             "signal": "options rich (consider selling premium)" if pct > 80 else
             "options cheap (consider buying premium)" if pct < 20 else "fairly priced"}
+
+
+# =============================================================================
+# SECTION 98. ACTUARIAL AND ANNUITY MATHEMATICS
+# =============================================================================
+
+
+def gompertz_makeham_qx(age: int, a: float = 0.0002, b: float = 0.00003, c: float = 1.1) -> float:
+    """One-year death probability from a Gompertz-Makeham force of mortality."""
+    mu_integral = a + b * c**age * (c - 1) / math.log(c)
+    return float(1 - math.exp(-mu_integral))
+
+
+def life_table(start_age: int = 0, max_age: int = 120, qx_func: Optional[Callable[[int], float]] = None,
+               radix: float = 100_000.0) -> pd.DataFrame:
+    """Period life table with lx, dx, qx, px, Lx, Tx and ex columns."""
+    qf = qx_func or gompertz_makeham_qx
+    ages = list(range(start_age, max_age + 1))
+    lx, rows = radix, []
+    for age in ages:
+        q = 1.0 if age == max_age else clamp(qf(age), 0.0, 1.0)
+        d = lx * q
+        rows.append({"age": age, "lx": lx, "qx": q, "px": 1 - q, "dx": d, "Lx": lx - d / 2})
+        lx -= d
+    table = pd.DataFrame(rows).set_index("age")
+    table["Tx"] = table["Lx"][::-1].cumsum()[::-1]
+    table["ex"] = table["Tx"] / table["lx"]
+    return table
+
+
+def survival_curve(table: pd.DataFrame, age: int, years: int) -> np.ndarray:
+    """Probabilities of surviving 0..years from ``age``."""
+    require(age in table.index, f"age {age} not in life table")
+    l0 = table.loc[age, "lx"]
+    return np.array([table["lx"].get(age + t, 0.0) / l0 for t in range(years + 1)])
+
+
+def life_annuity_value(table: pd.DataFrame, age: int, rate: float, payment: float = 1.0, *, due: bool = False,
+                       deferral: int = 0, term: Optional[int] = None) -> float:
+    """Actuarial present value of a (deferred, temporary) life annuity."""
+    max_years = int(table.index.max() - age)
+    n = min(term, max_years) if term else max_years
+    surv = survival_curve(table, age, deferral + n + 1)
+    start = deferral if due else deferral + 1
+    times = np.arange(start, start + n)
+    return float(payment * np.sum(surv[times] / (1 + rate) ** times))
+
+
+def whole_life_insurance_value(table: pd.DataFrame, age: int, rate: float, benefit: float = 1.0) -> float:
+    """APV of a whole life policy paying at the end of the year of death."""
+    max_years = int(table.index.max() - age)
+    surv = survival_curve(table, age, max_years + 1)
+    deaths = surv[:-1] - surv[1:]
+    v = (1 + rate) ** -np.arange(1, len(deaths) + 1)
+    return float(benefit * np.sum(deaths * v))
+
+
+def term_insurance_value(table: pd.DataFrame, age: int, rate: float, years: int, benefit: float = 1.0) -> float:
+    surv = survival_curve(table, age, years)
+    deaths = surv[:-1] - surv[1:]
+    return float(benefit * np.sum(deaths * (1 + rate) ** -np.arange(1, years + 1)))
+
+
+def level_premium(table: pd.DataFrame, age: int, rate: float, benefit: float, years: Optional[int] = None) -> dict[str, float]:
+    """Net level annual premium via the equivalence principle."""
+    if years is None:
+        apv_benefit = whole_life_insurance_value(table, age, rate, benefit)
+        annuity = life_annuity_value(table, age, rate, 1.0, due=True)
+    else:
+        apv_benefit = term_insurance_value(table, age, rate, years, benefit)
+        annuity = life_annuity_value(table, age, rate, 1.0, due=True, term=years)
+    return {"apv_benefit": apv_benefit, "annuity_due_factor": annuity, "net_premium": apv_benefit / annuity}
+
+
+def pension_annuity_income(balance: float, table: pd.DataFrame, age: int, rate: float, *,
+                           indexation: float = 0.0, loading: float = 0.03) -> dict[str, float]:
+    """Annual lifetime income a lump sum buys (with insurer expense loading)."""
+    eff_rate = (1 + rate) / (1 + indexation) - 1
+    factor = life_annuity_value(table, age, eff_rate, 1.0, due=True)
+    income = balance / (factor * (1 + loading))
+    return {"annuity_factor": factor, "annual_income": income, "payout_rate": income / balance,
+            "life_expectancy": float(table.loc[age, "ex"])}
+
+
+# =============================================================================
+# SECTION 99. WHAT-IF ANALYSIS AND PRE-TRADE COMPLIANCE
+# =============================================================================
+
+
+@dataclass
+class ProposedTrade(ResultBase):
+    symbol: str
+    quantity: float
+    price: float
+    asset_class: str = "equity"
+    sector: str = "unclassified"
+    country: str = "US"
+    currency: str = "USD"
+
+
+@dataclass
+class ComplianceRule(ResultBase):
+    name: str
+    kind: str  # max_position, max_sector, restricted, min_cash, max_holdings, max_asset_class
+    limit: float = 0.0
+    target: Optional[str] = None
+    symbols: list[str] = field(default_factory=list)
+    hard: bool = True
+
+
+DEFAULT_COMPLIANCE_RULES: list[ComplianceRule] = [
+    ComplianceRule("Single issuer limit", "max_position", 0.10),
+    ComplianceRule("Sector concentration", "max_sector", 0.35),
+    ComplianceRule("Minimum cash buffer", "min_cash", 0.01, hard=False),
+    ComplianceRule("Crypto allocation cap", "max_asset_class", 0.05, target="crypto"),
+]
+
+
+def apply_trades(portfolio: Portfolio, trades: Sequence[ProposedTrade]) -> Portfolio:
+    """Return a copy of the portfolio after executing the proposed trades at their prices."""
+    clone = Portfolio(portfolio.name, [dataclasses.replace(h) for h in portfolio.holdings], portfolio.cash,
+                      portfolio.base_currency)
+    for t in trades:
+        try:
+            h = clone.get(t.symbol)
+            h.quantity += t.quantity
+            h.price = t.price
+        except NotFoundError:
+            require(t.quantity > 0 or True, "short sale of a new position")
+            clone.holdings.append(Holding(t.symbol, t.quantity, t.price, t.asset_class, t.sector, t.country, t.currency,
+                                          cost_basis=t.price))
+        clone.cash -= t.quantity * t.price
+    clone.holdings = [h for h in clone.holdings if abs(h.quantity) > 1e-12]
+    return clone
+
+
+def check_compliance(portfolio: Portfolio, rules: Sequence[ComplianceRule] = tuple(DEFAULT_COMPLIANCE_RULES)) -> list[dict[str, Any]]:
+    """Evaluate compliance rules; returns violations with severity."""
+    nav = portfolio.total_value
+    require(nav > 0, "portfolio NAV must be positive")
+    violations = []
+    weights = {h.symbol: h.market_value / nav for h in portfolio.holdings}
+    for rule in rules:
+        if rule.kind == "max_position":
+            for sym, w in weights.items():
+                if abs(w) > rule.limit:
+                    violations.append({"rule": rule.name, "subject": sym, "value": w, "limit": rule.limit, "hard": rule.hard})
+        elif rule.kind == "max_sector":
+            for sec, w in portfolio.group_weights("sector").items():
+                w_nav = w * portfolio.invested_value / nav
+                if abs(w_nav) > rule.limit:
+                    violations.append({"rule": rule.name, "subject": sec, "value": w_nav, "limit": rule.limit, "hard": rule.hard})
+        elif rule.kind == "max_asset_class":
+            w = sum(v for h, v in zip(portfolio.holdings, weights.values()) if h.asset_class == rule.target)
+            if w > rule.limit:
+                violations.append({"rule": rule.name, "subject": rule.target, "value": w, "limit": rule.limit, "hard": rule.hard})
+        elif rule.kind == "restricted":
+            for sym in rule.symbols:
+                if sym.upper() in weights:
+                    violations.append({"rule": rule.name, "subject": sym.upper(), "value": weights[sym.upper()],
+                                       "limit": 0.0, "hard": rule.hard})
+        elif rule.kind == "min_cash":
+            if portfolio.cash / nav < rule.limit:
+                violations.append({"rule": rule.name, "subject": "cash", "value": portfolio.cash / nav,
+                                   "limit": rule.limit, "hard": rule.hard})
+        elif rule.kind == "max_holdings":
+            if len(portfolio.holdings) > rule.limit:
+                violations.append({"rule": rule.name, "subject": "holdings", "value": len(portfolio.holdings),
+                                   "limit": rule.limit, "hard": rule.hard})
+        else:
+            raise ValidationError(f"unknown compliance rule kind '{rule.kind}'")
+    return violations
+
+
+def what_if_analysis(portfolio: Portfolio, trades: Sequence[ProposedTrade], asset_returns: pd.DataFrame, *,
+                     rules: Sequence[ComplianceRule] = tuple(DEFAULT_COMPLIANCE_RULES)) -> dict[str, Any]:
+    """Compare risk and compliance before and after proposed trades."""
+    after = apply_trades(portfolio, trades)
+
+    def stats(p: Portfolio) -> dict[str, float]:
+        syms = [s for s in p.symbols if s in asset_returns.columns]
+        require(bool(syms), "no return history for the portfolio holdings")
+        rets = asset_returns[syms].dropna()
+        w = np.array([p.get(s).market_value for s in syms]) / p.total_value
+        port = rets.to_numpy() @ w
+        cov = np.atleast_2d(np.cov(rets.to_numpy(), rowvar=False)) * TRADING_DAYS_PER_YEAR
+        return {"volatility": portfolio_volatility(w, cov), "var_99": historical_var(port, 0.99).var,
+                "hhi": herfindahl_index(w) if np.any(w) else 0.0, "cash_share": p.cash / p.total_value}
+
+    before_stats, after_stats = stats(portfolio), stats(after)
+    viol_after = check_compliance(after, rules)
+    return {"before": before_stats, "after": after_stats,
+            "change": {k: after_stats[k] - before_stats[k] for k in before_stats},
+            "violations_before": check_compliance(portfolio, rules), "violations_after": viol_after,
+            "approved": not any(v["hard"] for v in viol_after), "trade_value": sum(abs(t.quantity * t.price) for t in trades)}
+
+
+# =============================================================================
+# SECTION 100. DASHBOARD AGGREGATION SERVICES
+# =============================================================================
+
+
+def market_overview(provider: Optional[MarketDataProvider] = None,
+                    symbols: Sequence[str] = ("SPY", "QQQ", "TLT", "GLD", "USO", "BTC-USD", "EURUSD")) -> dict[str, Any]:
+    """Cross-asset snapshot used by the home dashboard."""
+    prov = provider or get_market_data_provider()
+    tiles, closes = [], {}
+    for s in symbols:
+        try:
+            h = prov.get_history(s)
+        except (NotFoundError, ValidationError):
+            continue
+        c = h["close"].to_numpy(float)
+        closes[s] = c
+        tiles.append({"symbol": s, "price": float(c[-1]), "change_1d": float(c[-1] / c[-2] - 1),
+                      "change_1m": _period_change(c, 21), "change_ytd": _period_change(c, min(252, len(c) - 1)),
+                      "volatility_30d": float(log_returns(c)[-21:].std(ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR)),
+                      "sparkline": c[-60:].round(4).tolist()})
+    vol_dash = cross_asset_volatility_dashboard({k: v for k, v in closes.items() if len(v) >= 60})
+    stress = float(np.mean([r["ratio"] for r in vol_dash])) if vol_dash else float("nan")
+    return {"tiles": tiles, "volatility": vol_dash, "average_vol_ratio": stress,
+            "risk_mood": "risk-off" if stress > 1.25 else "risk-on" if stress < 0.85 else "neutral"}
+
+
+def portfolio_dashboard(portfolio: Portfolio, provider: Optional[MarketDataProvider] = None,
+                        benchmark: str = "SPY") -> dict[str, Any]:
+    """Everything the portfolio dashboard renders: value, allocation, performance, risk."""
+    prov = provider or get_market_data_provider()
+    closes = prov.get_closes(portfolio.symbols + ([benchmark] if benchmark not in portfolio.symbols else []))
+    latest = closes.iloc[-1]
+    portfolio.update_prices({s: float(latest[s]) for s in portfolio.symbols if s in latest})
+    rets = closes.pct_change().dropna()
+    w = portfolio.weight_vector(portfolio.symbols) * portfolio.invested_value / portfolio.total_value
+    port_ret = rets[portfolio.symbols].to_numpy() @ w
+    bench = rets[benchmark].to_numpy()
+    perf = performance_report(port_ret, benchmark_returns=bench)
+    equity_curve = (np.cumprod(1 + port_ret) * portfolio.total_value / np.prod(1 + port_ret)).tolist()
+    risk = build_risk_report(portfolio, rets[portfolio.symbols])
+    return {
+        "summary": portfolio.summary(),
+        "allocation": {"by_symbol": portfolio.weights(include_cash=True), "by_sector": portfolio.group_weights("sector"),
+                       "by_asset_class": portfolio.group_weights("asset_class")},
+        "performance": perf,
+        "equity_curve": {"dates": [str(d.date()) for d in rets.index], "values": equity_curve},
+        "benchmark_curve": (np.cumprod(1 + bench) * 100).tolist(),
+        "risk": risk_dashboard_payload(risk),
+    }
+
+
+def admin_dashboard(audit: AuditTrail, users: Sequence[Mapping[str, Any]], jobs: JobRegistry) -> dict[str, Any]:
+    """Platform administration overview."""
+    by_role = Counter(u.get("role", "viewer") for u in users)
+    active = sum(1 for u in users if u.get("is_active", True))
+    job_list = jobs.list()
+    return {"users": {"total": len(users), "active": active, "by_role": dict(by_role)},
+            "audit": audit.summary(), "audit_chain": audit.verify(),
+            "jobs": {"total": len(job_list), "by_status": dict(Counter(j["status"] for j in job_list))}}
