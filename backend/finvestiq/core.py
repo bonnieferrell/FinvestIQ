@@ -17417,3 +17417,374 @@ def total_return_index_level(price_returns: ArrayLike, dividend_yields: ArrayLik
     d = as_array(dividend_yields, "dividend_yields")
     ensure_same_length(r, d, names=["price_returns", "dividend_yields"])
     return base * np.concatenate([[1.0], np.cumprod(1 + r + d * (1 - withholding_tax))])
+
+
+# =============================================================================
+# SECTION 94. SCREENING ENGINE
+# =============================================================================
+
+
+@dataclass
+class ScreenCriterion(ResultBase):
+    field: str
+    operator: str  # one of > >= < <= == != between in top_pct bottom_pct
+    value: Any
+    weight: float = 1.0
+
+
+_SCREEN_OPS = {">", ">=", "<", "<=", "==", "!=", "between", "in", "top_pct", "bottom_pct"}
+
+
+def _criterion_mask(frame: pd.DataFrame, c: ScreenCriterion) -> pd.Series:
+    require(c.operator in _SCREEN_OPS, f"unknown screen operator '{c.operator}'", allowed=sorted(_SCREEN_OPS))
+    require(c.field in frame.columns, f"unknown screen field '{c.field}'", available=sorted(frame.columns))
+    col = frame[c.field]
+    if c.operator == "between":
+        lo, hi = c.value
+        return col.between(lo, hi)
+    if c.operator == "in":
+        return col.isin(list(c.value))
+    if c.operator in {"top_pct", "bottom_pct"}:
+        pct = col.rank(pct=True)
+        return pct >= 1 - c.value if c.operator == "top_pct" else pct <= c.value
+    ops = {">": col.gt, ">=": col.ge, "<": col.lt, "<=": col.le, "==": col.eq, "!=": col.ne}
+    return ops[c.operator](c.value)
+
+
+def run_screen(universe: pd.DataFrame, criteria: Sequence[ScreenCriterion], *, rank_by: Optional[Sequence[tuple[str, bool]]] = None,
+               limit: int = 50) -> pd.DataFrame:
+    """Filter a universe (rows = securities) by criteria and rank survivors by a composite score.
+
+    ``rank_by`` holds (field, higher_is_better) pairs combined with equal weights
+    using percentile ranks.
+    """
+    require(isinstance(universe, pd.DataFrame) and not universe.empty, "universe must be a non-empty DataFrame")
+    mask = pd.Series(True, index=universe.index)
+    for crit in criteria:
+        mask &= _criterion_mask(universe, crit).fillna(False)
+    result = universe[mask].copy()
+    if rank_by and not result.empty:
+        score = pd.Series(0.0, index=result.index)
+        for field_name, hib in rank_by:
+            require(field_name in result.columns, f"unknown ranking field '{field_name}'")
+            r = result[field_name].rank(pct=True)
+            score += r if hib else 1 - r
+        result["score"] = score / len(rank_by) * 100
+        result = result.sort_values("score", ascending=False)
+    return result.head(limit)
+
+
+PRESET_SCREENS: dict[str, dict[str, Any]] = {
+    "quality_value": {"criteria": [ScreenCriterion("roe", ">", 0.15), ScreenCriterion("debt_to_equity", "<", 1.0),
+                                   ScreenCriterion("pe_ratio", "between", (0, 20))],
+                      "rank_by": [("roe", True), ("pe_ratio", False), ("fcf_yield", True)]},
+    "momentum": {"criteria": [ScreenCriterion("change_3m", ">", 0.0), ScreenCriterion("rsi_14", "<", 75)],
+                 "rank_by": [("change_3m", True), ("change_1m", True)]},
+    "dividend": {"criteria": [ScreenCriterion("dividend_yield", ">", 0.025), ScreenCriterion("payout_ratio", "<", 0.75)],
+                 "rank_by": [("dividend_yield", True), ("payout_ratio", False)]},
+    "low_volatility": {"criteria": [ScreenCriterion("volatility_1y", "bottom_pct", 0.3)],
+                       "rank_by": [("volatility_1y", False), ("sharpe_1y", True)]},
+    "oversold": {"criteria": [ScreenCriterion("rsi_14", "<", 30)], "rank_by": [("rsi_14", False)]},
+}
+
+
+def market_screen_universe(symbols: Sequence[str], provider: Optional[MarketDataProvider] = None) -> pd.DataFrame:
+    """Build a technical screening universe from market data."""
+    prov = provider or get_market_data_provider()
+    rows = []
+    for s in symbols:
+        try:
+            hist = prov.get_history(s)
+            snap = analyze_equity(s, hist)
+            r = simple_returns(hist["close"].to_numpy(float))[-252:]
+            rows.append({"symbol": s.upper(), "price": snap.last_price, "change_1m": snap.change_1m,
+                         "change_3m": snap.change_3m, "rsi_14": snap.rsi_14, "volatility_1y": snap.volatility_1y,
+                         "distance_from_high": snap.distance_from_high, "sharpe_1y": sharpe_ratio(r),
+                         "trend": snap.trend})
+        except (NotFoundError, InsufficientDataError, ValidationError):
+            continue
+    return pd.DataFrame(rows).set_index("symbol") if rows else pd.DataFrame()
+
+
+def run_preset_screen(name: str, universe: pd.DataFrame, limit: int = 25) -> pd.DataFrame:
+    require(name in PRESET_SCREENS, f"unknown preset '{name}'", available=sorted(PRESET_SCREENS))
+    preset = PRESET_SCREENS[name]
+    usable = [c for c in preset["criteria"] if c.field in universe.columns]
+    ranks = [(f, h) for f, h in preset["rank_by"] if f in universe.columns]
+    return run_screen(universe, usable, rank_by=ranks or None, limit=limit)
+
+
+# =============================================================================
+# SECTION 95. TAX-LOSS HARVESTING
+# =============================================================================
+
+
+@dataclass
+class TaxLot(ResultBase):
+    symbol: str
+    quantity: float
+    cost_per_share: float
+    acquired: str
+
+    def holding_days(self, as_of: Union[str, _dt.date]) -> int:
+        return (parse_date(as_of) - parse_date(self.acquired)).days
+
+
+def harvest_candidates(lots: Sequence[TaxLot], prices: Mapping[str, float], as_of: str, *,
+                       min_loss: float = 100.0, min_loss_pct: float = 0.05, short_term_rate: float = 0.37,
+                       long_term_rate: float = 0.20, recent_purchases: Optional[Mapping[str, str]] = None,
+                       wash_sale_days: int = 30) -> list[dict[str, Any]]:
+    """Lots with unrealised losses worth harvesting, flagging wash-sale conflicts."""
+    out = []
+    for lot in lots:
+        price = prices.get(lot.symbol)
+        if price is None:
+            continue
+        loss = (price - lot.cost_per_share) * lot.quantity
+        loss_pct = price / lot.cost_per_share - 1
+        if loss >= -min_loss or loss_pct > -min_loss_pct:
+            continue
+        days = lot.holding_days(as_of)
+        term = "long" if days > 365 else "short"
+        rate = long_term_rate if term == "long" else short_term_rate
+        wash = False
+        if recent_purchases and lot.symbol in recent_purchases:
+            wash = abs((parse_date(as_of) - parse_date(recent_purchases[lot.symbol])).days) <= wash_sale_days
+        out.append({"symbol": lot.symbol, "acquired": lot.acquired, "quantity": lot.quantity, "loss": loss,
+                    "loss_pct": loss_pct, "term": term, "tax_benefit": -loss * rate, "wash_sale_risk": wash})
+    return sorted(out, key=lambda r: -r["tax_benefit"])
+
+
+REPLACEMENT_SECURITIES: dict[str, list[str]] = {
+    "SPY": ["IVV", "VOO", "SPLG"], "QQQ": ["QQQM", "VGT"], "IWM": ["VTWO", "SCHA"], "TLT": ["VGLT", "SPTL"],
+    "GLD": ["IAU", "GLDM"], "AAPL": ["XLK"], "MSFT": ["XLK"], "NVDA": ["SMH", "SOXX"], "JPM": ["XLF"], "XOM": ["XLE"],
+}
+
+
+def harvest_plan(lots: Sequence[TaxLot], prices: Mapping[str, float], as_of: str, *, realized_gains_ytd: float = 0.0,
+                 max_harvest: Optional[float] = None, **kwargs: Any) -> dict[str, Any]:
+    """Choose lots to sell to offset gains (and up to 3,000 of ordinary income) avoiding wash sales."""
+    cands = [c for c in harvest_candidates(lots, prices, as_of, **kwargs) if not c["wash_sale_risk"]]
+    target = (max_harvest if max_harvest is not None else realized_gains_ytd + 3_000.0)
+    chosen, harvested = [], 0.0
+    for c in cands:
+        if harvested >= target:
+            break
+        chosen.append({**c, "replacement": REPLACEMENT_SECURITIES.get(c["symbol"], [])[:2]})
+        harvested += -c["loss"]
+    return {"lots_to_sell": chosen, "losses_harvested": harvested,
+            "estimated_tax_saving": sum(c["tax_benefit"] for c in chosen),
+            "offset_gains": min(harvested, realized_gains_ytd),
+            "ordinary_income_offset": min(max(harvested - realized_gains_ytd, 0.0), 3_000.0),
+            "carryforward": max(harvested - realized_gains_ytd - 3_000.0, 0.0)}
+
+
+def capital_gains_summary(realized: Sequence[Mapping[str, Any]], short_term_rate: float = 0.37,
+                          long_term_rate: float = 0.20) -> dict[str, float]:
+    """Net short- and long-term gains with offsetting rules and estimated tax."""
+    st = sum(r["gain"] for r in realized if r.get("term") == "short")
+    lt = sum(r["gain"] for r in realized if r.get("term") == "long")
+    if st < 0 < lt:
+        lt, st = lt + st, 0.0
+        if lt < 0:
+            st, lt = lt, 0.0
+    elif lt < 0 < st:
+        st, lt = st + lt, 0.0
+        if st < 0:
+            lt, st = st, 0.0
+    tax = max(st, 0) * short_term_rate + max(lt, 0) * long_term_rate
+    net = st + lt
+    return {"net_short_term": st, "net_long_term": lt, "net_gain": net, "estimated_tax": tax,
+            "deductible_loss": min(-net, 3_000.0) if net < 0 else 0.0}
+
+
+# =============================================================================
+# SECTION 96. ECONOMIC SCENARIO GENERATOR
+# =============================================================================
+
+
+@dataclass
+class ESGParameters(ResultBase):
+    """Parameters of a joint rates / inflation / equity / credit scenario generator."""
+
+    r0: float = 0.04
+    rate_mean_reversion: float = 0.15
+    rate_long_run: float = 0.035
+    rate_volatility: float = 0.01
+    inflation0: float = 0.03
+    inflation_mean_reversion: float = 0.3
+    inflation_long_run: float = 0.025
+    inflation_volatility: float = 0.008
+    equity_risk_premium: float = 0.05
+    equity_volatility: float = 0.17
+    credit_spread0: float = 0.015
+    credit_spread_volatility: float = 0.25
+    corr_rate_inflation: float = 0.5
+    corr_equity_rate: float = -0.2
+    corr_equity_spread: float = -0.6
+
+
+def economic_scenarios(params: Optional[ESGParameters] = None, years: int = 10, steps_per_year: int = 12,
+                       scenarios: int = 1_000, seed: Optional[int] = None) -> dict[str, np.ndarray]:
+    """Simulate correlated short rates (Vasicek), inflation (OU), equity (GBM) and credit spreads (lognormal)."""
+    p = params or ESGParameters()
+    rng = np.random.default_rng(seed)
+    n = years * steps_per_year
+    dt = 1 / steps_per_year
+    corr = np.array([[1.0, p.corr_rate_inflation, p.corr_equity_rate, 0.0],
+                     [p.corr_rate_inflation, 1.0, 0.0, 0.0],
+                     [p.corr_equity_rate, 0.0, 1.0, p.corr_equity_spread],
+                     [0.0, 0.0, p.corr_equity_spread, 1.0]])
+    chol = np.linalg.cholesky(nearest_psd(corr))
+    rates = np.empty((scenarios, n + 1))
+    infl = np.empty((scenarios, n + 1))
+    equity = np.empty((scenarios, n + 1))
+    spread = np.empty((scenarios, n + 1))
+    rates[:, 0], infl[:, 0], equity[:, 0], spread[:, 0] = p.r0, p.inflation0, 100.0, p.credit_spread0
+    for t in range(n):
+        z = rng.standard_normal((scenarios, 4)) @ chol.T
+        r = rates[:, t]
+        rates[:, t + 1] = r + p.rate_mean_reversion * (p.rate_long_run - r) * dt + p.rate_volatility * math.sqrt(dt) * z[:, 0]
+        i = infl[:, t]
+        infl[:, t + 1] = i + p.inflation_mean_reversion * (p.inflation_long_run - i) * dt + p.inflation_volatility * math.sqrt(dt) * z[:, 1]
+        mu = r + p.equity_risk_premium
+        equity[:, t + 1] = equity[:, t] * np.exp((mu - 0.5 * p.equity_volatility**2) * dt + p.equity_volatility * math.sqrt(dt) * z[:, 2])
+        spread[:, t + 1] = spread[:, t] * np.exp(-0.5 * p.credit_spread_volatility**2 * dt + p.credit_spread_volatility * math.sqrt(dt) * z[:, 3])
+    return {"short_rate": rates, "inflation": infl, "equity_index": equity, "credit_spread": spread,
+            "times": np.arange(n + 1) * dt}
+
+
+def summarize_scenarios(sims: Mapping[str, np.ndarray], percentiles: Sequence[int] = (5, 25, 50, 75, 95)) -> dict[str, Any]:
+    """Percentile fan charts and terminal statistics for each simulated variable."""
+    out: dict[str, Any] = {}
+    for key, arr in sims.items():
+        if key == "times":
+            continue
+        out[key] = {"fan": {f"p{q}": np.percentile(arr, q, axis=0)[:: max(1, arr.shape[1] // 40)].tolist() for q in percentiles},
+                    "terminal_mean": float(arr[:, -1].mean()), "terminal_std": float(arr[:, -1].std(ddof=1))}
+    eq = sims["equity_index"]
+    years = float(sims["times"][-1])
+    out["equity_annualized_return_median"] = float(np.median((eq[:, -1] / eq[:, 0]) ** (1 / years) - 1))
+    out["probability_negative_rates"] = float((sims["short_rate"][:, -1] < 0).mean())
+    return out
+
+
+def asset_returns_from_scenarios(sims: Mapping[str, np.ndarray], bond_duration: float = 7.0,
+                                 credit_duration: float = 5.0) -> dict[str, np.ndarray]:
+    """Per-period returns of equities, government bonds, corporate bonds and cash per scenario."""
+    dt = float(sims["times"][1] - sims["times"][0])
+    r = sims["short_rate"]
+    s = sims["credit_spread"]
+    eq = sims["equity_index"][:, 1:] / sims["equity_index"][:, :-1] - 1
+    gov = r[:, :-1] * dt - bond_duration * np.diff(r, axis=1)
+    corp = (r[:, :-1] + s[:, :-1]) * dt - credit_duration * (np.diff(r, axis=1) + np.diff(s, axis=1)) - 0.4 * 0.02 * dt
+    cash = r[:, :-1] * dt
+    return {"equity": eq, "government_bonds": gov, "corporate_bonds": corp, "cash": cash}
+
+
+def scenario_portfolio_outcomes(weights: Mapping[str, float], asset_returns: Mapping[str, np.ndarray],
+                                inflation: Optional[np.ndarray] = None) -> dict[str, Any]:
+    """Distribution of portfolio outcomes (nominal and real) across economic scenarios."""
+    keys = list(weights)
+    require(all(k in asset_returns for k in keys), "weights reference unknown asset classes")
+    w = np.array([weights[k] for k in keys])
+    stacked = np.stack([asset_returns[k] for k in keys], axis=-1)
+    port = stacked @ w
+    wealth = np.cumprod(1 + port, axis=1)
+    terminal = wealth[:, -1]
+    out = {"median_terminal_wealth": float(np.median(terminal)), "p05_terminal_wealth": float(np.quantile(terminal, 0.05)),
+           "p95_terminal_wealth": float(np.quantile(terminal, 0.95)), "probability_of_loss": float((terminal < 1).mean()),
+           "median_max_drawdown": float(np.median((wealth / np.maximum.accumulate(wealth, axis=1) - 1).min(axis=1)))}
+    if inflation is not None:
+        dt_infl = inflation[:, :-1] / port.shape[1] * (inflation.shape[1] - 1) / (inflation.shape[1] - 1)
+        price_level = np.cumprod(1 + inflation[:, :-1] / 12, axis=1)[:, -1]
+        real = terminal / price_level
+        out["median_real_terminal_wealth"] = float(np.median(real))
+        out["probability_real_loss"] = float((real < 1).mean())
+        del dt_infl
+    return out
+
+
+# =============================================================================
+# SECTION 97. OPTION STRATEGY ANALYTICS
+# =============================================================================
+
+
+@dataclass
+class OptionLeg(ResultBase):
+    option_type: str  # call, put or stock
+    strike: float
+    quantity: float
+    expiry_years: float
+    volatility: float = 0.2
+    premium: Optional[float] = None
+
+
+def strategy_legs(name: str, spot: float, expiry: float, vol: float, width: float = 0.05) -> list[OptionLeg]:
+    """Standard strategy templates around the current spot."""
+    k = spot
+    w = spot * width
+    templates: dict[str, list[OptionLeg]] = {
+        "long_call": [OptionLeg("call", k, 1, expiry, vol)],
+        "long_put": [OptionLeg("put", k, 1, expiry, vol)],
+        "covered_call": [OptionLeg("stock", 0, 1, expiry, vol), OptionLeg("call", k + w, -1, expiry, vol)],
+        "protective_put": [OptionLeg("stock", 0, 1, expiry, vol), OptionLeg("put", k - w, 1, expiry, vol)],
+        "bull_call_spread": [OptionLeg("call", k, 1, expiry, vol), OptionLeg("call", k + w, -1, expiry, vol)],
+        "bear_put_spread": [OptionLeg("put", k, 1, expiry, vol), OptionLeg("put", k - w, -1, expiry, vol)],
+        "long_straddle": [OptionLeg("call", k, 1, expiry, vol), OptionLeg("put", k, 1, expiry, vol)],
+        "long_strangle": [OptionLeg("call", k + w, 1, expiry, vol), OptionLeg("put", k - w, 1, expiry, vol)],
+        "iron_condor": [OptionLeg("put", k - 2 * w, 1, expiry, vol), OptionLeg("put", k - w, -1, expiry, vol),
+                        OptionLeg("call", k + w, -1, expiry, vol), OptionLeg("call", k + 2 * w, 1, expiry, vol)],
+        "butterfly": [OptionLeg("call", k - w, 1, expiry, vol), OptionLeg("call", k, -2, expiry, vol),
+                      OptionLeg("call", k + w, 1, expiry, vol)],
+        "collar": [OptionLeg("stock", 0, 1, expiry, vol), OptionLeg("put", k - w, 1, expiry, vol),
+                   OptionLeg("call", k + w, -1, expiry, vol)],
+    }
+    require(name in templates, f"unknown strategy '{name}'", available=sorted(templates))
+    return templates[name]
+
+
+def analyze_option_strategy(legs: Sequence[OptionLeg], spot: float, rate: float = 0.04, *, dividend: float = 0.0,
+                            points: int = 121) -> dict[str, Any]:
+    """Cost, Greeks, payoff profile, breakevens and probability of profit at expiry (lognormal)."""
+    total_cost = 0.0
+    greeks = defaultdict(float)
+    priced = []
+    for leg in legs:
+        if leg.option_type == "stock":
+            premium = spot
+            total_cost += leg.quantity * spot
+            greeks["delta"] += leg.quantity
+            priced.append({**leg.to_dict(), "premium": spot})
+            continue
+        g = black_scholes_greeks(spot, leg.strike, leg.expiry_years, rate, leg.volatility, leg.option_type, dividend)
+        premium = leg.premium if leg.premium is not None else g.price
+        total_cost += leg.quantity * premium
+        for name in ("delta", "gamma", "vega", "theta"):
+            greeks[name] += leg.quantity * getattr(g, name)
+        priced.append({**leg.to_dict(), "premium": premium})
+    grid = np.linspace(spot * 0.5, spot * 1.5, points)
+    legs_for_payoff = [{"type": "stock" if l["option_type"] == "stock" else l["option_type"], "strike": l["strike"],
+                        "quantity": l["quantity"], "premium": l["premium"]} for l in priced]
+    payoff = option_strategy_payoff(legs_for_payoff, grid)
+    expiry = max(l.expiry_years for l in legs)
+    vol = float(np.mean([l.volatility for l in legs]))
+    mu = math.log(spot) + (rate - dividend - 0.5 * vol**2) * expiry
+    sd = vol * math.sqrt(expiry)
+    pnl = np.asarray(payoff["payoff"])
+    density = sstats.norm.pdf(np.log(grid), mu, sd) / grid
+    density /= np.trapezoid(density, grid)
+    pop = float(np.trapezoid(np.where(pnl > 0, density, 0.0), grid))
+    expected = float(np.trapezoid(pnl * density, grid))
+    return {"legs": priced, "net_debit": total_cost, "greeks": dict(greeks), "max_profit": payoff["max_profit"],
+            "max_loss": payoff["max_loss"], "breakevens": payoff["breakevens"], "probability_of_profit": pop,
+            "expected_pnl_lognormal": expected, "payoff_curve": {"spot": grid.tolist(), "pnl": pnl.tolist()}}
+
+
+def volatility_cone_option_signal(implied_vol: float, realized_vols: ArrayLike) -> dict[str, Any]:
+    """Compare implied vol with the history of realised vol (rich / cheap options)."""
+    rv = as_array(realized_vols, "realized_vols", min_length=10)
+    pct = float((rv < implied_vol).mean() * 100)
+    return {"implied_vol": implied_vol, "realized_median": float(np.median(rv)), "implied_percentile": pct,
+            "signal": "options rich (consider selling premium)" if pct > 80 else
+            "options cheap (consider buying premium)" if pct < 20 else "fairly priced"}
