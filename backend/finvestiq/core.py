@@ -12890,3 +12890,594 @@ def price_anomalies(close: ArrayLike, volume: Optional[ArrayLike] = None, window
             row["volume_confirmed"] = bool(rel_vol[i] > 2)
         out.append(row)
     return out
+
+
+# =============================================================================
+# SECTION 65. COMPANY COMPARISON
+# =============================================================================
+
+
+@dataclass
+class CompanyProfile(ResultBase):
+    """Normalised fundamentals used for side-by-side comparisons."""
+
+    ticker: str
+    name: str
+    sector: str
+    metrics: dict[str, float]
+
+    @classmethod
+    def from_financials(cls, company: CompanyFinancials) -> "CompanyProfile":
+        latest = company.latest
+        prev = company.previous
+        ratios = {r.name: r.value for r in compute_ratios(latest, prev)}
+        inc = latest.income
+        metrics = {
+            "revenue": inc.revenue,
+            "net_income": inc.net_income,
+            "ebitda": inc.ebitda,
+            "free_cash_flow": latest.cash_flow.free_cash_flow,
+            "revenue_growth": pct_change(inc.revenue, prev.income.revenue) if prev else float("nan"),
+            "eps_growth": pct_change(inc.eps_diluted, prev.income.eps_diluted) if prev else float("nan"),
+            **{k: v for k, v in ratios.items() if isinstance(v, (int, float))},
+        }
+        return cls(company.ticker, company.name or company.ticker, company.sector, metrics)
+
+
+COMPARISON_DIMENSIONS: dict[str, list[tuple[str, bool]]] = {
+    # dimension -> [(metric, higher_is_better)]
+    "growth": [("revenue_growth", True), ("eps_growth", True)],
+    "profitability": [("gross_margin", True), ("operating_margin", True), ("net_margin", True), ("roe", True),
+                      ("roic", True)],
+    "financial_health": [("current_ratio", True), ("debt_to_equity", False), ("interest_coverage", True),
+                         ("net_debt_to_ebitda", False)],
+    "efficiency": [("asset_turnover", True), ("cash_conversion_cycle", False), ("inventory_turnover", True)],
+    "cash_generation": [("fcf_margin", True), ("ocf_to_net_income", True)],
+    "valuation": [("pe_ratio", False), ("ev_to_ebitda", False), ("pb_ratio", False), ("fcf_yield", True)],
+}
+
+
+def compare_companies(profiles: Sequence[CompanyProfile], *, dimensions: Optional[Sequence[str]] = None,
+                      weights: Optional[Mapping[str, float]] = None) -> dict[str, Any]:
+    """Rank companies on each dimension using percentile scores and build a composite."""
+    require(len(profiles) >= 2, "at least two companies are required for a comparison")
+    dims = list(dimensions) if dimensions else list(COMPARISON_DIMENSIONS)
+    for d in dims:
+        require(d in COMPARISON_DIMENSIONS, f"unknown dimension '{d}'", allowed=sorted(COMPARISON_DIMENSIONS))
+    w = {d: 1.0 for d in dims}
+    if weights:
+        w.update({k: float(v) for k, v in weights.items() if k in w})
+    tickers = [p.ticker for p in profiles]
+    dim_scores: dict[str, dict[str, float]] = {t: {} for t in tickers}
+    metric_table: dict[str, dict[str, float]] = {t: {} for t in tickers}
+    for dim in dims:
+        per_metric: list[np.ndarray] = []
+        for metric, hib in COMPARISON_DIMENSIONS[dim]:
+            vals = np.array([p.metrics.get(metric, float("nan")) for p in profiles], dtype=float)
+            for t, v in zip(tickers, vals):
+                metric_table[t][metric] = float(v)
+            mask = np.isfinite(vals)
+            if mask.sum() < 2:
+                continue
+            if metric in {"pe_ratio", "ev_to_ebitda", "pb_ratio"}:
+                mask &= vals > 0
+                if mask.sum() < 2:
+                    continue
+            ranks = np.full(len(vals), np.nan)
+            pct = rank_percentile(vals[mask])
+            ranks[mask] = pct if hib else 1 - pct
+            per_metric.append(ranks)
+        if per_metric:
+            stacked = np.vstack(per_metric)
+            avg = np.nanmean(np.where(np.isfinite(stacked), stacked, np.nan), axis=0)
+            for t, s in zip(tickers, avg):
+                dim_scores[t][dim] = float(s * 100) if math.isfinite(s) else float("nan")
+    composite = {}
+    for t in tickers:
+        valid = {d: s for d, s in dim_scores[t].items() if math.isfinite(s)}
+        total_w = sum(w[d] for d in valid)
+        composite[t] = sum(s * w[d] for d, s in valid.items()) / total_w if total_w else float("nan")
+    ranking = sorted(tickers, key=lambda t: -composite[t] if math.isfinite(composite[t]) else float("inf"))
+    leaders = {d: max(tickers, key=lambda t: dim_scores[t].get(d, -1) if math.isfinite(dim_scores[t].get(d, float("nan"))) else -1)
+               for d in dims}
+    return {"ranking": ranking, "composite_scores": composite, "dimension_scores": dim_scores,
+            "dimension_leaders": leaders, "metrics": metric_table}
+
+
+def comparison_narrative(result: Mapping[str, Any]) -> list[str]:
+    """Plain-English takeaways from :func:`compare_companies`."""
+    lines = []
+    ranking = result["ranking"]
+    scores = result["composite_scores"]
+    lines.append(f"{ranking[0]} ranks first overall with a composite score of {scores[ranking[0]]:.0f}/100, "
+                 f"ahead of {', '.join(ranking[1:3])}.")
+    for dim, leader in result["dimension_leaders"].items():
+        score = result["dimension_scores"][leader].get(dim)
+        if score is not None and math.isfinite(score):
+            lines.append(f"{leader} leads on {dim.replace('_', ' ')} ({score:.0f}/100).")
+    weakest = ranking[-1]
+    weak_dims = sorted(((d, s) for d, s in result["dimension_scores"][weakest].items() if math.isfinite(s)),
+                       key=lambda kv: kv[1])[:2]
+    if weak_dims:
+        lines.append(f"{weakest} trails the group, mainly on " + " and ".join(d.replace("_", " ") for d, _ in weak_dims) + ".")
+    return lines
+
+
+def peer_benchmark_table(target: CompanyProfile, peers: Sequence[CompanyProfile],
+                         metrics: Optional[Sequence[str]] = None) -> list[dict[str, Any]]:
+    """Target metric vs peer median, quartiles and percentile rank."""
+    names = list(metrics) if metrics else sorted({m for dim in COMPARISON_DIMENSIONS.values() for m, _ in dim})
+    hib_map = {m: h for dim in COMPARISON_DIMENSIONS.values() for m, h in dim}
+    rows = []
+    for m in names:
+        vals = np.array([p.metrics.get(m, float("nan")) for p in peers], dtype=float)
+        vals = vals[np.isfinite(vals)]
+        tv = target.metrics.get(m, float("nan"))
+        if len(vals) == 0 or not math.isfinite(tv):
+            continue
+        rows.append({"metric": m, "target": tv, "peer_median": float(np.median(vals)),
+                     "peer_q1": float(np.quantile(vals, 0.25)), "peer_q3": float(np.quantile(vals, 0.75)),
+                     "percentile": peer_percentile(tv, vals, hib_map.get(m, True))})
+    return rows
+
+
+def similarity_matrix(profiles: Sequence[CompanyProfile], metrics: Sequence[str]) -> dict[str, Any]:
+    """Cosine similarity of standardised metric vectors (find closest comparables)."""
+    mat = np.array([[p.metrics.get(m, np.nan) for m in metrics] for p in profiles], dtype=float)
+    col_mean = np.nanmean(mat, axis=0)
+    col_std = np.nanstd(mat, axis=0)
+    col_std[col_std == 0] = 1.0
+    z = np.nan_to_num((mat - col_mean) / col_std)
+    norms = np.linalg.norm(z, axis=1, keepdims=True)
+    unit = np.divide(z, norms, out=np.zeros_like(z), where=norms > 0)
+    sim = unit @ unit.T
+    tickers = [p.ticker for p in profiles]
+    closest = {}
+    for i, t in enumerate(tickers):
+        order = [j for j in np.argsort(sim[i])[::-1] if j != i]
+        closest[t] = [tickers[j] for j in order[:3]]
+    return {"tickers": tickers, "matrix": sim.tolist(), "closest": closest}
+
+
+# =============================================================================
+# SECTION 66. NATURAL LANGUAGE FINANCIAL QUERIES
+# =============================================================================
+
+
+class QueryIntent(str, enum.Enum):
+    PRICE = "price"
+    PERFORMANCE = "performance"
+    VOLATILITY = "volatility"
+    RISK = "risk"
+    TECHNICAL = "technical"
+    COMPARE = "compare"
+    CORRELATION = "correlation"
+    OPTIMIZE = "optimize"
+    VALUATION = "valuation"
+    FORECAST = "forecast"
+    DEFINITION = "definition"
+    CALCULATION = "calculation"
+    BACKTEST = "backtest"
+    UNKNOWN = "unknown"
+
+
+@dataclass
+class ParsedQuery(ResultBase):
+    text: str
+    intent: QueryIntent
+    symbols: list[str]
+    period_days: Optional[int]
+    metric: Optional[str]
+    parameters: dict[str, Any]
+    confidence: float
+
+
+_INTENT_KEYWORDS: list[tuple[QueryIntent, tuple[str, ...]]] = [
+    (QueryIntent.OPTIMIZE, ("optimize", "optimise", "optimal portfolio", "efficient frontier", "max sharpe",
+                            "maximum sharpe", "minimum variance", "risk parity", "allocate")),
+    (QueryIntent.BACKTEST, ("backtest", "back-test", "strategy", "crossover strategy", "momentum strategy")),
+    (QueryIntent.FORECAST, ("forecast", "predict", "projection", "next month", "next week", "arima", "garch")),
+    (QueryIntent.CORRELATION, ("correlation", "correlated", "covariance")),
+    (QueryIntent.COMPARE, ("compare", " vs ", " versus ", "better than", "outperform")),
+    (QueryIntent.RISK, ("var", "value at risk", "expected shortfall", "cvar", "drawdown", "risk", "stress")),
+    (QueryIntent.VOLATILITY, ("volatility", "volatile", "vol ", "standard deviation")),
+    (QueryIntent.TECHNICAL, ("rsi", "macd", "bollinger", "moving average", "sma", "ema", "atr", "stochastic",
+                             "support", "resistance", "trend", "technical")),
+    (QueryIntent.VALUATION, ("valuation", "dcf", "intrinsic value", "fair value", "undervalued", "overvalued",
+                             "discounted cash flow", "dividend discount")),
+    (QueryIntent.CALCULATION, ("calculate", "compute", "npv", "irr", "present value", "future value", "loan",
+                               "payment", "cagr", "black-scholes", "option price")),
+    (QueryIntent.PERFORMANCE, ("return", "performance", "perform", "gain", "how did", "sharpe", "sortino",
+                               "ytd", "year to date")),
+    (QueryIntent.DEFINITION, ("what is", "what are", "define", "explain", "meaning of", "how does")),
+    (QueryIntent.PRICE, ("price", "quote", "trading at", "how much is", "worth", "cost of")),
+]
+
+_PERIOD_PATTERNS: list[tuple[str, int]] = [
+    (r"\b(\d+)\s*(?:trading\s+)?days?\b", 1), (r"\b(\d+)\s*weeks?\b", 5), (r"\b(\d+)\s*months?\b", 21),
+    (r"\b(\d+)\s*(?:years?|yrs?)\b", 252),
+]
+
+_NAMED_PERIODS: dict[str, int] = {"today": 1, "this week": 5, "past week": 5, "last week": 5, "this month": 21,
+                                  "past month": 21, "last month": 21, "quarter": 63, "last quarter": 63,
+                                  "ytd": 252, "year to date": 252, "this year": 252, "past year": 252,
+                                  "last year": 252, "annual": 252, "decade": 2520}
+
+_COMPANY_ALIASES: dict[str, str] = {
+    "apple": "AAPL", "microsoft": "MSFT", "nvidia": "NVDA", "amazon": "AMZN", "google": "GOOGL",
+    "alphabet": "GOOGL", "jpmorgan": "JPM", "jp morgan": "JPM", "exxon": "XOM", "exxonmobil": "XOM",
+    "johnson & johnson": "JNJ", "johnson and johnson": "JNJ", "procter": "PG", "s&p 500": "SPY", "s&p": "SPY",
+    "nasdaq": "QQQ", "treasuries": "TLT", "long bonds": "TLT", "gold": "GLD", "oil": "USO",
+    "bitcoin": "BTC-USD", "btc": "BTC-USD", "ethereum": "ETH-USD", "eth": "ETH-USD", "euro": "EURUSD",
+    "yen": "USDJPY", "pound": "GBPUSD", "sterling": "GBPUSD",
+}
+
+_NON_TICKERS: frozenset[str] = frozenset({"I", "A", "VS", "AND", "OR", "THE", "VAR", "CVAR", "ES", "RSI", "MACD",
+                                          "ATR", "SMA", "EMA", "DCF", "NPV", "IRR", "YTD", "USD", "EPS", "PE",
+                                          "ROE", "ROA", "GDP", "CAGR", "ETF", "WHAT", "HOW", "IS", "OF", "FOR",
+                                          "MY", "ME", "TO", "IN", "ON", "AT", "IT", "BY", "BE", "DO", "IF", "AN"})
+
+
+def extract_symbols(text: str, known: Optional[Iterable[str]] = None) -> list[str]:
+    """Find ticker symbols and company names mentioned in a query."""
+    found: list[str] = []
+    lowered = text.lower()
+    for alias in sorted(_COMPANY_ALIASES, key=len, reverse=True):
+        if re.search(rf"(?<![a-z]){re.escape(alias)}(?![a-z])", lowered):
+            sym = _COMPANY_ALIASES[alias]
+            if sym not in found:
+                found.append(sym)
+    known_set = {k.upper() for k in (known or SYNTHETIC_UNIVERSE)}
+    for tok in re.findall(r"\$?\b[A-Z]{1,5}(?:-USD)?\b", text):
+        sym = tok.lstrip("$").upper()
+        if sym in _NON_TICKERS:
+            continue
+        if tok.startswith("$") or sym in known_set:
+            if sym not in found:
+                found.append(sym)
+    return found
+
+
+def extract_period(text: str) -> Optional[int]:
+    """Translate phrases like '6 months' or 'year to date' into trading days."""
+    lowered = text.lower()
+    for pattern, mult in _PERIOD_PATTERNS:
+        m = re.search(pattern, lowered)
+        if m:
+            return int(m.group(1)) * mult
+    for phrase in sorted(_NAMED_PERIODS, key=len, reverse=True):
+        if phrase in lowered:
+            return _NAMED_PERIODS[phrase]
+    return None
+
+
+def _extract_numbers(text: str) -> list[float]:
+    vals = []
+    for m in re.finditer(r"-?\$?\d[\d,]*(?:\.\d+)?\s?(%|k|m|bn|b|million|billion)?", text, re.I):
+        parsed = parse_number(m.group(0).replace("$", ""))
+        if parsed:
+            vals.append(parsed[0])
+    return vals
+
+
+def parse_financial_query(text: str) -> ParsedQuery:
+    """Rule-based intent and entity extraction for natural language questions."""
+    require(bool(text and text.strip()), "query is empty")
+    require(len(text) <= 1000, "query is too long (max 1000 characters)")
+    lowered = f" {text.lower()} "
+    scores: Counter = Counter()
+    for intent, keywords in _INTENT_KEYWORDS:
+        for kw in keywords:
+            if kw in lowered:
+                scores[intent] += 2 if " " in kw.strip() else 1
+    symbols = extract_symbols(text)
+    if len(symbols) >= 2 and not scores:
+        scores[QueryIntent.COMPARE] += 1
+    if scores:
+        intent, top = scores.most_common(1)[0]
+        confidence = min(0.95, 0.5 + 0.15 * top - 0.1 * (len(scores) - 1))
+    else:
+        intent, confidence = (QueryIntent.PRICE, 0.4) if symbols else (QueryIntent.UNKNOWN, 0.1)
+    if intent is QueryIntent.DEFINITION and symbols:
+        # "What is the price of AAPL?" asks for data about a symbol, not a definition.
+        others = [i for i, _ in scores.most_common() if i is not QueryIntent.DEFINITION]
+        intent = others[0] if others else QueryIntent.PRICE
+    params: dict[str, Any] = {}
+    m = re.search(r"(\d{2}(?:\.\d+)?)\s*%?\s*(?:confidence|var)", lowered)
+    if m:
+        params["confidence"] = float(m.group(1)) / 100
+    indicator = next((k for k in ("rsi", "macd", "bollinger", "atr", "stochastic", "sma", "ema", "adx")
+                      if k in lowered), None)
+    if indicator:
+        params["indicator"] = indicator
+    method = next((k for k, v in {"max_sharpe": ("sharpe",), "min_variance": ("minimum variance", "min variance"),
+                                  "risk_parity": ("risk parity",), "hrp": ("hierarchical",)}.items()
+                   if any(x in lowered for x in v)), None)
+    if method:
+        params["method"] = method
+    numbers = _extract_numbers(text)
+    if numbers:
+        params["numbers"] = numbers
+    metric = next((k for k in ("sharpe", "sortino", "beta", "alpha", "drawdown", "return", "volatility",
+                               "var", "correlation", "npv", "irr", "cagr") if k in lowered), None)
+    if intent is QueryIntent.DEFINITION:
+        term = re.sub(r"^(what is|what are|define|explain|meaning of|how does)\s+(an?\s+|the\s+)?", "",
+                      text.strip().lower()).strip(" ?.")
+        params["term"] = term
+    return ParsedQuery(text=text.strip(), intent=intent, symbols=symbols, period_days=extract_period(text),
+                       metric=metric, parameters=params, confidence=float(max(confidence, 0.1)))
+
+
+FINANCIAL_GLOSSARY: dict[str, str] = {
+    "sharpe ratio": "Excess return over the risk-free rate per unit of total volatility; higher means better "
+                    "risk-adjusted performance.",
+    "sortino ratio": "Like the Sharpe ratio but only penalises downside volatility below a target return.",
+    "beta": "Sensitivity of an asset's returns to market returns; 1.0 moves with the market, above 1 amplifies it.",
+    "alpha": "Return earned beyond what the asset's market exposure (beta) explains.",
+    "value at risk": "The loss that is not expected to be exceeded over a horizon at a given confidence level.",
+    "var": "Value at Risk: the loss threshold that should only be exceeded with a small probability, e.g. 5%.",
+    "expected shortfall": "The average loss in the worst cases beyond the VaR threshold (also called CVaR).",
+    "maximum drawdown": "The largest peak-to-trough decline in value before a new high is reached.",
+    "volatility": "The annualised standard deviation of returns, the most common measure of risk.",
+    "dcf": "Discounted cash flow valuation: the present value of expected future free cash flows.",
+    "wacc": "Weighted average cost of capital: the blended required return of debt and equity holders.",
+    "ebitda": "Earnings before interest, taxes, depreciation and amortisation, a proxy for operating cash profit.",
+    "rsi": "Relative Strength Index: a 0-100 momentum oscillator; above 70 is overbought, below 30 oversold.",
+    "macd": "Moving Average Convergence Divergence: the gap between a 12- and 26-period EMA and its signal line.",
+    "bollinger bands": "A moving average with bands two standard deviations above and below it.",
+    "efficient frontier": "The set of portfolios with the highest expected return for each level of risk.",
+    "risk parity": "An allocation in which every asset contributes the same amount of portfolio risk.",
+    "p/e ratio": "Share price divided by earnings per share; how much investors pay for one unit of earnings.",
+    "roe": "Return on equity: net income divided by shareholders' equity.",
+    "duration": "The sensitivity of a bond's price to changes in interest rates, measured in years.",
+    "free cash flow": "Operating cash flow minus capital expenditure: cash available to capital providers.",
+    "dupont analysis": "A decomposition of ROE into margin, asset turnover and financial leverage.",
+    "cagr": "Compound annual growth rate: the constant yearly rate that links a start and end value.",
+    "black-scholes": "A closed-form model for European option prices based on lognormal stock prices.",
+    "garch": "A model in which today's variance depends on yesterday's shock and variance (volatility clustering).",
+    "arima": "AutoRegressive Integrated Moving Average: a linear model for forecasting time series.",
+    "monte carlo simulation": "Estimating outcomes by simulating many random scenarios of the underlying variables.",
+    "black-litterman": "A portfolio model that blends market-implied returns with an investor's own views.",
+    "information ratio": "Active return relative to a benchmark divided by tracking error.",
+    "tracking error": "The volatility of the difference between portfolio and benchmark returns.",
+}
+
+
+def define_term(term: str) -> Optional[str]:
+    """Look up a glossary definition with fuzzy matching."""
+    key = term.strip().lower().rstrip("?. ")
+    if key in FINANCIAL_GLOSSARY:
+        return FINANCIAL_GLOSSARY[key]
+    import difflib
+
+    match = difflib.get_close_matches(key, list(FINANCIAL_GLOSSARY), n=1, cutoff=0.6)
+    if match:
+        return FINANCIAL_GLOSSARY[match[0]]
+    for k, v in FINANCIAL_GLOSSARY.items():
+        if k in key or key in k:
+            return v
+    return None
+
+
+@dataclass
+class QueryAnswer(ResultBase):
+    query: ParsedQuery
+    answer: str
+    data: dict[str, Any]
+    follow_ups: list[str]
+
+
+class FinancialQueryEngine:
+    """Answers natural language questions using the analytics engines.
+
+    Answers are produced deterministically from computed results so every
+    number in the response is traceable to a calculation.
+    """
+
+    def __init__(self, provider: Optional[MarketDataProvider] = None, risk_free: float = DEFAULT_RISK_FREE_RATE) -> None:
+        self.provider = provider or get_market_data_provider()
+        self.risk_free = risk_free
+
+    def _closes(self, symbol: str, days: Optional[int]) -> np.ndarray:
+        hist = self.provider.get_history(symbol)
+        closes = hist["close"].to_numpy(float)
+        if days:
+            closes = closes[-(days + 1):]
+        require(len(closes) >= 3, f"not enough data for {symbol}")
+        return closes
+
+    def answer(self, text: str) -> QueryAnswer:
+        q = parse_financial_query(text)
+        handler = getattr(self, f"_handle_{q.intent.value}", self._handle_unknown)
+        try:
+            answer, data, follow = handler(q)
+        except (NotFoundError, InsufficientDataError, ValidationError) as exc:
+            answer, data, follow = f"I could not complete that analysis: {exc.message}", {"error": exc.to_dict()}, []
+        return QueryAnswer(query=q, answer=answer, data=data, follow_ups=follow)
+
+    def _need_symbol(self, q: ParsedQuery, n: int = 1) -> list[str]:
+        if len(q.symbols) < n:
+            raise ValidationError(f"please mention at least {n} ticker symbol(s) or company name(s)")
+        return q.symbols
+
+    def _handle_price(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        sym = self._need_symbol(q)[0]
+        quote = self.provider.get_quote(sym)
+        return (f"{sym} last closed at {quote['price']:,.2f}, {quote['change_pct']:+.2%} on the day.",
+                quote, [f"How volatile has {sym} been over the last 3 months?", f"What is the RSI of {sym}?"])
+
+    def _handle_performance(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        sym = self._need_symbol(q)[0]
+        days = q.period_days or 252
+        c = self._closes(sym, days)
+        r = simple_returns(c)
+        total = float(c[-1] / c[0] - 1)
+        sr = sharpe_ratio(r, self.risk_free) if len(r) > 2 else float("nan")
+        mdd = max_drawdown(r)["max_drawdown"]
+        data = {"symbol": sym, "period_days": days, "total_return": total, "sharpe_ratio": sr, "max_drawdown": mdd,
+                "annualized_volatility": annualized_volatility(r) if len(r) > 2 else float("nan")}
+        return (f"Over the last {days} trading days {sym} returned {total:+.2%} with a Sharpe ratio of {sr:.2f} "
+                f"and a maximum drawdown of {mdd:.2%}.", data,
+                [f"Compare {sym} with SPY", f"What is the 95% VaR of {sym}?"])
+
+    def _handle_volatility(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        sym = self._need_symbol(q)[0]
+        c = self._closes(sym, q.period_days or 252)
+        r = log_returns(c)
+        vol = float(r.std(ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR))
+        regime = volatility_regime(r, min(21, len(r) - 1), len(r))
+        return (f"{sym}'s annualised volatility is {vol:.1%}; recent volatility is {regime['regime']} "
+                f"({regime['ratio']:.2f}x the longer-run level).", {"symbol": sym, "volatility": vol, **regime},
+                [f"Fit a GARCH model to {sym}", f"What is the maximum drawdown of {sym}?"])
+
+    def _handle_risk(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        sym = self._need_symbol(q)[0]
+        conf = float(q.parameters.get("confidence", 0.95))
+        c = self._closes(sym, q.period_days or 504)
+        r = simple_returns(c)
+        h = historical_var(r, conf)
+        p = parametric_var(r, conf)
+        dd = max_drawdown(r)
+        data = {"symbol": sym, "confidence": conf, "historical_var": h.var, "parametric_var": p.var,
+                "expected_shortfall": h.expected_shortfall, "max_drawdown": dd["max_drawdown"]}
+        return (f"At {conf:.0%} confidence the 1-day historical VaR of {sym} is {h.var:.2%} "
+                f"(parametric {p.var:.2%}) with expected shortfall of {h.expected_shortfall:.2%}. "
+                f"Its maximum drawdown in the window was {dd['max_drawdown']:.2%}.", data,
+                [f"Stress test a portfolio holding {sym}", f"Backtest the VaR model for {sym}"])
+
+    def _handle_technical(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        sym = self._need_symbol(q)[0]
+        hist = self.provider.get_history(sym)
+        snap = analyze_equity(sym, hist)
+        ind = q.parameters.get("indicator", "rsi")
+        c = hist["close"].to_numpy(float)
+        detail: dict[str, Any] = {"trend": snap.trend, "rsi_14": snap.rsi_14, "signals": snap.signals}
+        if ind == "macd":
+            m = macd(c)
+            detail.update({"macd": float(m["macd"][-1]), "signal": float(m["signal"][-1])})
+        elif ind == "bollinger":
+            b = bollinger_bands(c)
+            detail.update({"upper": float(b["upper"][-1]), "lower": float(b["lower"][-1]), "percent_b": float(b["percent_b"][-1])})
+        elif ind == "atr":
+            detail["atr"] = float(atr(hist["high"], hist["low"], hist["close"])[-1])
+        text = f"{sym} is in a {snap.trend} with RSI at {snap.rsi_14:.1f}."
+        if snap.signals:
+            text += " Signals: " + "; ".join(snap.signals[:3]) + "."
+        return text, detail, [f"Find support and resistance for {sym}", f"Backtest a moving average strategy on {sym}"]
+
+    def _handle_compare(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        syms = self._need_symbol(q, 2)[:5]
+        days = q.period_days or 252
+        rows = []
+        for s in syms:
+            c = self._closes(s, days)
+            r = simple_returns(c)
+            rows.append({"symbol": s, "return": float(c[-1] / c[0] - 1), "volatility": annualized_volatility(r),
+                         "sharpe_ratio": sharpe_ratio(r, self.risk_free),
+                         "max_drawdown": max_drawdown(r)["max_drawdown"]})
+        best = max(rows, key=lambda r: r["sharpe_ratio"])
+        text = "; ".join(f"{r['symbol']} {r['return']:+.1%} (Sharpe {r['sharpe_ratio']:.2f})" for r in rows)
+        return (f"Over {days} trading days: {text}. {best['symbol']} had the best risk-adjusted return.",
+                {"comparison": rows}, [f"What is the correlation between {syms[0]} and {syms[1]}?"])
+
+    def _handle_correlation(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        syms = self._need_symbol(q, 2)[:8]
+        closes = self.provider.get_closes(syms).iloc[-((q.period_days or 252) + 1):]
+        corr = closes.pct_change().dropna().corr()
+        pair = float(corr.iloc[0, 1])
+        strength = "strong" if abs(pair) > 0.7 else "moderate" if abs(pair) > 0.4 else "weak"
+        return (f"The correlation of daily returns between {syms[0]} and {syms[1]} is {pair:.2f} ({strength}).",
+                {"matrix": {k: {kk: float(vv) for kk, vv in row.items()} for k, row in corr.to_dict().items()}},
+                [f"Optimize a portfolio of {', '.join(syms)}"])
+
+    def _handle_optimize(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        syms = self._need_symbol(q, 2)[:15]
+        closes = self.provider.get_closes(syms)
+        mu, cov = estimate_inputs(closes.pct_change().dropna(), cov_method="ledoit_wolf")
+        method = q.parameters.get("method", "max_sharpe")
+        method_map = {"max_sharpe": "maximum_sharpe", "min_variance": "minimum_variance", "risk_parity": "risk_parity",
+                      "hrp": "hrp"}
+        res = construct_portfolio(method_map.get(method, "maximum_sharpe"), mu, cov, names=list(closes.columns),
+                                  risk_free=self.risk_free)
+        alloc = ", ".join(f"{k} {v:.0%}" for k, v in sorted(res.weights.items(), key=lambda kv: -kv[1]) if v > 0.005)
+        return (f"The {res.method.replace('_', ' ')} portfolio allocates {alloc}, with an expected return of "
+                f"{res.expected_return:.1%} and volatility of {res.volatility:.1%} (Sharpe {res.sharpe_ratio:.2f}).",
+                res.to_dict(), ["Show the efficient frontier for these assets"])
+
+    def _handle_valuation(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        nums = q.parameters.get("numbers", [])
+        if len(nums) >= 3:
+            dividend, rate, growth = nums[:3]
+            if rate > 1:
+                rate /= 100
+            if growth > 1:
+                growth /= 100
+            value = gordon_growth_value(dividend, rate, growth)
+            return (f"With a dividend of {dividend:.2f}, required return {rate:.1%} and growth {growth:.1%}, the "
+                    f"Gordon growth value is {value:,.2f}.", {"value": value}, [])
+        return ("Valuation needs company financial statements. Upload statements in the Financial Analysis module "
+                "to run DCF, DDM and comparable company valuations.", {}, ["Explain DCF valuation"])
+
+    def _handle_forecast(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        sym = self._need_symbol(q)[0]
+        c = self._closes(sym, 504)
+        r = log_returns(c)
+        horizon = min(q.period_days or 21, 63)
+        g = fit_garch(r, forecast_horizon=horizon)
+        drift = float(r.mean())
+        expected = float(c[-1] * math.exp(drift * horizon))
+        vol_h = g.forecast_volatility[-1] / math.sqrt(TRADING_DAYS_PER_YEAR) * math.sqrt(horizon)
+        lo, hi = expected * math.exp(-1.96 * vol_h), expected * math.exp(1.96 * vol_h)
+        return (f"A drift-plus-GARCH model projects {sym} near {expected:,.2f} in {horizon} trading days with a 95% "
+                f"range of {lo:,.2f} to {hi:,.2f}. Forecasts are statistical estimates, not investment advice.",
+                {"expected_price": expected, "low_95": lo, "high_95": hi, "garch_persistence": g.persistence},
+                [f"How volatile is {sym}?"])
+
+    def _handle_definition(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        term = q.parameters.get("term", q.text)
+        definition = define_term(term)
+        if definition is None:
+            return (f"I do not have a definition for '{term}' yet.", {"term": term},
+                    ["What is the Sharpe ratio?", "What is Value at Risk?"])
+        return definition, {"term": term}, []
+
+    def _handle_calculation(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        lowered = q.text.lower()
+        nums = q.parameters.get("numbers", [])
+        if "cagr" in lowered and len(nums) >= 3:
+            value = cagr(nums[0], nums[1], nums[2])
+            return f"The CAGR from {nums[0]:,.2f} to {nums[1]:,.2f} over {nums[2]:g} years is {value:.2%}.", {"cagr": value}, []
+        if ("loan" in lowered or "payment" in lowered or "mortgage" in lowered) and len(nums) >= 3:
+            principal, rate, years = nums[0], nums[1], nums[2]
+            rate = rate / 100 if rate > 1 else rate
+            pmt = annuity_payment(principal, rate / 12, int(round(years * 12)))
+            return (f"A {principal:,.0f} loan at {rate:.2%} over {years:g} years costs {pmt:,.2f} per month.",
+                    {"monthly_payment": pmt}, [])
+        if ("future value" in lowered or "grow" in lowered) and len(nums) >= 3:
+            pv, rate, years = nums[0], nums[1], nums[2]
+            rate = rate / 100 if rate > 1 else rate
+            fv = future_value(pv, rate, years)
+            return f"{pv:,.2f} growing at {rate:.2%} for {years:g} years becomes {fv:,.2f}.", {"future_value": fv}, []
+        if ("present value" in lowered or "discount" in lowered) and len(nums) >= 3:
+            fv, rate, years = nums[0], nums[1], nums[2]
+            rate = rate / 100 if rate > 1 else rate
+            pv = present_value(fv, rate, years)
+            return f"The present value of {fv:,.2f} in {years:g} years at {rate:.2%} is {pv:,.2f}.", {"present_value": pv}, []
+        return ("Tell me the numbers to use, for example: 'calculate the monthly payment on a 300000 loan at 6% "
+                "for 30 years'.", {}, [])
+
+    def _handle_backtest(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        sym = self._need_symbol(q)[0]
+        prices = self.provider.get_history(sym)[["close"]].rename(columns={"close": sym})
+        name = "ts_momentum" if "momentum" in q.text.lower() else "mean_reversion" if "reversion" in q.text.lower() else "ma_crossover"
+        res = run_strategy_backtest(name, prices)["result"]
+        bh = (prices[sym].iloc[-1] / prices[sym].iloc[0]) - 1
+        return (f"The {name.replace('_', ' ')} strategy on {sym} returned {res.metrics['total_return']:+.1%} "
+                f"(Sharpe {res.metrics['sharpe_ratio']:.2f}, max drawdown {res.metrics['max_drawdown']:.1%}) "
+                f"versus {bh:+.1%} for buy and hold.", {"metrics": res.metrics, "buy_and_hold_return": float(bh)},
+                [f"Run a walk-forward test on {sym}"])
+
+    def _handle_unknown(self, q: ParsedQuery) -> tuple[str, dict, list[str]]:
+        return ("I can answer questions about prices, performance, volatility, risk (VaR), technical indicators, "
+                "comparisons, correlations, portfolio optimisation, forecasts, valuation and financial terms.",
+                {}, ["What is the Sharpe ratio?", "Compare AAPL and MSFT over 6 months", "What is the 99% VaR of SPY?"])
