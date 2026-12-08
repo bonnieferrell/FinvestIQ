@@ -2050,3 +2050,124 @@ def ratio_time_series(company: CompanyFinancials) -> pd.DataFrame:
         prev = company.periods[idx - 1] if idx > 0 else None
         table[period.period] = {r.name: r.value for r in compute_ratios(period, prev)}
     return pd.DataFrame(table)
+
+
+# =============================================================================
+# SECTION 7. DUPONT ANALYSIS
+# =============================================================================
+
+
+@dataclass
+class DuPontThreeStep(ResultBase):
+    net_margin: float
+    asset_turnover: float
+    equity_multiplier: float
+    roe: float
+
+
+@dataclass
+class DuPontFiveStep(ResultBase):
+    tax_burden: float
+    interest_burden: float
+    operating_margin: float
+    asset_turnover: float
+    equity_multiplier: float
+    roe: float
+
+
+def dupont_three_step(
+    income: IncomeStatement,
+    balance: BalanceSheet,
+    previous_balance: Optional[BalanceSheet] = None,
+) -> DuPontThreeStep:
+    """ROE = net margin x asset turnover x equity multiplier."""
+    prev = previous_balance
+    avg_assets = _avg(balance.total_assets, prev.total_assets if prev else None)
+    avg_equity = _avg(balance.common_equity, prev.common_equity if prev else None)
+    margin = safe_divide(income.net_income, income.revenue)
+    turnover = safe_divide(income.revenue, avg_assets)
+    multiplier = safe_divide(avg_assets, avg_equity)
+    return DuPontThreeStep(
+        net_margin=margin,
+        asset_turnover=turnover,
+        equity_multiplier=multiplier,
+        roe=margin * turnover * multiplier,
+    )
+
+
+def dupont_five_step(
+    income: IncomeStatement,
+    balance: BalanceSheet,
+    previous_balance: Optional[BalanceSheet] = None,
+) -> DuPontFiveStep:
+    """Extended DuPont: tax burden x interest burden x EBIT margin x AT x EM."""
+    prev = previous_balance
+    avg_assets = _avg(balance.total_assets, prev.total_assets if prev else None)
+    avg_equity = _avg(balance.common_equity, prev.common_equity if prev else None)
+    tax_burden = safe_divide(income.net_income, income.pretax_income)
+    interest_burden = safe_divide(income.pretax_income, income.operating_income)
+    op_margin = safe_divide(income.operating_income, income.revenue)
+    turnover = safe_divide(income.revenue, avg_assets)
+    multiplier = safe_divide(avg_assets, avg_equity)
+    return DuPontFiveStep(
+        tax_burden=tax_burden,
+        interest_burden=interest_burden,
+        operating_margin=op_margin,
+        asset_turnover=turnover,
+        equity_multiplier=multiplier,
+        roe=tax_burden * interest_burden * op_margin * turnover * multiplier,
+    )
+
+
+def dupont_attribution(
+    previous: DuPontFiveStep,
+    current: DuPontFiveStep,
+) -> dict[str, float]:
+    """Attribute the change in ROE to each DuPont driver.
+
+    Uses logarithmic decomposition so that the contributions sum exactly to
+    the total change: each factor's share of ``ln(ROE1/ROE0)`` is scaled by
+    the arithmetic change in ROE.  Falls back to sequential substitution when
+    any factor is non-positive.
+    """
+    factors = ["tax_burden", "interest_burden", "operating_margin", "asset_turnover", "equity_multiplier"]
+    total = current.roe - previous.roe
+    values_prev = [getattr(previous, f) for f in factors]
+    values_curr = [getattr(current, f) for f in factors]
+    out: dict[str, float] = {}
+    if all(v > 0 for v in values_prev + values_curr) and abs(math.log(current.roe / previous.roe)) > EPSILON:
+        log_total = math.log(current.roe / previous.roe)
+        for f, v0, v1 in zip(factors, values_prev, values_curr):
+            out[f] = total * math.log(v1 / v0) / log_total
+    else:
+        running = list(values_prev)
+        base = math.prod(running)
+        for i, f in enumerate(factors):
+            running[i] = values_curr[i]
+            new = math.prod(running)
+            out[f] = new - base
+            base = new
+    out["total_change"] = total
+    return out
+
+
+def roe_driver_diagnosis(result: DuPontFiveStep) -> list[str]:
+    """Plain-English diagnosis of what drives a company's ROE."""
+    notes: list[str] = []
+    if result.equity_multiplier > 3:
+        notes.append("ROE is heavily supported by financial leverage (equity multiplier above 3x).")
+    if result.interest_burden < 0.7:
+        notes.append("Interest costs absorb more than 30% of operating profit.")
+    if result.tax_burden < 0.65:
+        notes.append("The tax burden is high; less than 65% of pre-tax income is retained.")
+    if result.operating_margin > 0.2:
+        notes.append("Strong operating margins (above 20%) are a key ROE driver.")
+    elif result.operating_margin < 0.05:
+        notes.append("Thin operating margins (below 5%) constrain returns.")
+    if result.asset_turnover > 1.5:
+        notes.append("High asset turnover indicates an asset-light or high-volume model.")
+    elif result.asset_turnover < 0.5:
+        notes.append("Low asset turnover reflects a capital-intensive business.")
+    if not notes:
+        notes.append("ROE drivers are balanced with no single dominant factor.")
+    return notes
