@@ -16396,3 +16396,309 @@ def pre_trade_cost_estimate(quantity: float, price: float, adv: float, daily_vol
     return {"spread_cost_bps": half_spread, "impact_cost_bps": impact, "timing_risk_bps": timing_risk,
             "expected_cost_bps": half_spread + impact, "expected_cost": notional * (half_spread + impact) / 1e4,
             "duration_days": duration}
+
+
+# =============================================================================
+# SECTION 85. CORPORATE ACTIONS AND PRICE ADJUSTMENT
+# =============================================================================
+
+
+class CorporateActionType(str, enum.Enum):
+    SPLIT = "split"
+    CASH_DIVIDEND = "cash_dividend"
+    STOCK_DIVIDEND = "stock_dividend"
+    SPIN_OFF = "spin_off"
+    RIGHTS_ISSUE = "rights_issue"
+    SYMBOL_CHANGE = "symbol_change"
+
+
+@dataclass
+class CorporateAction(ResultBase):
+    symbol: str
+    action: CorporateActionType
+    ex_date: str
+    ratio: float = 1.0          # split ratio (2 for 2-for-1) or stock dividend rate
+    amount: float = 0.0         # cash dividend per share or spun-off value per share
+    subscription_price: float = 0.0
+    rights_per_share: float = 0.0
+    new_symbol: Optional[str] = None
+
+
+def adjustment_factor(action: CorporateAction, close_before_ex: float) -> float:
+    """Multiplicative factor applied to prices before the ex-date (CRSP style)."""
+    a = CorporateActionType(action.action)
+    ensure_positive(close_before_ex, "close_before_ex")
+    if a is CorporateActionType.SPLIT:
+        ensure_positive(action.ratio, "ratio")
+        return 1.0 / action.ratio
+    if a is CorporateActionType.STOCK_DIVIDEND:
+        return 1.0 / (1.0 + action.ratio)
+    if a in (CorporateActionType.CASH_DIVIDEND, CorporateActionType.SPIN_OFF):
+        require(action.amount < close_before_ex, "distribution exceeds the share price")
+        return (close_before_ex - action.amount) / close_before_ex
+    if a is CorporateActionType.RIGHTS_ISSUE:
+        n = action.rights_per_share
+        terp = (close_before_ex + n * action.subscription_price) / (1 + n)
+        return terp / close_before_ex
+    return 1.0
+
+
+def adjust_prices(prices: pd.DataFrame, actions: Sequence[CorporateAction], *, adjust_volume: bool = True) -> pd.DataFrame:
+    """Back-adjust an OHLCV frame for splits and distributions."""
+    f = ohlc_frame(prices).copy()
+    require(isinstance(f.index, pd.DatetimeIndex), "prices need a DatetimeIndex")
+    for act in sorted(actions, key=lambda a: a.ex_date, reverse=True):
+        ex = pd.Timestamp(parse_date(act.ex_date))
+        before = f.index < ex
+        if not before.any():
+            continue
+        prev_close = float(f.loc[before, "close"].iloc[-1])
+        factor = adjustment_factor(act, prev_close)
+        f.loc[before, ["open", "high", "low", "close"]] *= factor
+        if adjust_volume and CorporateActionType(act.action) in (CorporateActionType.SPLIT, CorporateActionType.STOCK_DIVIDEND):
+            f.loc[before, "volume"] /= factor
+    return f
+
+
+def apply_split_to_holding(holding: Holding, ratio: float) -> Holding:
+    """Holding after a split: quantity scales up, price and cost basis down."""
+    ensure_positive(ratio, "ratio")
+    return dataclasses.replace(holding, quantity=holding.quantity * ratio, price=holding.price / ratio,
+                               cost_basis=holding.cost_basis / ratio if holding.cost_basis is not None else None)
+
+
+def dividend_income_projection(holdings: Sequence[Holding], dividends_per_share: Mapping[str, float],
+                               growth: Mapping[str, float], years: int = 5) -> dict[str, Any]:
+    """Projected annual dividend income and yield on cost."""
+    rows = []
+    for y in range(1, years + 1):
+        total = 0.0
+        for h in holdings:
+            dps = dividends_per_share.get(h.symbol, 0.0) * (1 + growth.get(h.symbol, 0.0)) ** (y - 1)
+            total += dps * h.quantity
+        rows.append({"year": y, "income": total})
+    cost = sum((h.cost_basis or h.price) * h.quantity for h in holdings)
+    return {"projection": rows, "current_yield_on_cost": safe_divide(rows[0]["income"], cost, 0.0),
+            "current_yield": safe_divide(rows[0]["income"], sum(h.market_value for h in holdings), 0.0)}
+
+
+def dividend_calendar(actions: Sequence[CorporateAction], holdings: Mapping[str, float], start: str, end: str) -> list[dict[str, Any]]:
+    """Upcoming cash dividends for held symbols within a date window."""
+    s, e = parse_date(start), parse_date(end)
+    out = []
+    for a in actions:
+        if CorporateActionType(a.action) is not CorporateActionType.CASH_DIVIDEND:
+            continue
+        d = parse_date(a.ex_date)
+        if s <= d <= e and a.symbol in holdings:
+            out.append({"symbol": a.symbol, "ex_date": a.ex_date, "per_share": a.amount,
+                        "expected_income": a.amount * holdings[a.symbol]})
+    return sorted(out, key=lambda r: r["ex_date"])
+
+
+# =============================================================================
+# SECTION 86. FINANCIAL PLANNING AND ANALYSIS
+# =============================================================================
+
+
+@dataclass
+class VarianceLine(ResultBase):
+    line_item: str
+    budget: float
+    actual: float
+    variance: float
+    variance_pct: float
+    favourable: bool
+    material: bool
+
+
+def budget_variance(budget: Mapping[str, float], actual: Mapping[str, float], *, revenue_items: Iterable[str] = ("revenue",),
+                    materiality_pct: float = 0.05, materiality_abs: float = 0.0) -> list[VarianceLine]:
+    """Budget vs actual with favourability (revenue up is good, cost up is bad)."""
+    rev = set(revenue_items)
+    rows = []
+    for item in sorted(set(budget) | set(actual)):
+        b, a = float(budget.get(item, 0.0)), float(actual.get(item, 0.0))
+        var = a - b
+        fav = var >= 0 if item in rev else var <= 0
+        pct = safe_divide(var, abs(b), 0.0)
+        material = abs(pct) >= materiality_pct and abs(var) >= materiality_abs
+        rows.append(VarianceLine(item, b, a, var, pct, fav, material))
+    return sorted(rows, key=lambda r: -abs(r.variance))
+
+
+def price_volume_mix(budget_price: float, budget_volume: float, actual_price: float, actual_volume: float) -> dict[str, float]:
+    """Decompose a revenue variance into price and volume effects."""
+    price_effect = (actual_price - budget_price) * actual_volume
+    volume_effect = (actual_volume - budget_volume) * budget_price
+    return {"price_effect": price_effect, "volume_effect": volume_effect,
+            "total_variance": actual_price * actual_volume - budget_price * budget_volume}
+
+
+def multi_product_mix_variance(budget: Mapping[str, tuple[float, float]], actual: Mapping[str, tuple[float, float]]) -> dict[str, Any]:
+    """Price, mix and quantity variances across products given (price, volume) pairs."""
+    products = sorted(set(budget) | set(actual))
+    bt_vol = sum(budget.get(p, (0, 0))[1] for p in products)
+    at_vol = sum(actual.get(p, (0, 0))[1] for p in products)
+    rows = {}
+    totals = {"price": 0.0, "mix": 0.0, "quantity": 0.0}
+    for p in products:
+        bp, bv = budget.get(p, (0.0, 0.0))
+        ap, av = actual.get(p, (0.0, 0.0))
+        b_mix = bv / bt_vol if bt_vol else 0.0
+        a_mix = av / at_vol if at_vol else 0.0
+        price = (ap - bp) * av
+        mix = (a_mix - b_mix) * at_vol * bp
+        qty = (at_vol - bt_vol) * b_mix * bp
+        rows[p] = {"price": price, "mix": mix, "quantity": qty}
+        totals["price"] += price
+        totals["mix"] += mix
+        totals["quantity"] += qty
+    totals["total"] = sum(totals.values())
+    return {"by_product": rows, "totals": totals}
+
+
+def rolling_forecast(actuals: ArrayLike, horizon: int = 12, *, method: str = "holt", season_length: int = 12) -> dict[str, Any]:
+    """Rolling forecast extending actuals with an exponential smoothing model."""
+    x = as_array(actuals, "actuals", min_length=6)
+    if method == "holt_winters" and len(x) >= 2 * season_length:
+        fit = optimize_smoothing(x, "holt_winters", season_length)
+        fc = holt_winters_additive(x, season_length, fit["alpha"], fit["beta"], fit["gamma"], horizon)["forecast"]
+    elif method == "holt":
+        fit = optimize_smoothing(x, "holt")
+        fc = holt_linear(x, fit["alpha"], fit["beta"], horizon)["forecast"]
+    else:
+        fit = optimize_smoothing(x, "ses")
+        fc = [fit["forecast"][0]] * horizon
+    resid_sd = float(np.std(x[1:] - np.asarray(fit["fitted"])[:-1] if method == "ses" else x - np.asarray(fit["fitted"])[: len(x)], ddof=1))
+    return {"forecast": fc, "lower_80": [v - 1.28 * resid_sd for v in fc], "upper_80": [v + 1.28 * resid_sd for v in fc],
+            "method": method}
+
+
+def driver_based_budget(drivers: Mapping[str, float], periods: int = 12) -> list[dict[str, float]]:
+    """Monthly P&L budget from unit economics drivers.
+
+    Drivers: start_customers, monthly_growth, churn, price, cogs_pct, fixed_costs,
+    marketing_pct, hires_per_month, cost_per_hire.
+    """
+    d = {"monthly_growth": 0.03, "churn": 0.02, "cogs_pct": 0.3, "fixed_costs": 50_000.0, "marketing_pct": 0.1,
+         "hires_per_month": 0.0, "cost_per_hire": 8_000.0, **drivers}
+    require("start_customers" in d and "price" in d, "start_customers and price drivers are required")
+    customers = float(d["start_customers"])
+    headcount_cost = 0.0
+    rows = []
+    for m in range(1, periods + 1):
+        customers = customers * (1 + d["monthly_growth"] - d["churn"])
+        revenue = customers * d["price"]
+        cogs = revenue * d["cogs_pct"]
+        marketing = revenue * d["marketing_pct"]
+        headcount_cost += d["hires_per_month"] * d["cost_per_hire"]
+        opex = d["fixed_costs"] + marketing + headcount_cost
+        ebitda = revenue - cogs - opex
+        rows.append({"month": m, "customers": customers, "revenue": revenue, "cogs": cogs, "opex": opex, "ebitda": ebitda})
+    return rows
+
+
+def cash_runway_forecast(cash: float, monthly_ebitda: Sequence[float], capex: float = 0.0) -> dict[str, Any]:
+    """Months until cash runs out given a monthly EBITDA path."""
+    balance = cash
+    for i, e in enumerate(monthly_ebitda, start=1):
+        balance += e - capex
+        if balance < 0:
+            return {"runway_months": i, "ending_cash": balance, "runs_out": True}
+    return {"runway_months": None, "ending_cash": balance, "runs_out": False}
+
+
+def kpi_dashboard(actual: Mapping[str, float], target: Mapping[str, float], prior: Optional[Mapping[str, float]] = None,
+                  lower_is_better: Iterable[str] = ()) -> list[dict[str, Any]]:
+    """KPI status versus target with RAG colouring and period-over-period change."""
+    lib = set(lower_is_better)
+    out = []
+    for k, a in actual.items():
+        t = target.get(k)
+        status = "n/a"
+        attainment = None
+        if t:
+            attainment = (t / a if k in lib else a / t) if a else 0.0
+            status = "green" if attainment >= 1 else "amber" if attainment >= 0.9 else "red"
+        out.append({"kpi": k, "actual": a, "target": t, "attainment": attainment, "status": status,
+                    "change": pct_change(a, prior[k]) if prior and k in prior else None})
+    return out
+
+
+# =============================================================================
+# SECTION 87. MULTI-CURRENCY VALUATION
+# =============================================================================
+
+
+class FXRateBook:
+    """Holds spot rates and converts amounts between currencies via a pivot currency."""
+
+    def __init__(self, pivot: str = "USD") -> None:
+        self.pivot = pivot.upper()
+        self._to_pivot: dict[str, float] = {self.pivot: 1.0}
+        self.as_of: Optional[str] = None
+
+    def set_rate(self, pair: str, rate: float) -> None:
+        """Register a quote such as ``EURUSD = 1.09`` (base priced in quote)."""
+        ensure_positive(rate, "rate")
+        base, quote = parse_currency_pair(pair)
+        if quote == self.pivot:
+            self._to_pivot[base] = rate
+        elif base == self.pivot:
+            self._to_pivot[quote] = 1.0 / rate
+        elif quote in self._to_pivot:
+            self._to_pivot[base] = rate * self._to_pivot[quote]
+        elif base in self._to_pivot:
+            self._to_pivot[quote] = self._to_pivot[base] / rate
+        else:
+            raise ValidationError(f"cannot link {pair} to pivot {self.pivot}; add a rate involving a known currency")
+
+    def rate(self, from_ccy: str, to_ccy: str) -> float:
+        f, t = from_ccy.upper(), to_ccy.upper()
+        if f == t:
+            return 1.0
+        for c in (f, t):
+            if c not in self._to_pivot:
+                raise NotFoundError(f"no FX rate available for {c}")
+        return self._to_pivot[f] / self._to_pivot[t]
+
+    def convert(self, amount: float, from_ccy: str, to_ccy: str) -> float:
+        return amount * self.rate(from_ccy, to_ccy)
+
+    @property
+    def currencies(self) -> list[str]:
+        return sorted(self._to_pivot)
+
+    @classmethod
+    def from_provider(cls, provider: MarketDataProvider, pairs: Sequence[str] = ("EURUSD", "GBPUSD", "USDJPY")) -> "FXRateBook":
+        book = cls("USD")
+        for p in pairs:
+            book.set_rate(p, float(provider.get_history(p)["close"].iloc[-1]))
+        return book
+
+
+def multi_currency_valuation(portfolio: Portfolio, fx: FXRateBook, base_currency: Optional[str] = None) -> dict[str, Any]:
+    """Value holdings quoted in different currencies in one base currency."""
+    base = (base_currency or portfolio.base_currency).upper()
+    rows = []
+    total = fx.convert(portfolio.cash, portfolio.base_currency, base)
+    by_ccy: dict[str, float] = defaultdict(float)
+    by_ccy[portfolio.base_currency] += total
+    for h in portfolio.holdings:
+        value_base = fx.convert(h.market_value, h.currency, base)
+        total += value_base
+        by_ccy[h.currency] += value_base
+        rows.append({"symbol": h.symbol, "currency": h.currency, "local_value": h.market_value,
+                     "fx_rate": fx.rate(h.currency, base), "base_value": value_base})
+    return {"base_currency": base, "total_value": total, "positions": rows,
+            "currency_weights": {k: v / total for k, v in by_ccy.items()} if total else {}}
+
+
+def fx_translation_pnl(local_value_start: float, local_value_end: float, fx_start: float, fx_end: float) -> dict[str, float]:
+    """Split base-currency P&L into local asset and FX translation components."""
+    base_start = local_value_start * fx_start
+    base_end = local_value_end * fx_end
+    local = (local_value_end - local_value_start) * fx_start
+    fx_effect = local_value_end * (fx_end - fx_start)
+    return {"total_pnl": base_end - base_start, "local_pnl": local, "fx_pnl": fx_effect}
