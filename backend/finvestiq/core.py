@@ -17106,3 +17106,319 @@ def copula_portfolio_var(returns: Any, weights: ArrayLike, *, family: str = "stu
     q = float(np.quantile(port, 1 - confidence))
     return {"var": -q, "expected_shortfall": -float(port[port <= q].mean()), "family": family,
             "dof": params.get("dof")}
+
+
+# =============================================================================
+# SECTION 91. VOLATILITY SURFACE
+# =============================================================================
+
+
+@dataclass
+class OptionQuote(ResultBase):
+    strike: float
+    expiry_years: float
+    price: float
+    option_type: OptionType = OptionType.CALL
+    bid: Optional[float] = None
+    ask: Optional[float] = None
+
+
+def implied_vol_surface(quotes: Sequence[OptionQuote], spot: float, rate: float, dividend: float = 0.0) -> pd.DataFrame:
+    """Implied volatility for every quote (rows: expiry, strike) skipping unsolvable prices."""
+    rows = []
+    for q in quotes:
+        price = q.price if q.bid is None or q.ask is None else (q.bid + q.ask) / 2
+        try:
+            iv = implied_volatility(price, spot, q.strike, q.expiry_years, rate, q.option_type, dividend)
+        except (ValidationError, ConvergenceError):
+            continue
+        fwd = spot * math.exp((rate - dividend) * q.expiry_years)
+        rows.append({"expiry": q.expiry_years, "strike": q.strike, "moneyness": math.log(q.strike / fwd),
+                     "implied_vol": iv, "total_variance": iv**2 * q.expiry_years})
+    require(bool(rows), "no quote produced an implied volatility")
+    return pd.DataFrame(rows).sort_values(["expiry", "strike"]).reset_index(drop=True)
+
+
+def svi_total_variance(k: ArrayLike, a: float, b: float, rho: float, m: float, sigma: float) -> np.ndarray:
+    """Raw SVI parameterisation of total implied variance w(k)."""
+    kk = as_array(k, "k")
+    return a + b * (rho * (kk - m) + np.sqrt((kk - m) ** 2 + sigma**2))
+
+
+def fit_svi_slice(log_moneyness: ArrayLike, total_variance: ArrayLike) -> dict[str, float]:
+    """Fit one expiry slice of the SVI smile by bounded least squares."""
+    k = as_array(log_moneyness, "log_moneyness", min_length=5)
+    w = as_array(total_variance, "total_variance", min_length=5)
+
+    def loss(p: np.ndarray) -> float:
+        a, b, rho, m, sig = p
+        fit = svi_total_variance(k, a, b, rho, m, sig)
+        penalty = 1e3 * max(0.0, -(a + b * sig * math.sqrt(1 - rho**2)))  # keep minimum variance positive
+        return float(np.sum((fit - w) ** 2)) + penalty
+
+    x0 = [max(w.min() * 0.5, 1e-4), 0.1, -0.3, 0.0, 0.1]
+    bounds = [(-1.0, 1.0), (1e-6, 5.0), (-0.999, 0.999), (-2.0, 2.0), (1e-4, 3.0)]
+    res = sopt.minimize(loss, x0, bounds=bounds, method="L-BFGS-B")
+    a, b, rho, m, sig = res.x
+    rmse = math.sqrt(float(np.mean((svi_total_variance(k, *res.x) - w) ** 2)))
+    return {"a": float(a), "b": float(b), "rho": float(rho), "m": float(m), "sigma": float(sig), "rmse": rmse,
+            "butterfly_arbitrage_free_wing": bool(b * (1 + abs(rho)) <= 4)}
+
+
+def smile_metrics(surface: pd.DataFrame, expiry: float) -> dict[str, float]:
+    """ATM vol, 25-delta style skew proxy and convexity from one expiry slice."""
+    sl = surface[np.isclose(surface["expiry"], expiry)].sort_values("moneyness")
+    require(len(sl) >= 3, "need at least three strikes for smile metrics")
+    k = sl["moneyness"].to_numpy()
+    v = sl["implied_vol"].to_numpy()
+    coeffs = np.polyfit(k, v, 2)
+    atm = float(np.polyval(coeffs, 0.0))
+    return {"atm_vol": atm, "skew": float(coeffs[1]), "convexity": float(2 * coeffs[0]),
+            "put_wing_vol": float(np.polyval(coeffs, -0.1)), "call_wing_vol": float(np.polyval(coeffs, 0.1)),
+            "risk_reversal_10": float(np.polyval(coeffs, 0.1) - np.polyval(coeffs, -0.1))}
+
+
+def interpolate_surface(surface: pd.DataFrame, expiry: float, moneyness: float) -> float:
+    """Implied vol at (expiry, log-moneyness): linear in total variance across expiries."""
+    expiries = sorted(surface["expiry"].unique())
+    def vol_at(t: float) -> float:
+        sl = surface[np.isclose(surface["expiry"], t)].sort_values("moneyness")
+        return linear_interpolate(moneyness, sl["moneyness"].tolist(), sl["implied_vol"].tolist())
+    if expiry <= expiries[0]:
+        return vol_at(expiries[0])
+    if expiry >= expiries[-1]:
+        return vol_at(expiries[-1])
+    idx = bisect.bisect_left(expiries, expiry)
+    t0, t1 = expiries[idx - 1], expiries[idx]
+    w0, w1 = vol_at(t0) ** 2 * t0, vol_at(t1) ** 2 * t1
+    w = w0 + (w1 - w0) * (expiry - t0) / (t1 - t0)
+    return math.sqrt(max(w, 0) / expiry)
+
+
+def calendar_arbitrage_check(surface: pd.DataFrame) -> list[dict[str, float]]:
+    """Total variance must not decrease with maturity at fixed moneyness."""
+    violations = []
+    expiries = sorted(surface["expiry"].unique())
+    grid = np.linspace(surface["moneyness"].min(), surface["moneyness"].max(), 11)
+    for t0, t1 in zip(expiries, expiries[1:]):
+        for k in grid:
+            w0 = interpolate_surface(surface, t0, k) ** 2 * t0
+            w1 = interpolate_surface(surface, t1, k) ** 2 * t1
+            if w1 < w0 - 1e-8:
+                violations.append({"moneyness": float(k), "expiry_short": t0, "expiry_long": t1, "gap": w0 - w1})
+    return violations
+
+
+def variance_swap_strike(surface: pd.DataFrame, expiry: float, points: int = 101) -> float:
+    """Fair variance strike from the smile (log-contract replication approximation)."""
+    sl = surface[np.isclose(surface["expiry"], expiry)]
+    require(len(sl) >= 3, "need a smile to replicate the variance swap")
+    k = np.linspace(sl["moneyness"].min(), sl["moneyness"].max(), points)
+    vols = np.array([linear_interpolate(x, sl.sort_values("moneyness")["moneyness"].tolist(),
+                                        sl.sort_values("moneyness")["implied_vol"].tolist()) for x in k])
+    weights = sstats.norm.pdf(k, 0, max(float(np.median(vols)) * math.sqrt(expiry), 1e-4))
+    return float(math.sqrt(np.sum(weights * vols**2) / np.sum(weights)))
+
+
+# =============================================================================
+# SECTION 92. MACROECONOMIC ANALYTICS
+# =============================================================================
+
+
+def yield_curve_signals(yields: Mapping[float, float]) -> dict[str, Any]:
+    """Slope, curvature and inversion flags of a sovereign yield curve."""
+    tenors = sorted(yields)
+    require(len(tenors) >= 3, "need at least three tenors")
+    y = lambda t: linear_interpolate(t, tenors, [yields[x] for x in tenors])  # noqa: E731
+    slope_10_2 = y(10) - y(2)
+    slope_10_3m = y(10) - y(0.25)
+    curvature = 2 * y(5) - y(2) - y(10)
+    return {"slope_10y_2y": slope_10_2, "slope_10y_3m": slope_10_3m, "curvature": curvature,
+            "inverted_10_2": slope_10_2 < 0, "inverted_10_3m": slope_10_3m < 0,
+            "shape": "inverted" if slope_10_2 < 0 else "flat" if slope_10_2 < 0.0025 else "normal"}
+
+
+def recession_probability_from_spread(term_spread: float, intercept: float = -0.5333, slope: float = -0.6330) -> float:
+    """12-month recession probability from the 10y-3m spread (probit, NY Fed style coefficients).
+
+    ``term_spread`` is in decimal (0.01 = 100bp); coefficients use percent units.
+    """
+    return float(sstats.norm.cdf(intercept + slope * term_spread * 100))
+
+
+def taylor_rule_rate(neutral_real_rate: float, inflation: float, inflation_target: float, output_gap: float,
+                     inflation_weight: float = 0.5, output_weight: float = 0.5) -> float:
+    """Taylor (1993) policy rate prescription."""
+    return neutral_real_rate + inflation + inflation_weight * (inflation - inflation_target) + output_weight * output_gap
+
+
+def breakeven_inflation(nominal_yield: float, real_yield: float) -> float:
+    """Exact breakeven inflation from nominal and inflation-linked yields."""
+    return (1 + nominal_yield) / (1 + real_yield) - 1
+
+
+def okun_output_gap(unemployment: float, natural_rate: float, coefficient: float = 2.0) -> float:
+    """Output gap implied by Okun's law."""
+    return -coefficient * (unemployment - natural_rate)
+
+
+def phillips_curve_fit(unemployment: ArrayLike, inflation: ArrayLike) -> dict[str, float]:
+    """Linear Phillips curve fit inflation = a + b * unemployment."""
+    u = as_array(unemployment, "unemployment", min_length=5)
+    p = as_array(inflation, "inflation", min_length=5)
+    res = ols(p, u.reshape(-1, 1), names=["unemployment"], keep_residuals=False)
+    return {"intercept": res.coefficients["const"], "slope": res.coefficients["unemployment"],
+            "r_squared": res.r_squared, "implied_nairu_at_2pct": safe_divide(0.02 - res.coefficients["const"],
+                                                                              res.coefficients["unemployment"])}
+
+
+def leading_indicator_composite(indicators: Mapping[str, ArrayLike], weights: Optional[Mapping[str, float]] = None,
+                                smoothing: int = 3) -> dict[str, Any]:
+    """Composite leading indicator from standardised, smoothed component series."""
+    require(bool(indicators), "no indicators supplied")
+    w = weights or {k: 1.0 for k in indicators}
+    n = min(len(v) for v in indicators.values())
+    comp = np.zeros(n)
+    for k, series in indicators.items():
+        s = as_array(series, k)[-n:]
+        comp += w.get(k, 0.0) * zscore(pd.Series(s).rolling(smoothing, min_periods=1).mean().to_numpy())
+    comp /= sum(abs(x) for x in w.values())
+    momentum = float(comp[-1] - comp[-min(6, n)])
+    phase = ("expansion" if comp[-1] > 0 and momentum > 0 else "slowdown" if comp[-1] > 0
+             else "recovery" if momentum > 0 else "contraction")
+    return {"composite": comp.tolist(), "latest": float(comp[-1]), "six_period_change": momentum, "phase": phase}
+
+
+def real_interest_rate(nominal: float, expected_inflation: float) -> float:
+    return real_rate(nominal, expected_inflation)
+
+
+def macro_asset_class_tilts(phase: str) -> dict[str, str]:
+    """Stylised asset class tilts by business cycle phase (educational heuristics)."""
+    table = {
+        "expansion": {"equity": "overweight", "credit": "overweight", "government_bonds": "underweight",
+                      "commodities": "neutral", "cash": "underweight"},
+        "slowdown": {"equity": "neutral", "credit": "underweight", "government_bonds": "overweight",
+                     "commodities": "overweight", "cash": "neutral"},
+        "contraction": {"equity": "underweight", "credit": "underweight", "government_bonds": "overweight",
+                        "commodities": "underweight", "cash": "overweight"},
+        "recovery": {"equity": "overweight", "credit": "overweight", "government_bonds": "neutral",
+                     "commodities": "neutral", "cash": "underweight"},
+    }
+    require(phase in table, f"unknown phase '{phase}'", allowed=sorted(table))
+    return table[phase]
+
+
+# =============================================================================
+# SECTION 93. INDEX CONSTRUCTION
+# =============================================================================
+
+
+@dataclass
+class IndexConstituent(ResultBase):
+    symbol: str
+    price: float
+    shares_outstanding: float
+    free_float: float = 1.0
+    sector: str = "unclassified"
+    dividend_per_share: float = 0.0
+
+    @property
+    def float_market_cap(self) -> float:
+        return self.price * self.shares_outstanding * self.free_float
+
+
+def index_weights(constituents: Sequence[IndexConstituent], method: str = "float_cap", *, cap: Optional[float] = None,
+                  max_iterations: int = 100) -> dict[str, float]:
+    """Constituent weights: float_cap, equal, price (Dow style) or fundamental-free sqrt cap, with optional capping."""
+    require(len(constituents) >= 1, "index has no constituents")
+    if method == "float_cap":
+        raw = np.array([c.float_market_cap for c in constituents])
+    elif method == "equal":
+        raw = np.ones(len(constituents))
+    elif method == "price":
+        raw = np.array([c.price for c in constituents])
+    elif method == "sqrt_cap":
+        raw = np.sqrt([c.float_market_cap for c in constituents])
+    else:
+        raise ValidationError(f"unknown weighting method '{method}'")
+    w = raw / raw.sum()
+    if cap is not None:
+        require(cap * len(w) >= 1, "cap too low for the number of constituents")
+        for _ in range(max_iterations):
+            over = w > cap + 1e-12
+            if not over.any():
+                break
+            excess = float((w[over] - cap).sum())
+            w[over] = cap
+            under = ~over
+            w[under] += excess * w[under] / w[under].sum()
+    return {c.symbol: float(x) for c, x in zip(constituents, w)}
+
+
+class PriceIndex:
+    """Divisor-based capitalisation index with continuity through constituent changes."""
+
+    def __init__(self, constituents: Sequence[IndexConstituent], base_value: float = 1000.0) -> None:
+        self.constituents = {c.symbol: c for c in constituents}
+        self.divisor = self._market_value() / base_value
+        self.history: list[float] = [base_value]
+
+    def _market_value(self) -> float:
+        return float(sum(c.float_market_cap for c in self.constituents.values()))
+
+    @property
+    def level(self) -> float:
+        return self._market_value() / self.divisor
+
+    def update_prices(self, prices: Mapping[str, float]) -> float:
+        for sym, p in prices.items():
+            if sym in self.constituents:
+                self.constituents[sym].price = ensure_positive(p, f"price of {sym}")
+        self.history.append(self.level)
+        return self.level
+
+    def replace(self, remove_symbol: str, new: IndexConstituent) -> None:
+        """Swap a constituent while keeping the index level unchanged (divisor adjustment)."""
+        require(remove_symbol in self.constituents, f"{remove_symbol} is not in the index")
+        before = self.level
+        del self.constituents[remove_symbol]
+        self.constituents[new.symbol] = new
+        self.divisor = self._market_value() / before
+
+    def apply_share_change(self, symbol: str, new_shares: float) -> None:
+        before = self.level
+        self.constituents[symbol].shares_outstanding = new_shares
+        self.divisor = self._market_value() / before
+
+
+def index_turnover(old_weights: Mapping[str, float], new_weights: Mapping[str, float]) -> float:
+    """One-way turnover between two weight sets."""
+    keys = set(old_weights) | set(new_weights)
+    return 0.5 * sum(abs(new_weights.get(k, 0.0) - old_weights.get(k, 0.0)) for k in keys)
+
+
+def selection_with_buffer(ranked_symbols: Sequence[str], current: Iterable[str], size: int, buffer: int = 5) -> list[str]:
+    """Index selection with a buffer zone: incumbents survive if ranked within size + buffer."""
+    incumbents = set(current)
+    keep = [s for s in ranked_symbols[: size + buffer] if s in incumbents][:size]
+    for s in ranked_symbols:
+        if len(keep) >= size:
+            break
+        if s not in keep and ranked_symbols.index(s) < size - buffer // 2 or (s not in keep and len(keep) < size and s not in incumbents and ranked_symbols.index(s) < size):
+            keep.append(s)
+    for s in ranked_symbols:
+        if len(keep) >= size:
+            break
+        if s not in keep:
+            keep.append(s)
+    return keep
+
+
+def total_return_index_level(price_returns: ArrayLike, dividend_yields: ArrayLike, base: float = 100.0,
+                             withholding_tax: float = 0.0) -> np.ndarray:
+    """Gross or net total return index from price returns and periodic dividend yields."""
+    r = as_array(price_returns, "price_returns")
+    d = as_array(dividend_yields, "dividend_yields")
+    ensure_same_length(r, d, names=["price_returns", "dividend_yields"])
+    return base * np.concatenate([[1.0], np.cumprod(1 + r + d * (1 - withholding_tax))])
