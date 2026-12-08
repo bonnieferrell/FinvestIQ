@@ -3739,3 +3739,111 @@ def fcf_volatility_profile(fcf_history: ArrayLike) -> dict[str, float]:
         "min": float(arr.min()),
         "max": float(arr.max()),
     }
+
+
+# =============================================================================
+# SECTION 16. RESIDUAL INCOME AND ECONOMIC VALUE ADDED
+# =============================================================================
+
+
+def residual_income_valuation(
+    book_value: float,
+    forecast_eps: ArrayLike,
+    forecast_dps: ArrayLike,
+    cost_of_equity: float,
+    *,
+    persistence: float = 1.0,
+    terminal_growth: float = 0.0,
+) -> dict[str, Any]:
+    """Residual income model with clean-surplus book value roll-forward.
+
+    ``persistence`` (omega) in [0, 1] controls how the final residual income
+    fades: 1 means a perpetuity growing at ``terminal_growth``; values below
+    one use the fading formula RI_T * w / (1 + r - w).
+    """
+    eps = as_array(forecast_eps, "forecast_eps")
+    dps = as_array(forecast_dps, "forecast_dps")
+    ensure_same_length(eps, dps, names=["eps", "dps"])
+    ensure_in_range(persistence, 0.0, 1.0, "persistence")
+    bv = book_value
+    rows = []
+    pv_ri = 0.0
+    ri = 0.0
+    for t in range(len(eps)):
+        ri = eps[t] - cost_of_equity * bv
+        pv = ri / (1 + cost_of_equity) ** (t + 1)
+        pv_ri += pv
+        rows.append({"year": t + 1, "opening_book_value": bv, "eps": float(eps[t]),
+                     "residual_income": float(ri), "present_value": float(pv)})
+        bv = bv + eps[t] - dps[t]
+    n = len(eps)
+    if persistence >= 1.0:
+        require(cost_of_equity > terminal_growth, "cost of equity must exceed terminal growth")
+        terminal = ri * (1 + terminal_growth) / (cost_of_equity - terminal_growth)
+    else:
+        terminal = ri * persistence / (1 + cost_of_equity - persistence)
+    pv_terminal = terminal / (1 + cost_of_equity) ** n
+    return {
+        "rows": rows,
+        "book_value": book_value,
+        "pv_residual_income": pv_ri,
+        "terminal_value": terminal,
+        "pv_terminal": pv_terminal,
+        "value": book_value + pv_ri + pv_terminal,
+    }
+
+
+def economic_value_added(nopat: float, invested_capital: float, wacc_rate: float) -> float:
+    """EVA = NOPAT - WACC x invested capital."""
+    return nopat - wacc_rate * invested_capital
+
+
+def market_value_added(market_value: float, invested_capital: float) -> float:
+    """MVA = market value of capital - invested capital."""
+    return market_value - invested_capital
+
+
+def eva_valuation(
+    invested_capital: float,
+    eva_forecast: ArrayLike,
+    wacc_rate: float,
+    terminal_growth: float = 0.0,
+) -> dict[str, float]:
+    """Firm value = invested capital + PV of future EVA."""
+    eva = as_array(eva_forecast, "eva_forecast")
+    require(wacc_rate > terminal_growth, "WACC must exceed terminal growth")
+    pv = float(sum(eva[t] / (1 + wacc_rate) ** (t + 1) for t in range(len(eva))))
+    tv = eva[-1] * (1 + terminal_growth) / (wacc_rate - terminal_growth)
+    pv_tv = tv / (1 + wacc_rate) ** len(eva)
+    return {"invested_capital": invested_capital, "pv_eva": pv, "pv_terminal_eva": float(pv_tv),
+            "firm_value": invested_capital + pv + float(pv_tv)}
+
+
+def roic_wacc_spread_analysis(roic_series: ArrayLike, wacc_rate: float) -> dict[str, Any]:
+    """Track value creation through the ROIC - WACC spread."""
+    roic = as_array(roic_series, "roic_series")
+    spread = roic - wacc_rate
+    return {
+        "spread": spread.tolist(),
+        "average_spread": float(spread.mean()),
+        "years_creating_value": int((spread > 0).sum()),
+        "years_destroying_value": int((spread <= 0).sum()),
+        "verdict": "value creating" if spread.mean() > 0 else "value destroying",
+    }
+
+
+def abnormal_earnings_growth_value(
+    eps_next: float,
+    dps_next: float,
+    eps_after: float,
+    cost_of_equity: float,
+    agr_growth: float = 0.0,
+) -> float:
+    """Ohlson-Juettner-Nauroth abnormal earnings growth model (single step).
+
+    AEG_2 = EPS_2 + r * DPS_1 - (1 + r) * EPS_1; value = (EPS_1 + AEG/(r - g)) / r.
+    """
+    r = cost_of_equity
+    require(r > agr_growth, "cost of equity must exceed AEG growth")
+    aeg = eps_after + r * dps_next - (1 + r) * eps_next
+    return (eps_next + aeg / (r - agr_growth)) / r
