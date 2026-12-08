@@ -23119,3 +23119,362 @@ def suggest_next_analyses(last_kind: str, context: Optional[Mapping[str, Any]] =
             seen.add(item["kind"])
             unique.append(item)
     return unique[:5]
+
+
+# =============================================================================
+# SECTION 169. POSITION SIZING
+# =============================================================================
+
+
+def fixed_fractional_size(account_equity: float, risk_per_trade: float, entry_price: float, stop_price: float,
+                          *, lot_size: float = 1.0, max_position_pct: float = 0.25) -> dict[str, float]:
+    """Shares to buy so that hitting the stop loses ``risk_per_trade`` of equity."""
+    ensure_positive(account_equity, "account_equity")
+    ensure_in_range(risk_per_trade, 0.0001, 0.2, "risk_per_trade")
+    risk_per_share = abs(entry_price - stop_price)
+    require(risk_per_share > 0, "stop must differ from entry")
+    shares = account_equity * risk_per_trade / risk_per_share
+    max_shares = account_equity * max_position_pct / entry_price
+    shares = math.floor(min(shares, max_shares) / lot_size) * lot_size
+    return {"shares": shares, "position_value": shares * entry_price, "risk_amount": shares * risk_per_share,
+            "position_pct": shares * entry_price / account_equity, "capped": shares >= math.floor(max_shares / lot_size) * lot_size}
+
+
+def atr_stop_size(account_equity: float, risk_per_trade: float, entry_price: float, atr_value: float,
+                  atr_multiple: float = 2.0, side: str = "long") -> dict[str, float]:
+    """Volatility-based stop at entry -/+ k * ATR with matching position size."""
+    stop = entry_price - atr_multiple * atr_value if side == "long" else entry_price + atr_multiple * atr_value
+    sized = fixed_fractional_size(account_equity, risk_per_trade, entry_price, stop)
+    sized["stop_price"] = stop
+    return sized
+
+
+def volatility_parity_sizes(capital: float, prices: Mapping[str, float], volatilities: Mapping[str, float],
+                            target_risk_per_position: float = 0.01) -> dict[str, float]:
+    """Units per instrument such that each contributes equal daily volatility."""
+    out = {}
+    for sym, price in prices.items():
+        vol = volatilities[sym]
+        ensure_positive(vol, f"volatility of {sym}")
+        dollar_vol_per_unit = price * vol / math.sqrt(TRADING_DAYS_PER_YEAR)
+        out[sym] = capital * target_risk_per_position / dollar_vol_per_unit
+    return out
+
+
+def kelly_fraction(win_probability: float, win_loss_ratio: float, fraction: float = 1.0) -> float:
+    """Kelly bet size f* = p - (1 - p) / b (optionally fractional)."""
+    ensure_probability(win_probability, "win_probability")
+    ensure_positive(win_loss_ratio, "win_loss_ratio")
+    return max(0.0, (win_probability - (1 - win_probability) / win_loss_ratio) * fraction)
+
+
+# =============================================================================
+# SECTION 170. TRADE JOURNAL ANALYTICS
+# =============================================================================
+
+
+@dataclass
+class JournalTrade(ResultBase):
+    symbol: str
+    side: str
+    entry_price: float
+    exit_price: float
+    quantity: float
+    stop_price: Optional[float] = None
+    max_favorable: Optional[float] = None
+    max_adverse: Optional[float] = None
+    setup: str = "unspecified"
+
+    @property
+    def pnl(self) -> float:
+        sign = 1 if self.side == "long" else -1
+        return sign * (self.exit_price - self.entry_price) * self.quantity
+
+    @property
+    def r_multiple(self) -> Optional[float]:
+        if self.stop_price is None or self.stop_price == self.entry_price:
+            return None
+        risk = abs(self.entry_price - self.stop_price) * self.quantity
+        return self.pnl / risk
+
+
+def journal_statistics(trades: Sequence[JournalTrade]) -> dict[str, Any]:
+    """Expectancy, R-multiple distribution, MAE/MFE efficiency and per-setup breakdown."""
+    require(len(trades) >= 1, "journal has no trades")
+    pnls = np.array([t.pnl for t in trades])
+    wins, losses = pnls[pnls > 0], pnls[pnls < 0]
+    win_rate = float((pnls > 0).mean())
+    avg_win = float(wins.mean()) if wins.size else 0.0
+    avg_loss = float(losses.mean()) if losses.size else 0.0
+    rs = [t.r_multiple for t in trades if t.r_multiple is not None]
+    efficiency = []
+    for t in trades:
+        if t.max_favorable is not None and t.max_favorable != t.entry_price:
+            sign = 1 if t.side == "long" else -1
+            captured = sign * (t.exit_price - t.entry_price)
+            available = sign * (t.max_favorable - t.entry_price)
+            if available > 0:
+                efficiency.append(captured / available)
+    by_setup: dict[str, list[float]] = defaultdict(list)
+    for t in trades:
+        by_setup[t.setup].append(t.pnl)
+    streak = longest = 0
+    for p in pnls:
+        streak = streak + 1 if p < 0 else 0
+        longest = max(longest, streak)
+    return {"trades": len(trades), "net_pnl": float(pnls.sum()), "win_rate": win_rate, "average_win": avg_win,
+            "average_loss": avg_loss, "payoff_ratio": safe_divide(avg_win, abs(avg_loss), float("inf")),
+            "expectancy": win_rate * avg_win + (1 - win_rate) * avg_loss,
+            "average_r": float(np.mean(rs)) if rs else None, "sqn": float(np.mean(rs) / np.std(rs, ddof=1) * math.sqrt(len(rs))) if len(rs) > 2 else None,
+            "exit_efficiency": float(np.mean(efficiency)) if efficiency else None,
+            "longest_losing_streak": longest,
+            "by_setup": {k: {"trades": len(v), "net_pnl": float(sum(v)), "win_rate": float(np.mean(np.array(v) > 0))}
+                         for k, v in by_setup.items()}}
+
+
+# =============================================================================
+# SECTION 171. STRESS SCENARIO DISCOVERY
+# =============================================================================
+
+
+def worst_historical_windows(returns: pd.Series, window: int = 21, top_n: int = 5, min_gap: Optional[int] = None) -> list[dict[str, Any]]:
+    """Non-overlapping worst rolling-window returns (candidate historical stress scenarios)."""
+    require(len(returns) > window, "series is shorter than the window")
+    gap = min_gap or window
+    roll = (1 + returns).rolling(window).apply(np.prod, raw=True) - 1
+    roll = roll.dropna().sort_values()
+    picked: list[Any] = []
+    out = []
+    positions = {d: i for i, d in enumerate(returns.index)}
+    for date, value in roll.items():
+        pos = positions[date]
+        if all(abs(pos - positions[p]) >= gap for p in picked):
+            picked.append(date)
+            out.append({"end": str(date.date()) if hasattr(date, "date") else str(date),
+                        "start": str(returns.index[pos - window + 1].date()) if hasattr(returns.index[0], "date") else str(returns.index[pos - window + 1]),
+                        "return": float(value)})
+        if len(out) >= top_n:
+            break
+    return out
+
+
+def scenarios_from_history(asset_returns: pd.DataFrame, anchor: str, window: int = 21, top_n: int = 3) -> list[StressScenario]:
+    """Build stress scenarios from the anchor asset's worst windows, recording every asset's move."""
+    require(anchor in asset_returns.columns, f"anchor '{anchor}' not in returns")
+    windows = worst_historical_windows(asset_returns[anchor], window, top_n)
+    out = []
+    for w in windows:
+        sl = asset_returns.loc[w["start"]:w["end"]]
+        moves = ((1 + sl).prod() - 1).to_dict()
+        out.append(StressScenario(f"{anchor} drawdown ending {w['end']}", {k: float(v) for k, v in moves.items()},
+                                  f"Replay of the {window}-day window {w['start']} to {w['end']}.", True))
+    return out
+
+
+# =============================================================================
+# SECTION 172. TICK AGGREGATION
+# =============================================================================
+
+
+def ticks_to_bars(timestamps: Sequence[Any], prices: ArrayLike, sizes: ArrayLike, interval: str = "1min") -> pd.DataFrame:
+    """Aggregate trade ticks into OHLCV bars with VWAP and trade counts."""
+    p = as_array(prices, "prices")
+    s = as_array(sizes, "sizes")
+    ensure_same_length(p, s, names=["prices", "sizes"])
+    frame = pd.DataFrame({"price": p, "size": s, "pv": p * s}, index=pd.to_datetime(list(timestamps)))
+    grouped = frame.resample(interval)
+    bars = grouped["price"].ohlc()
+    bars["volume"] = grouped["size"].sum()
+    bars["vwap"] = grouped["pv"].sum() / bars["volume"].replace(0, np.nan)
+    bars["trades"] = grouped["price"].count()
+    return bars.dropna(subset=["open"])
+
+
+def volume_bars(prices: ArrayLike, sizes: ArrayLike, bar_volume: float) -> pd.DataFrame:
+    """Bars that close every ``bar_volume`` units traded (information-driven sampling)."""
+    p = as_array(prices, "prices")
+    s = as_array(sizes, "sizes")
+    rows, cur = [], None
+    acc = 0.0
+    for price, size in zip(p, s):
+        if cur is None:
+            cur = {"open": price, "high": price, "low": price, "close": price, "volume": 0.0}
+        cur["high"] = max(cur["high"], price)
+        cur["low"] = min(cur["low"], price)
+        cur["close"] = price
+        cur["volume"] += size
+        acc += size
+        if acc >= bar_volume:
+            rows.append(cur)
+            cur, acc = None, 0.0
+    return pd.DataFrame(rows)
+
+
+# =============================================================================
+# SECTION 173. DOMAIN EVENT BUS
+# =============================================================================
+
+
+@dataclass
+class DomainEvent(ResultBase):
+    name: str
+    payload: dict[str, Any]
+    event_id: str
+    occurred_at: str
+    actor_id: Optional[str] = None
+
+
+class EventBus:
+    """In-process publish/subscribe bus for platform events (e.g. ``portfolio.updated``).
+
+    Subscribers may use ``*`` wildcards; handler failures are isolated and
+    recorded so one bad subscriber cannot break publishing.
+    """
+
+    def __init__(self) -> None:
+        self._subs: dict[str, list[Callable[[DomainEvent], None]]] = defaultdict(list)
+        self.failures: list[dict[str, Any]] = []
+        self.history: deque[DomainEvent] = deque(maxlen=1000)
+
+    def subscribe(self, pattern: str, handler: Callable[[DomainEvent], None]) -> None:
+        self._subs[pattern].append(handler)
+
+    def unsubscribe(self, pattern: str, handler: Callable[[DomainEvent], None]) -> None:
+        if handler in self._subs.get(pattern, []):
+            self._subs[pattern].remove(handler)
+
+    @staticmethod
+    def _matches(pattern: str, name: str) -> bool:
+        regex = "^" + re.escape(pattern).replace(r"\*", "[^.]*").replace(r"\.\*\*", r"(\..*)?") + "$"
+        return re.match(regex, name) is not None
+
+    def publish(self, name: str, payload: Optional[Mapping[str, Any]] = None, actor_id: Optional[str] = None) -> DomainEvent:
+        event = DomainEvent(name, dict(payload or {}), str(uuid.uuid4()), _dt.datetime.now(_dt.timezone.utc).isoformat(), actor_id)
+        self.history.append(event)
+        for pattern, handlers in list(self._subs.items()):
+            if self._matches(pattern, name):
+                for h in list(handlers):
+                    try:
+                        h(event)
+                    except Exception as exc:  # noqa: BLE001 - isolate subscribers
+                        self.failures.append({"event": name, "handler": getattr(h, "__name__", str(h)), "error": str(exc)})
+        return event
+
+
+# =============================================================================
+# SECTION 174. ENGINE CONFIGURATION AND FEATURE FLAGS
+# =============================================================================
+
+
+@dataclass
+class EngineConfig(ResultBase):
+    risk_free_rate: float = DEFAULT_RISK_FREE_RATE
+    trading_days: int = TRADING_DAYS_PER_YEAR
+    default_confidence: float = DEFAULT_CONFIDENCE
+    max_simulation_paths: int = 200_000
+    cache_ttl_seconds: float = 300.0
+    default_covariance_method: str = "ledoit_wolf"
+    features: dict[str, bool] = field(default_factory=lambda: {
+        "ai_assistant": True, "ml_forecasting": True, "crypto_analytics": True, "defi_analytics": False,
+        "structured_products": True, "scheduled_reports": True})
+
+    def validate(self) -> None:
+        ensure_in_range(self.risk_free_rate, -0.05, 0.25, "risk_free_rate")
+        require(self.trading_days in (252, 260, 365), "trading_days must be 252, 260 or 365")
+        ensure_probability(self.default_confidence, "default_confidence")
+        ensure_int(self.max_simulation_paths, "max_simulation_paths", minimum=1_000)
+        require(self.default_covariance_method in {"sample", "ewma", "ledoit_wolf", "constant_correlation", "oas"},
+                "unknown covariance method")
+
+    def enabled(self, feature: str) -> bool:
+        return bool(self.features.get(feature, False))
+
+    @classmethod
+    def from_mapping(cls, data: Mapping[str, Any]) -> "EngineConfig":
+        names = {f.name for f in dataclasses.fields(cls)}
+        unknown = set(data) - names
+        require(not unknown, "unknown configuration keys", keys=sorted(unknown))
+        cfg = cls(**{k: v for k, v in data.items()})
+        cfg.validate()
+        return cfg
+
+
+def require_feature(config: EngineConfig, feature: str) -> None:
+    """Raise :class:`PermissionDenied` when a feature flag is off."""
+    if not config.enabled(feature):
+        raise PermissionDenied(f"feature '{feature}' is disabled on this deployment")
+
+
+# =============================================================================
+# SECTION 175. CORRELATION REGIMES
+# =============================================================================
+
+
+def rolling_average_correlation(returns: pd.DataFrame, window: int = 63) -> pd.Series:
+    """Average pairwise correlation through time (a market fragility gauge)."""
+    require(len(returns) > window and returns.shape[1] >= 2, "need more data or assets")
+    values = {}
+    for end in range(window, len(returns) + 1):
+        c = returns.iloc[end - window:end].corr().to_numpy()
+        values[returns.index[end - 1]] = average_correlation(c)
+    return pd.Series(values)
+
+
+def correlation_regime(returns: pd.DataFrame, window: int = 63) -> dict[str, Any]:
+    """Current average correlation versus its history with a regime label."""
+    series = rolling_average_correlation(returns, window)
+    current = float(series.iloc[-1])
+    pct = float((series < current).mean() * 100)
+    label = "crisis-like (diversification failing)" if pct > 90 else "elevated" if pct > 70 else "low (dispersion)" if pct < 20 else "normal"
+    return {"current": current, "percentile": pct, "regime": label, "history_mean": float(series.mean())}
+
+
+# =============================================================================
+# SECTION 176. ECONOMIC CALENDAR EVENTS
+# =============================================================================
+
+
+@dataclass
+class EconomicEvent(ResultBase):
+    name: str
+    date: str
+    actual: Optional[float] = None
+    consensus: Optional[float] = None
+    previous: Optional[float] = None
+    importance: str = "medium"
+
+    @property
+    def surprise(self) -> Optional[float]:
+        if self.actual is None or self.consensus is None:
+            return None
+        return self.actual - self.consensus
+
+
+def event_impact_study(events: Sequence[EconomicEvent], prices: pd.Series, horizon: int = 1) -> dict[str, Any]:
+    """Average market reaction to event surprises (regression of returns on standardised surprise)."""
+    rows = []
+    idx = prices.index
+    for ev in events:
+        if ev.surprise is None:
+            continue
+        d = pd.Timestamp(parse_date(ev.date))
+        pos = idx.searchsorted(d)
+        if pos == 0 or pos + horizon >= len(idx):
+            continue
+        ret = float(prices.iloc[pos + horizon - 1] / prices.iloc[pos - 1] - 1)
+        rows.append((ev.surprise, ret))
+    require(len(rows) >= 5, "need at least five events with surprises and price data")
+    s = np.array([r[0] for r in rows])
+    r = np.array([r[1] for r in rows])
+    reg = ols(r, zscore(s).reshape(-1, 1), names=["surprise_z"], keep_residuals=False)
+    return {"events": len(rows), "return_per_sigma_surprise": reg.coefficients["surprise_z"], "t_stat": reg.t_stats["surprise_z"],
+            "average_abs_move": float(np.mean(np.abs(r)))}
+
+
+def upcoming_events(events: Sequence[EconomicEvent], as_of: str, days: int = 7, min_importance: str = "medium") -> list[EconomicEvent]:
+    """Events within the next ``days`` at or above an importance level."""
+    levels = {"low": 0, "medium": 1, "high": 2}
+    start = parse_date(as_of)
+    end = start + _dt.timedelta(days=days)
+    return sorted([e for e in events if start <= parse_date(e.date) <= end and levels[e.importance] >= levels[min_importance]],
+                  key=lambda e: e.date)
