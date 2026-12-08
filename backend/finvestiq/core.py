@@ -4517,3 +4517,191 @@ def returns_frame_from_prices(prices: pd.DataFrame, *, log: bool = False) -> pd.
     require(bool((prices > 0).all().all()), "prices must be positive")
     out = np.log(prices / prices.shift(1)) if log else prices.pct_change()
     return out.iloc[1:]
+
+
+# =============================================================================
+# SECTION 20. PROBABILITY DISTRIBUTIONS
+# =============================================================================
+
+
+@dataclass
+class DistributionFit(ResultBase):
+    name: str
+    params: dict[str, float]
+    log_likelihood: float
+    aic: float
+    bic: float
+    ks_statistic: float
+    ks_p_value: float
+
+
+_DISTRIBUTIONS: dict[str, Any] = {
+    "normal": sstats.norm,
+    "student_t": sstats.t,
+    "laplace": sstats.laplace,
+    "logistic": sstats.logistic,
+    "skew_normal": sstats.skewnorm,
+    "cauchy": sstats.cauchy,
+    "lognormal": sstats.lognorm,
+    "gamma": sstats.gamma,
+}
+
+
+def fit_distribution(values: ArrayLike, name: str = "normal") -> DistributionFit:
+    """Maximum likelihood fit of a named distribution with goodness of fit."""
+    x = as_array(values, "values", min_length=10)
+    require(name in _DISTRIBUTIONS, f"unknown distribution '{name}'", allowed=sorted(_DISTRIBUTIONS))
+    dist = _DISTRIBUTIONS[name]
+    if name in {"lognormal", "gamma"}:
+        require(bool(np.all(x > 0)), f"{name} requires strictly positive data")
+        params = dist.fit(x, floc=0)
+    else:
+        params = dist.fit(x)
+    ll = float(np.sum(dist.logpdf(x, *params)))
+    k = len(params) - (1 if name in {"lognormal", "gamma"} else 0)
+    n = len(x)
+    ks = sstats.kstest(x, dist.cdf, args=params)
+    names = (dist.shapes.split(", ") if dist.shapes else []) + ["loc", "scale"]
+    return DistributionFit(
+        name=name,
+        params={nm: float(v) for nm, v in zip(names, params)},
+        log_likelihood=ll,
+        aic=2 * k - 2 * ll,
+        bic=k * math.log(n) - 2 * ll,
+        ks_statistic=float(ks.statistic),
+        ks_p_value=float(ks.pvalue),
+    )
+
+
+def best_fit_distribution(values: ArrayLike, candidates: Optional[Sequence[str]] = None) -> list[DistributionFit]:
+    """Fit several distributions and rank them by AIC (best first)."""
+    names = candidates or ["normal", "student_t", "laplace", "logistic", "skew_normal"]
+    fits = []
+    for name in names:
+        try:
+            fits.append(fit_distribution(values, name))
+        except (ValidationError, RuntimeError, ValueError, FloatingPointError):
+            logger.debug("distribution %s failed to fit", name)
+    require(bool(fits), "no distribution could be fitted")
+    return sorted(fits, key=lambda f: f.aic)
+
+
+def normal_probability(mean: float, std: float, *, below: Optional[float] = None,
+                       above: Optional[float] = None) -> float:
+    """P(X < below), P(X > above) or P(below < X < above) for a normal variable."""
+    ensure_positive(std, "std")
+    lo = sstats.norm.cdf(below, mean, std) if below is not None else None
+    hi = sstats.norm.sf(above, mean, std) if above is not None else None
+    if below is not None and above is not None:
+        require(above <= below, "interval requires above <= below")
+        return float(sstats.norm.cdf(below, mean, std) - sstats.norm.cdf(above, mean, std))
+    if lo is not None:
+        return float(lo)
+    if hi is not None:
+        return float(hi)
+    raise ValidationError("provide below and/or above")
+
+
+def probability_of_loss(expected_return: float, volatility: float, horizon_years: float = 1.0,
+                        *, lognormal: bool = True) -> float:
+    """Probability that an investment has a negative return over a horizon."""
+    ensure_positive(volatility, "volatility")
+    ensure_positive(horizon_years, "horizon_years")
+    if lognormal:
+        mu = (expected_return - 0.5 * volatility**2) * horizon_years
+        sd = volatility * math.sqrt(horizon_years)
+        return float(sstats.norm.cdf(-mu / sd))
+    return float(sstats.norm.cdf(0, expected_return * horizon_years, volatility * math.sqrt(horizon_years)))
+
+
+def shortfall_probability(expected_return: float, volatility: float, target_return: float,
+                          horizon_years: float = 1.0) -> float:
+    """Probability the annualised return over the horizon falls below a target (lognormal)."""
+    mu = expected_return - 0.5 * volatility**2
+    target_log = math.log1p(target_return)
+    z = (target_log - mu) * math.sqrt(horizon_years) / volatility
+    return float(sstats.norm.cdf(z))
+
+
+def lognormal_price_distribution(spot: float, drift: float, vol: float, t: float) -> dict[str, float]:
+    """Moments and percentiles of a GBM price at time t."""
+    ensure_positive(spot, "spot")
+    mu = math.log(spot) + (drift - 0.5 * vol**2) * t
+    sd = vol * math.sqrt(t)
+    pct = {f"p{int(p * 100):02d}": float(math.exp(mu + sd * sstats.norm.ppf(p)))
+           for p in (0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99)}
+    return {
+        "mean": float(spot * math.exp(drift * t)),
+        "median": float(math.exp(mu)),
+        "mode": float(math.exp(mu - sd**2)),
+        "std": float(spot * math.exp(drift * t) * math.sqrt(math.exp(sd**2) - 1)),
+        **pct,
+    }
+
+
+def cornish_fisher_quantile(alpha: float, skew: float, excess_kurt: float) -> float:
+    """Cornish-Fisher adjusted standard normal quantile."""
+    z = sstats.norm.ppf(alpha)
+    return float(
+        z
+        + (z**2 - 1) * skew / 6
+        + (z**3 - 3 * z) * excess_kurt / 24
+        - (2 * z**3 - 5 * z) * skew**2 / 36
+    )
+
+
+def student_t_scaled_quantile(alpha: float, dof: float) -> float:
+    """Quantile of a t distribution rescaled to unit variance."""
+    require(dof > 2, "degrees of freedom must exceed 2 for finite variance")
+    return float(sstats.t.ppf(alpha, dof) * math.sqrt((dof - 2) / dof))
+
+
+def empirical_cdf(values: ArrayLike) -> tuple[np.ndarray, np.ndarray]:
+    """Sorted values and their empirical cumulative probabilities."""
+    x = np.sort(as_array(values, "values"))
+    return x, np.arange(1, len(x) + 1) / len(x)
+
+
+def kernel_density(values: ArrayLike, points: int = 200) -> dict[str, list[float]]:
+    """Gaussian kernel density estimate on an even grid."""
+    x = as_array(values, "values", min_length=5)
+    require(float(x.std()) > 0, "values are constant")
+    kde = sstats.gaussian_kde(x)
+    grid = np.linspace(x.min() - x.std(), x.max() + x.std(), points)
+    return {"x": grid.tolist(), "density": kde(grid).tolist()}
+
+
+def tail_index_hill(values: ArrayLike, tail_fraction: float = 0.05) -> float:
+    """Hill estimator of the tail index of losses (larger means thinner tails)."""
+    x = as_array(values, "values", min_length=50)
+    losses = np.sort(-x[x < 0])[::-1]
+    k = max(int(len(x) * tail_fraction), 5)
+    require(len(losses) > k, "not enough losses to estimate the tail index")
+    top = losses[: k + 1]
+    return float(1.0 / np.mean(np.log(top[:-1] / top[-1])))
+
+
+def generalized_pareto_tail(values: ArrayLike, threshold_quantile: float = 0.95) -> dict[str, float]:
+    """Peaks-over-threshold GPD fit on the loss tail (extreme value theory)."""
+    x = as_array(values, "values", min_length=100)
+    losses = -x
+    u = float(np.quantile(losses, threshold_quantile))
+    exceed = losses[losses > u] - u
+    require(len(exceed) >= 10, "too few exceedances for a GPD fit")
+    shape, _, scale = sstats.genpareto.fit(exceed, floc=0)
+    return {"threshold": u, "shape": float(shape), "scale": float(scale),
+            "exceedances": int(len(exceed)), "exceedance_rate": float(len(exceed) / len(x))}
+
+
+def evt_var(values: ArrayLike, confidence: float = 0.99, threshold_quantile: float = 0.95) -> dict[str, float]:
+    """VaR and ES from the GPD tail fit."""
+    ensure_probability(confidence, "confidence")
+    tail = generalized_pareto_tail(values, threshold_quantile)
+    xi, beta, u, rate = tail["shape"], tail["scale"], tail["threshold"], tail["exceedance_rate"]
+    q = 1 - confidence
+    if abs(xi) < 1e-8:
+        var = u + beta * math.log(rate / q)
+    else:
+        var = u + beta / xi * ((q / rate) ** (-xi) - 1)
+    es = (var + beta - xi * u) / (1 - xi) if xi < 1 else float("inf")
+    return {"var": float(var), "expected_shortfall": float(es), **tail}
