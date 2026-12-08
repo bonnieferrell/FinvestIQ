@@ -10914,3 +10914,490 @@ def compute_indicators(data: Union[pd.DataFrame, Mapping[str, ArrayLike]], indic
         else:
             raise ValidationError(f"unknown indicator '{name}'", details={"available": sorted(INDICATOR_CATALOG)})
     return out
+
+
+# =============================================================================
+# SECTION 54. TREND AND REGIME DETECTION
+# =============================================================================
+
+
+class TrendDirection(str, enum.Enum):
+    STRONG_UP = "strong uptrend"
+    UP = "uptrend"
+    SIDEWAYS = "sideways"
+    DOWN = "downtrend"
+    STRONG_DOWN = "strong downtrend"
+
+
+@dataclass
+class TrendAssessment(ResultBase):
+    direction: TrendDirection
+    score: float
+    slope_annualized: float
+    r_squared: float
+    above_sma_50: Optional[bool]
+    above_sma_200: Optional[bool]
+    golden_cross: Optional[bool]
+    adx: Optional[float]
+    signals: list[str]
+
+
+def linear_trend_strength(close: ArrayLike, window: int = 63) -> dict[str, float]:
+    """Regression slope of log prices over a window with R-squared."""
+    c = as_array(close, "close", min_length=window)
+    y = np.log(c[-window:])
+    t = np.arange(window, dtype=float)
+    slope, intercept, r, p, se = sstats.linregress(t, y)
+    return {"slope_per_period": float(slope), "slope_annualized": float(math.expm1(slope * TRADING_DAYS_PER_YEAR)),
+            "r_squared": float(r**2), "p_value": float(p),
+            "t_stat": float(slope / se) if se > 0 else float("nan")}
+
+
+def detect_trend(close: ArrayLike, high: Optional[ArrayLike] = None, low: Optional[ArrayLike] = None) -> TrendAssessment:
+    """Multi-signal trend classification combining regression, MAs and ADX."""
+    c = as_array(close, "close", min_length=30)
+    signals: list[str] = []
+    window = min(63, len(c))
+    lt = linear_trend_strength(c, window)
+    score = clamp(lt["slope_annualized"] / 0.3, -1, 1) * lt["r_squared"] * 50
+    s50 = sma(c, 50)[-1] if len(c) >= 50 else float("nan")
+    s200 = sma(c, 200)[-1] if len(c) >= 200 else float("nan")
+    above50 = bool(c[-1] > s50) if math.isfinite(s50) else None
+    above200 = bool(c[-1] > s200) if math.isfinite(s200) else None
+    golden = bool(s50 > s200) if math.isfinite(s50) and math.isfinite(s200) else None
+    if above50 is not None:
+        score += 12.5 if above50 else -12.5
+        signals.append("price above 50-day average" if above50 else "price below 50-day average")
+    if above200 is not None:
+        score += 12.5 if above200 else -12.5
+        signals.append("price above 200-day average" if above200 else "price below 200-day average")
+    if golden is not None:
+        score += 10 if golden else -10
+        signals.append("golden cross in place" if golden else "death cross in place")
+    adx_val: Optional[float] = None
+    if high is not None and low is not None and len(c) > 30:
+        a = adx(high, low, c)
+        adx_val = float(a["adx"][-1]) if math.isfinite(a["adx"][-1]) else None
+        if adx_val is not None:
+            if adx_val > 25:
+                signals.append(f"ADX {adx_val:.0f} confirms a trending market")
+                score *= 1.2
+            elif adx_val < 20:
+                signals.append(f"ADX {adx_val:.0f} indicates a range-bound market")
+                score *= 0.7
+    score = clamp(score, -100, 100)
+    if score > 50:
+        direction = TrendDirection.STRONG_UP
+    elif score > 15:
+        direction = TrendDirection.UP
+    elif score < -50:
+        direction = TrendDirection.STRONG_DOWN
+    elif score < -15:
+        direction = TrendDirection.DOWN
+    else:
+        direction = TrendDirection.SIDEWAYS
+    return TrendAssessment(direction, float(score), lt["slope_annualized"], lt["r_squared"], above50, above200,
+                           golden, adx_val, signals)
+
+
+def crossover_events(fast: ArrayLike, slow: ArrayLike) -> list[dict[str, Any]]:
+    """Indices where ``fast`` crosses above (bullish) or below (bearish) ``slow``."""
+    f = np.asarray(fast, dtype=float)
+    s = np.asarray(slow, dtype=float)
+    require(len(f) == len(s), "series must align")
+    events = []
+    for i in range(1, len(f)):
+        if not all(math.isfinite(v) for v in (f[i], s[i], f[i - 1], s[i - 1])):
+            continue
+        if f[i - 1] <= s[i - 1] and f[i] > s[i]:
+            events.append({"index": i, "type": "bullish"})
+        elif f[i - 1] >= s[i - 1] and f[i] < s[i]:
+            events.append({"index": i, "type": "bearish"})
+    return events
+
+
+def find_pivots(values: ArrayLike, order: int = 5) -> dict[str, list[int]]:
+    """Local maxima and minima that dominate ``order`` points on each side."""
+    x = as_array(values, "values")
+    highs, lows = [], []
+    for i in range(order, len(x) - order):
+        window = x[i - order : i + order + 1]
+        if x[i] == window.max() and np.argmax(window) == order:
+            highs.append(i)
+        if x[i] == window.min() and np.argmin(window) == order:
+            lows.append(i)
+    return {"highs": highs, "lows": lows}
+
+
+def support_resistance_levels(high: ArrayLike, low: ArrayLike, close: ArrayLike, *, order: int = 5,
+                              tolerance: float = 0.015, max_levels: int = 6) -> dict[str, list[dict[str, float]]]:
+    """Cluster pivot points into horizontal support and resistance levels."""
+    h, lo, c = as_array(high, "high"), as_array(low, "low"), as_array(close, "close")
+    piv_h = find_pivots(h, order)["highs"]
+    piv_l = find_pivots(lo, order)["lows"]
+    points = [(h[i], i) for i in piv_h] + [(lo[i], i) for i in piv_l]
+    points.sort()
+    clusters: list[list[tuple[float, int]]] = []
+    for price, idx in points:
+        if clusters and abs(price / np.mean([p for p, _ in clusters[-1]]) - 1) <= tolerance:
+            clusters[-1].append((price, idx))
+        else:
+            clusters.append([(price, idx)])
+    last = float(c[-1])
+    levels = []
+    for cl in clusters:
+        level = float(np.mean([p for p, _ in cl]))
+        levels.append({"level": level, "touches": len(cl), "last_touch": max(i for _, i in cl),
+                       "distance_pct": level / last - 1})
+    levels.sort(key=lambda lv: (-lv["touches"], abs(lv["distance_pct"])))
+    support = sorted([lv for lv in levels if lv["level"] < last], key=lambda lv: -lv["level"])[:max_levels]
+    resistance = sorted([lv for lv in levels if lv["level"] >= last], key=lambda lv: lv["level"])[:max_levels]
+    return {"support": support, "resistance": resistance}
+
+
+def pivot_points(high: float, low: float, close: float, method: str = "classic") -> dict[str, float]:
+    """Floor-trader pivot points for the next session."""
+    p = (high + low + close) / 3
+    rng = high - low
+    if method == "classic":
+        return {"pivot": p, "r1": 2 * p - low, "s1": 2 * p - high, "r2": p + rng, "s2": p - rng,
+                "r3": high + 2 * (p - low), "s3": low - 2 * (high - p)}
+    if method == "fibonacci":
+        return {"pivot": p, "r1": p + 0.382 * rng, "s1": p - 0.382 * rng, "r2": p + 0.618 * rng,
+                "s2": p - 0.618 * rng, "r3": p + rng, "s3": p - rng}
+    if method == "camarilla":
+        return {"pivot": p, "r1": close + rng * 1.1 / 12, "s1": close - rng * 1.1 / 12,
+                "r2": close + rng * 1.1 / 6, "s2": close - rng * 1.1 / 6,
+                "r3": close + rng * 1.1 / 4, "s3": close - rng * 1.1 / 4}
+    raise ValidationError(f"unknown pivot method '{method}'")
+
+
+def fibonacci_retracements(swing_high: float, swing_low: float, uptrend: bool = True) -> dict[str, float]:
+    """Standard Fibonacci retracement levels for a swing."""
+    rng = swing_high - swing_low
+    require(rng > 0, "swing high must exceed swing low")
+    ratios = [0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0]
+    if uptrend:
+        return {f"{r:.3f}": swing_high - r * rng for r in ratios}
+    return {f"{r:.3f}": swing_low + r * rng for r in ratios}
+
+
+def detect_divergence(close: ArrayLike, oscillator: ArrayLike, order: int = 5, lookback: int = 60) -> list[dict[str, Any]]:
+    """Regular bullish/bearish divergences between price and an oscillator."""
+    c = as_array(close, "close")
+    o = np.asarray(oscillator, dtype=float)
+    start = max(0, len(c) - lookback)
+    piv = find_pivots(c[start:], order)
+    out = []
+    for kind, idxs in (("bearish", piv["highs"]), ("bullish", piv["lows"])):
+        for a, b in zip(idxs, idxs[1:]):
+            ia, ib = a + start, b + start
+            if not (math.isfinite(o[ia]) and math.isfinite(o[ib])):
+                continue
+            if kind == "bearish" and c[ib] > c[ia] and o[ib] < o[ia]:
+                out.append({"type": kind, "from": ia, "to": ib})
+            if kind == "bullish" and c[ib] < c[ia] and o[ib] > o[ia]:
+                out.append({"type": kind, "from": ia, "to": ib})
+    return out
+
+
+def hidden_markov_regimes(returns: ArrayLike, n_states: int = 2, max_iter: int = 200, tol: float = 1e-6,
+                          seed: int = 0) -> dict[str, Any]:
+    """Gaussian hidden Markov model fitted with Baum-Welch (EM).
+
+    States are re-ordered by volatility so that state 0 is the calmest.
+    """
+    x = as_array(returns, "returns", min_length=50)
+    n, k = len(x), n_states
+    rng = np.random.default_rng(seed)
+    qs = np.quantile(x, np.linspace(0.2, 0.8, k))
+    mu = qs + rng.normal(0, 1e-6, k)
+    sd = np.full(k, x.std()) * np.linspace(0.6, 1.6, k)
+    trans = np.full((k, k), 0.05 / max(k - 1, 1))
+    np.fill_diagonal(trans, 0.95)
+    pi = np.full(k, 1.0 / k)
+    prev_ll = -np.inf
+    for _ in range(max_iter):
+        b = sstats.norm.pdf(x[:, None], mu, sd) + 1e-300
+        alpha = np.empty((n, k))
+        scale = np.empty(n)
+        alpha[0] = pi * b[0]
+        scale[0] = alpha[0].sum()
+        alpha[0] /= scale[0]
+        for t in range(1, n):
+            alpha[t] = (alpha[t - 1] @ trans) * b[t]
+            scale[t] = alpha[t].sum()
+            alpha[t] /= scale[t]
+        beta = np.empty((n, k))
+        beta[-1] = 1.0
+        for t in range(n - 2, -1, -1):
+            beta[t] = trans @ (b[t + 1] * beta[t + 1]) / scale[t + 1]
+        gamma = alpha * beta
+        gamma /= gamma.sum(axis=1, keepdims=True)
+        xi_sum = np.zeros((k, k))
+        for t in range(n - 1):
+            xi = alpha[t][:, None] * trans * (b[t + 1] * beta[t + 1])[None, :] / scale[t + 1]
+            xi_sum += xi
+        pi = gamma[0]
+        trans = xi_sum / xi_sum.sum(axis=1, keepdims=True)
+        weights = gamma.sum(axis=0)
+        mu = (gamma * x[:, None]).sum(axis=0) / weights
+        sd = np.sqrt((gamma * (x[:, None] - mu) ** 2).sum(axis=0) / weights) + 1e-12
+        ll = float(np.sum(np.log(scale)))
+        if abs(ll - prev_ll) < tol:
+            break
+        prev_ll = ll
+    order = np.argsort(sd)
+    mu, sd = mu[order], sd[order]
+    trans = trans[np.ix_(order, order)]
+    gamma = gamma[:, order]
+    states = gamma.argmax(axis=1)
+    expected_duration = 1 / np.maximum(1 - np.diag(trans), 1e-12)
+    return {"means": mu.tolist(), "volatilities": sd.tolist(), "transition_matrix": trans.tolist(),
+            "state_probabilities": gamma.tolist(), "states": states.tolist(), "current_state": int(states[-1]),
+            "current_probabilities": gamma[-1].tolist(), "expected_durations": expected_duration.tolist(),
+            "log_likelihood": prev_ll}
+
+
+def market_regime(close: ArrayLike, returns: Optional[ArrayLike] = None) -> dict[str, Any]:
+    """Label the market regime as bull/bear and calm/volatile."""
+    c = as_array(close, "close", min_length=60)
+    r = log_returns(c) if returns is None else as_array(returns, "returns")
+    trend = detect_trend(c)
+    vol = volatility_regime(r, 21, min(252, len(r)))
+    bull = trend.direction in (TrendDirection.UP, TrendDirection.STRONG_UP)
+    bear = trend.direction in (TrendDirection.DOWN, TrendDirection.STRONG_DOWN)
+    label = ("bull" if bull else "bear" if bear else "range") + "-" + ("volatile" if vol["regime"] in ("elevated", "stressed") else "calm")
+    return {"regime": label, "trend": trend.direction.value, "volatility_regime": vol["regime"],
+            "trend_score": trend.score, "short_vol": vol["short_vol"], "long_vol": vol["long_vol"]}
+
+
+def candlestick_patterns(open_: ArrayLike, high: ArrayLike, low: ArrayLike, close: ArrayLike) -> list[dict[str, Any]]:
+    """Detect common single and two-bar candlestick patterns."""
+    o, h, lo, c = (as_array(v, n) for v, n in ((open_, "open"), (high, "high"), (low, "low"), (close, "close")))
+    out = []
+    for i in range(len(c)):
+        body = abs(c[i] - o[i])
+        rng = h[i] - lo[i]
+        if rng <= 0:
+            continue
+        upper = h[i] - max(c[i], o[i])
+        lower = min(c[i], o[i]) - lo[i]
+        if body <= 0.1 * rng:
+            out.append({"index": i, "pattern": "doji", "bias": "neutral"})
+        elif lower >= 2 * body and upper <= 0.3 * body:
+            out.append({"index": i, "pattern": "hammer", "bias": "bullish"})
+        elif upper >= 2 * body and lower <= 0.3 * body:
+            out.append({"index": i, "pattern": "shooting star", "bias": "bearish"})
+        if i > 0:
+            prev_body = abs(c[i - 1] - o[i - 1])
+            if c[i - 1] < o[i - 1] and c[i] > o[i] and o[i] <= c[i - 1] and c[i] >= o[i - 1] and body > prev_body:
+                out.append({"index": i, "pattern": "bullish engulfing", "bias": "bullish"})
+            if c[i - 1] > o[i - 1] and c[i] < o[i] and o[i] >= c[i - 1] and c[i] <= o[i - 1] and body > prev_body:
+                out.append({"index": i, "pattern": "bearish engulfing", "bias": "bearish"})
+    return out
+
+
+# =============================================================================
+# SECTION 55. EQUITY MARKET ANALYSIS
+# =============================================================================
+
+
+@dataclass
+class EquitySnapshot(ResultBase):
+    symbol: str
+    last_price: float
+    change_1d: float
+    change_1w: float
+    change_1m: float
+    change_3m: float
+    change_ytd: Optional[float]
+    change_1y: Optional[float]
+    high_52w: float
+    low_52w: float
+    distance_from_high: float
+    volatility_30d: float
+    volatility_1y: float
+    beta: Optional[float]
+    rsi_14: float
+    trend: str
+    regime: str
+    average_volume: Optional[float]
+    signals: list[str]
+
+
+def _period_change(c: np.ndarray, periods: int) -> float:
+    return float(c[-1] / c[-periods - 1] - 1) if len(c) > periods else float("nan")
+
+
+def analyze_equity(symbol: str, ohlcv: Union[pd.DataFrame, Mapping[str, ArrayLike]], *,
+                   market_close: Optional[ArrayLike] = None, dates: Optional[Sequence[Any]] = None) -> EquitySnapshot:
+    """Price action, momentum, volatility and trend profile for a stock."""
+    f = ohlc_frame(ohlcv)
+    c = f["close"].to_numpy(float)
+    require(len(c) >= 30, "at least 30 observations are required")
+    r = log_returns(c)
+    window = min(252, len(c))
+    hi = float(f["high"].to_numpy(float)[-window:].max())
+    lo = float(f["low"].to_numpy(float)[-window:].min())
+    beta = None
+    if market_close is not None:
+        m = as_array(market_close, "market_close")
+        n = min(len(m), len(c), 253)
+        beta = estimate_beta(simple_returns(c[-n:]), simple_returns(m[-n:]))["beta"]
+    ytd = None
+    if dates is not None:
+        idx = pd.DatetimeIndex(pd.to_datetime(list(dates)))
+        this_year = idx.year == idx[-1].year
+        first = int(np.argmax(this_year))
+        base = first - 1 if first > 0 else first
+        ytd = float(c[-1] / c[base] - 1)
+    trend = detect_trend(c, f["high"].to_numpy(float), f["low"].to_numpy(float))
+    rsi_val = float(rsi(c)[-1])
+    signals = list(trend.signals)
+    if rsi_val > 70:
+        signals.append(f"RSI {rsi_val:.0f}: overbought")
+    elif rsi_val < 30:
+        signals.append(f"RSI {rsi_val:.0f}: oversold")
+    m = macd(c)
+    if len(c) > 35 and math.isfinite(m["histogram"][-1]) and math.isfinite(m["histogram"][-2]):
+        if m["histogram"][-2] < 0 < m["histogram"][-1]:
+            signals.append("MACD bullish crossover")
+        elif m["histogram"][-2] > 0 > m["histogram"][-1]:
+            signals.append("MACD bearish crossover")
+    bb = bollinger_bands(c)
+    if math.isfinite(bb["percent_b"][-1]):
+        if bb["percent_b"][-1] > 1:
+            signals.append("close above the upper Bollinger Band")
+        elif bb["percent_b"][-1] < 0:
+            signals.append("close below the lower Bollinger Band")
+    vol_series = f["volume"].to_numpy(float)
+    avg_vol = float(vol_series[-20:].mean()) if vol_series.any() else None
+    return EquitySnapshot(
+        symbol=symbol.upper(),
+        last_price=float(c[-1]),
+        change_1d=_period_change(c, 1),
+        change_1w=_period_change(c, 5),
+        change_1m=_period_change(c, 21),
+        change_3m=_period_change(c, 63),
+        change_ytd=ytd,
+        change_1y=_period_change(c, 252) if len(c) > 252 else None,
+        high_52w=hi,
+        low_52w=lo,
+        distance_from_high=float(c[-1] / hi - 1),
+        volatility_30d=float(r[-21:].std(ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR)),
+        volatility_1y=float(r[-252:].std(ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR)),
+        beta=beta,
+        rsi_14=rsi_val,
+        trend=trend.direction.value,
+        regime=market_regime(c)["regime"] if len(c) >= 60 else "insufficient history",
+        average_volume=avg_vol,
+        signals=signals,
+    )
+
+
+def relative_strength(asset_close: ArrayLike, benchmark_close: ArrayLike, window: int = 63) -> dict[str, Any]:
+    """Relative strength line and its recent momentum versus a benchmark."""
+    a, b = as_array(asset_close, "asset_close"), as_array(benchmark_close, "benchmark_close")
+    n = min(len(a), len(b))
+    rs = a[-n:] / b[-n:]
+    rs = rs / rs[0]
+    change = float(rs[-1] / rs[-min(window, n - 1) - 1] - 1) if n > 1 else 0.0
+    return {"relative_strength": rs.tolist(), "rs_change": change,
+            "outperforming": change > 0, "rs_new_high": bool(rs[-1] >= rs[-min(252, n):].max())}
+
+
+def market_breadth(closes: pd.DataFrame, window: int = 50) -> dict[str, Any]:
+    """Breadth statistics for a universe: advancers, decliners, % above MA, highs/lows."""
+    require(len(closes) > window, "not enough history for breadth")
+    last, prev = closes.iloc[-1], closes.iloc[-2]
+    adv = int((last > prev).sum())
+    dec = int((last < prev).sum())
+    above = float((last > closes.rolling(window).mean().iloc[-1]).mean())
+    hi = float((last >= closes.iloc[-min(252, len(closes)):].max()).mean())
+    lo = float((last <= closes.iloc[-min(252, len(closes)):].min()).mean())
+    daily = np.sign(closes.diff().iloc[1:])
+    ad_line = (daily.clip(lower=0).sum(axis=1) - (-daily.clip(upper=0)).sum(axis=1)).cumsum()
+    return {"advancers": adv, "decliners": dec, "advance_decline_ratio": safe_divide(adv, dec, float("inf")),
+            "pct_above_ma": above, "pct_new_highs": hi, "pct_new_lows": lo,
+            "advance_decline_line": ad_line.tolist()}
+
+
+def sector_rotation(sector_closes: pd.DataFrame, short: int = 21, long: int = 126) -> list[dict[str, Any]]:
+    """Relative rotation style quadrant classification of sectors versus their average."""
+    require(len(sector_closes) > long, "not enough history for sector rotation")
+    bench = sector_closes.mean(axis=1)
+    rows = []
+    for col in sector_closes.columns:
+        rs = sector_closes[col] / bench
+        ratio = float(rs.iloc[-1] / rs.iloc[-long - 1])
+        mom = float(rs.iloc[-1] / rs.iloc[-short - 1])
+        quadrant = ("leading" if ratio >= 1 and mom >= 1 else "weakening" if ratio >= 1 else
+                    "improving" if mom >= 1 else "lagging")
+        rows.append({"sector": col, "relative_strength": ratio, "momentum": mom, "quadrant": quadrant})
+    return sorted(rows, key=lambda r: -r["relative_strength"])
+
+
+def screen_equities(snapshots: Sequence[EquitySnapshot], criteria: Mapping[str, tuple[Optional[float], Optional[float]]]) -> list[EquitySnapshot]:
+    """Filter snapshots by numeric ranges, e.g. ``{"rsi_14": (None, 30)}``."""
+    out = []
+    for snap in snapshots:
+        ok = True
+        for attr, (lo_, hi_) in criteria.items():
+            val = getattr(snap, attr, None)
+            if val is None or not isinstance(val, (int, float)) or not math.isfinite(val):
+                ok = False
+                break
+            if (lo_ is not None and val < lo_) or (hi_ is not None and val > hi_):
+                ok = False
+                break
+        if ok:
+            out.append(snap)
+    return out
+
+
+def earnings_reaction(close: ArrayLike, event_index: int, window: int = 5,
+                      market_close: Optional[ArrayLike] = None) -> dict[str, float]:
+    """Raw and market-adjusted price reaction around an earnings date."""
+    c = as_array(close, "close")
+    require(window <= event_index < len(c) - window, "event window falls outside the data")
+    pre = float(c[event_index - 1])
+    raw_1d = float(c[event_index] / pre - 1)
+    raw_window = float(c[event_index + window] / c[event_index - window] - 1)
+    out = {"day_return": raw_1d, "window_return": raw_window}
+    if market_close is not None:
+        m = as_array(market_close, "market_close")
+        mkt_1d = float(m[event_index] / m[event_index - 1] - 1)
+        mkt_w = float(m[event_index + window] / m[event_index - window] - 1)
+        out.update({"abnormal_day_return": raw_1d - mkt_1d, "abnormal_window_return": raw_window - mkt_w})
+    return out
+
+
+def event_study(asset_returns: ArrayLike, market_returns: ArrayLike, event_indices: Sequence[int],
+                estimation_window: int = 120, event_window: tuple[int, int] = (-5, 5)) -> dict[str, Any]:
+    """Market model event study: average and cumulative abnormal returns with t-stats."""
+    r = as_array(asset_returns, "asset_returns")
+    m = as_array(market_returns, "market_returns")
+    ensure_same_length(r, m, names=["asset", "market"])
+    lo_, hi_ = event_window
+    ars = []
+    for ev in event_indices:
+        est_start = ev + lo_ - estimation_window
+        if est_start < 0 or ev + hi_ >= len(r):
+            continue
+        est = slice(est_start, ev + lo_)
+        beta_info = estimate_beta(r[est], m[est])
+        win = slice(ev + lo_, ev + hi_ + 1)
+        expected = beta_info["alpha"] + beta_info["beta"] * m[win]
+        ars.append(r[win] - expected)
+    require(bool(ars), "no events had enough surrounding data")
+    ar = np.array(ars)
+    aar = ar.mean(axis=0)
+    car = np.cumsum(aar)
+    sd = ar.std(axis=0, ddof=1) if len(ars) > 1 else np.full(ar.shape[1], np.nan)
+    t = aar / (sd / math.sqrt(len(ars)))
+    total_car = ar.sum(axis=1)
+    car_t = float(total_car.mean() / (total_car.std(ddof=1) / math.sqrt(len(ars)))) if len(ars) > 1 else float("nan")
+    return {"events": len(ars), "offsets": list(range(lo_, hi_ + 1)), "average_abnormal_returns": aar.tolist(),
+            "cumulative_abnormal_returns": car.tolist(), "t_statistics": t.tolist(),
+            "total_car": float(total_car.mean()), "car_t_statistic": car_t}
