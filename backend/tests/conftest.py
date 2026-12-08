@@ -18,8 +18,11 @@ STRONG_PASSWORD = "Correct-Horse-Battery-9"
 
 @pytest.fixture()
 def db_url(tmp_path):
-    url = f"sqlite:///{tmp_path / 'test.db'}"
+    """A clean database per test: SQLite by default, or the server named by FINVESTIQ_TEST_DATABASE_URL (CI uses PostgreSQL)."""
+    url = os.environ.get("FINVESTIQ_TEST_DATABASE_URL") or f"sqlite:///{tmp_path / 'test.db'}"
     database.configure(url)
+    if not url.startswith("sqlite"):
+        database.Base.metadata.drop_all(database.engine)
     database.init_db()
     yield url
 
