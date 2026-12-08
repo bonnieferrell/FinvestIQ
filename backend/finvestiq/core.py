@@ -10423,3 +10423,260 @@ def risk_dashboard_payload(report: RiskReport) -> dict[str, Any]:
         "breaches": report.limit_breaches,
         "commentary": report.commentary,
     }
+
+
+# =============================================================================
+# SECTION 52. TECHNICAL INDICATORS: TREND AND MOMENTUM
+# =============================================================================
+
+
+def sma(values: ArrayLike, window: int) -> np.ndarray:
+    """Simple moving average (NaN during warm-up)."""
+    ensure_int(window, "window", minimum=1)
+    x = as_array(values, "values")
+    out = np.full(len(x), np.nan)
+    if len(x) < window:
+        return out
+    csum = np.cumsum(np.insert(x, 0, 0.0))
+    out[window - 1 :] = (csum[window:] - csum[:-window]) / window
+    return out
+
+
+def ema(values: ArrayLike, window: int, *, seed_with_sma: bool = True) -> np.ndarray:
+    """Exponential moving average with alpha = 2 / (window + 1).
+
+    By default the EMA is seeded with the SMA of the first ``window`` values
+    (the convention used by most charting platforms).
+    """
+    ensure_int(window, "window", minimum=1)
+    x = as_array(values, "values")
+    alpha = 2.0 / (window + 1)
+    out = np.full(len(x), np.nan)
+    if len(x) < window:
+        return out
+    if seed_with_sma:
+        out[window - 1] = x[:window].mean()
+        start = window
+    else:
+        out[0] = x[0]
+        start = 1
+    for i in range(start, len(x)):
+        out[i] = alpha * x[i] + (1 - alpha) * out[i - 1]
+    return out
+
+
+def wilder_smoothing(values: ArrayLike, window: int) -> np.ndarray:
+    """Wilder's RMA (alpha = 1 / window) seeded with the SMA."""
+    x = as_array(values, "values", allow_nan=True)
+    out = np.full(len(x), np.nan)
+    finite = np.where(np.isfinite(x))[0]
+    if len(finite) < window:
+        return out
+    start = finite[0]
+    if start + window > len(x):
+        return out
+    out[start + window - 1] = np.mean(x[start : start + window])
+    for i in range(start + window, len(x)):
+        out[i] = (out[i - 1] * (window - 1) + x[i]) / window
+    return out
+
+
+def wma(values: ArrayLike, window: int) -> np.ndarray:
+    """Linearly weighted moving average."""
+    x = as_array(values, "values")
+    weights = np.arange(1, window + 1, dtype=float)
+    out = np.full(len(x), np.nan)
+    for i in range(window - 1, len(x)):
+        out[i] = x[i - window + 1 : i + 1] @ weights / weights.sum()
+    return out
+
+
+def hull_moving_average(values: ArrayLike, window: int) -> np.ndarray:
+    """Hull MA = WMA(2 * WMA(n/2) - WMA(n), sqrt(n))."""
+    x = as_array(values, "values")
+    half = max(window // 2, 1)
+    raw = 2 * wma(x, half) - wma(x, window)
+    out = np.full(len(x), np.nan)
+    valid = np.where(np.isfinite(raw))[0]
+    if len(valid):
+        seg = wma(raw[valid[0]:], max(int(math.sqrt(window)), 1))
+        out[valid[0]:] = seg
+    return out
+
+
+def kama(values: ArrayLike, window: int = 10, fast: int = 2, slow: int = 30) -> np.ndarray:
+    """Kaufman adaptive moving average."""
+    x = as_array(values, "values")
+    out = np.full(len(x), np.nan)
+    if len(x) <= window:
+        return out
+    fast_sc, slow_sc = 2 / (fast + 1), 2 / (slow + 1)
+    out[window - 1] = x[window - 1]
+    for i in range(window, len(x)):
+        change = abs(x[i] - x[i - window])
+        volatility = np.sum(np.abs(np.diff(x[i - window : i + 1])))
+        er = change / volatility if volatility > 0 else 0.0
+        sc = (er * (fast_sc - slow_sc) + slow_sc) ** 2
+        out[i] = out[i - 1] + sc * (x[i] - out[i - 1])
+    return out
+
+
+def rsi(close: ArrayLike, window: int = 14) -> np.ndarray:
+    """Relative Strength Index with Wilder smoothing (0-100)."""
+    c = as_array(close, "close", min_length=2)
+    delta = np.diff(c)
+    gains = np.concatenate([[np.nan], np.maximum(delta, 0)])
+    losses = np.concatenate([[np.nan], np.maximum(-delta, 0)])
+    avg_gain = wilder_smoothing(gains, window)
+    avg_loss = wilder_smoothing(losses, window)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rs = avg_gain / avg_loss
+        out = 100 - 100 / (1 + rs)
+    out = np.where((avg_loss == 0) & np.isfinite(avg_gain), 100.0, out)
+    return out
+
+
+def macd(close: ArrayLike, fast: int = 12, slow: int = 26, signal: int = 9) -> dict[str, np.ndarray]:
+    """MACD line, signal line and histogram."""
+    require(fast < slow, "fast period must be shorter than slow period")
+    c = as_array(close, "close")
+    line = ema(c, fast) - ema(c, slow)
+    sig = np.full(len(c), np.nan)
+    valid = np.where(np.isfinite(line))[0]
+    if len(valid) >= signal:
+        sig[valid[0]:] = ema(line[valid[0]:], signal)
+    return {"macd": line, "signal": sig, "histogram": line - sig}
+
+
+def rate_of_change(close: ArrayLike, window: int = 12) -> np.ndarray:
+    """Percentage rate of change over ``window`` periods."""
+    c = as_array(close, "close")
+    out = np.full(len(c), np.nan)
+    out[window:] = c[window:] / c[:-window] - 1
+    return out
+
+
+def momentum(close: ArrayLike, window: int = 10) -> np.ndarray:
+    """Price difference over ``window`` periods."""
+    c = as_array(close, "close")
+    out = np.full(len(c), np.nan)
+    out[window:] = c[window:] - c[:-window]
+    return out
+
+
+def stochastic_oscillator(high: ArrayLike, low: ArrayLike, close: ArrayLike, k_window: int = 14,
+                          d_window: int = 3, smooth_k: int = 1) -> dict[str, np.ndarray]:
+    """Stochastic %K and %D (slow when ``smooth_k`` > 1)."""
+    h, lo, c = as_array(high, "high"), as_array(low, "low"), as_array(close, "close")
+    ensure_same_length(h, lo, c, names=["high", "low", "close"])
+    hh = pd.Series(h).rolling(k_window).max().to_numpy()
+    ll = pd.Series(lo).rolling(k_window).min().to_numpy()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        raw_k = 100 * (c - ll) / (hh - ll)
+    raw_k = np.where(hh == ll, 50.0, raw_k)
+    k = pd.Series(raw_k).rolling(smooth_k).mean().to_numpy() if smooth_k > 1 else raw_k
+    d = pd.Series(k).rolling(d_window).mean().to_numpy()
+    return {"k": k, "d": d}
+
+
+def williams_r(high: ArrayLike, low: ArrayLike, close: ArrayLike, window: int = 14) -> np.ndarray:
+    """Williams %R (-100 to 0)."""
+    st = stochastic_oscillator(high, low, close, window, 1)
+    return st["k"] - 100
+
+
+def commodity_channel_index(high: ArrayLike, low: ArrayLike, close: ArrayLike, window: int = 20) -> np.ndarray:
+    """CCI using mean absolute deviation."""
+    tp = (as_array(high, "high") + as_array(low, "low") + as_array(close, "close")) / 3
+    s = pd.Series(tp)
+    ma = s.rolling(window).mean()
+    mad = s.rolling(window).apply(lambda v: np.mean(np.abs(v - v.mean())), raw=True)
+    return ((s - ma) / (0.015 * mad)).to_numpy()
+
+
+def adx(high: ArrayLike, low: ArrayLike, close: ArrayLike, window: int = 14) -> dict[str, np.ndarray]:
+    """Average Directional Index with +DI and -DI (Wilder)."""
+    h, lo, c = as_array(high, "high"), as_array(low, "low"), as_array(close, "close")
+    n = len(c)
+    up = np.concatenate([[np.nan], h[1:] - h[:-1]])
+    down = np.concatenate([[np.nan], lo[:-1] - lo[1:]])
+    plus_dm = np.where((up > down) & (up > 0), up, 0.0)
+    minus_dm = np.where((down > up) & (down > 0), down, 0.0)
+    plus_dm[0] = minus_dm[0] = np.nan
+    tr = true_range(h, lo, c)
+    atr_ = wilder_smoothing(tr, window)
+    plus_di = 100 * wilder_smoothing(plus_dm, window) / atr_
+    minus_di = 100 * wilder_smoothing(minus_dm, window) / atr_
+    with np.errstate(divide="ignore", invalid="ignore"):
+        dx = 100 * np.abs(plus_di - minus_di) / (plus_di + minus_di)
+    return {"adx": wilder_smoothing(dx, window) if n > 2 * window else np.full(n, np.nan),
+            "plus_di": plus_di, "minus_di": minus_di}
+
+
+def aroon(high: ArrayLike, low: ArrayLike, window: int = 25) -> dict[str, np.ndarray]:
+    """Aroon up/down and oscillator."""
+    h, lo = as_array(high, "high"), as_array(low, "low")
+    up = np.full(len(h), np.nan)
+    down = np.full(len(h), np.nan)
+    for i in range(window, len(h)):
+        seg_h = h[i - window : i + 1]
+        seg_l = lo[i - window : i + 1]
+        up[i] = 100 * (window - (window - int(np.argmax(seg_h[::-1][::-1])))) / window
+        up[i] = 100 * int(np.argmax(seg_h)) / window
+        down[i] = 100 * int(np.argmin(seg_l)) / window
+    return {"up": up, "down": down, "oscillator": up - down}
+
+
+def parabolic_sar(high: ArrayLike, low: ArrayLike, step: float = 0.02, maximum: float = 0.2) -> np.ndarray:
+    """Wilder's Parabolic SAR."""
+    h, lo = as_array(high, "high", min_length=2), as_array(low, "low", min_length=2)
+    n = len(h)
+    sar = np.empty(n)
+    uptrend = h[1] >= h[0]
+    ep = h[0] if uptrend else lo[0]
+    sar[0] = lo[0] if uptrend else h[0]
+    af = step
+    for i in range(1, n):
+        sar[i] = sar[i - 1] + af * (ep - sar[i - 1])
+        if uptrend:
+            sar[i] = min(sar[i], lo[i - 1], lo[i - 2] if i > 1 else lo[i - 1])
+            if lo[i] < sar[i]:
+                uptrend, sar[i], ep, af = False, ep, lo[i], step
+            elif h[i] > ep:
+                ep, af = h[i], min(af + step, maximum)
+        else:
+            sar[i] = max(sar[i], h[i - 1], h[i - 2] if i > 1 else h[i - 1])
+            if h[i] > sar[i]:
+                uptrend, sar[i], ep, af = True, ep, h[i], step
+            elif lo[i] < ep:
+                ep, af = lo[i], min(af + step, maximum)
+    return sar
+
+
+def ichimoku(high: ArrayLike, low: ArrayLike, close: ArrayLike, tenkan: int = 9, kijun: int = 26,
+             senkou: int = 52) -> dict[str, np.ndarray]:
+    """Ichimoku cloud lines (spans are shifted forward by ``kijun`` periods)."""
+    h, lo, c = pd.Series(as_array(high, "high")), pd.Series(as_array(low, "low")), as_array(close, "close")
+    conv = (h.rolling(tenkan).max() + lo.rolling(tenkan).min()) / 2
+    base = (h.rolling(kijun).max() + lo.rolling(kijun).min()) / 2
+    span_a = ((conv + base) / 2).shift(kijun)
+    span_b = ((h.rolling(senkou).max() + lo.rolling(senkou).min()) / 2).shift(kijun)
+    lagging = pd.Series(c).shift(-kijun)
+    return {"conversion": conv.to_numpy(), "base": base.to_numpy(), "span_a": span_a.to_numpy(),
+            "span_b": span_b.to_numpy(), "lagging": lagging.to_numpy()}
+
+
+def trix(close: ArrayLike, window: int = 15) -> np.ndarray:
+    """Rate of change of a triple-smoothed EMA."""
+    c = as_array(close, "close")
+    e1 = ema(c, window)
+    v1 = np.where(np.isfinite(e1))[0]
+    e2 = np.full(len(c), np.nan)
+    e2[v1[0]:] = ema(e1[v1[0]:], window) if len(v1) >= window else np.nan
+    v2 = np.where(np.isfinite(e2))[0]
+    e3 = np.full(len(c), np.nan)
+    if len(v2) >= window:
+        e3[v2[0]:] = ema(e2[v2[0]:], window)
+    out = np.full(len(c), np.nan)
+    out[1:] = e3[1:] / e3[:-1] - 1
+    return out * 100
