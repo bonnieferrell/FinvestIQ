@@ -2171,3 +2171,144 @@ def roe_driver_diagnosis(result: DuPontFiveStep) -> list[str]:
     if not notes:
         notes.append("ROE drivers are balanced with no single dominant factor.")
     return notes
+
+
+# =============================================================================
+# SECTION 8. CASH FLOW ANALYSIS
+# =============================================================================
+
+
+def fcff_from_ebit(ebit: float, tax_rate: float, depreciation: float, capex: float, delta_nwc: float) -> float:
+    """Free cash flow to the firm = EBIT(1-t) + D&A - capex - increase in NWC."""
+    return ebit * (1.0 - tax_rate) + depreciation - abs(capex) - delta_nwc
+
+
+def fcff_from_cfo(cfo: float, interest_expense: float, tax_rate: float, capex: float) -> float:
+    """FCFF = CFO + interest(1-t) - capex."""
+    return cfo + interest_expense * (1.0 - tax_rate) - abs(capex)
+
+
+def fcfe_from_fcff(fcff: float, interest_expense: float, tax_rate: float, net_borrowing: float) -> float:
+    """FCFE = FCFF - interest(1-t) + net borrowing."""
+    return fcff - interest_expense * (1.0 - tax_rate) + net_borrowing
+
+
+def fcfe_from_net_income(
+    net_income: float,
+    depreciation: float,
+    capex: float,
+    delta_nwc: float,
+    net_borrowing: float,
+) -> float:
+    """FCFE = NI + D&A - capex - increase in NWC + net borrowing."""
+    return net_income + depreciation - abs(capex) - delta_nwc + net_borrowing
+
+
+@dataclass
+class CashFlowAnalysis(ResultBase):
+    operating_cash_flow: float
+    investing_cash_flow: float
+    financing_cash_flow: float
+    free_cash_flow: float
+    fcff: float
+    fcfe: float
+    cash_conversion: float
+    capex_intensity: float
+    reinvestment_rate: float
+    shareholder_yield_of_fcf: float
+    self_funding_ratio: float
+    pattern: str
+    observations: list[str]
+
+
+def classify_cash_flow_pattern(ocf: float, icf: float, fcf_: float) -> str:
+    """Classify a company's life-cycle stage from the signs of its cash flows."""
+    signs = ("+" if ocf >= 0 else "-", "+" if icf >= 0 else "-", "+" if fcf_ >= 0 else "-")
+    patterns = {
+        ("+", "-", "-"): "mature: funds investment and returns cash to capital providers",
+        ("+", "-", "+"): "growth: operations plus external capital fund heavy investment",
+        ("+", "+", "-"): "restructuring: divesting assets to repay capital providers",
+        ("+", "+", "+"): "cash accumulation: every activity is generating cash",
+        ("-", "-", "+"): "start-up: external financing funds losses and investment",
+        ("-", "+", "+"): "decline: asset sales and financing cover operating shortfalls",
+        ("-", "+", "-"): "distress: selling assets to cover operations and repay debt",
+        ("-", "-", "-"): "cash burn: drawing down reserves across all activities",
+    }
+    return patterns[signs]
+
+
+def analyze_cash_flows(period: FinancialPeriod, previous: Optional[FinancialPeriod] = None) -> CashFlowAnalysis:
+    """Comprehensive cash flow analysis for one period."""
+    inc, bal, cf = period.income, period.balance, period.cash_flow
+    tax_rate = clamp(inc.effective_tax_rate, 0.0, 0.5)
+    delta_nwc = (
+        bal.operating_working_capital - previous.balance.operating_working_capital
+        if previous
+        else -cf.change_in_working_capital
+    )
+    net_borrowing = cf.debt_issued - abs(cf.debt_repaid)
+    fcff = fcff_from_ebit(inc.operating_income, tax_rate, inc.depreciation_amortization,
+                          cf.capital_expenditure, delta_nwc)
+    fcfe = fcfe_from_fcff(fcff, inc.interest_expense, tax_rate, net_borrowing)
+    capex = abs(cf.capital_expenditure)
+    nopat = inc.operating_income * (1 - tax_rate)
+    shareholder_returns = abs(cf.dividends_paid) + abs(cf.share_buybacks)
+    obs: list[str] = []
+    conversion = safe_divide(cf.operating_cash_flow, inc.net_income)
+    if math.isfinite(conversion) and conversion < 0.8:
+        obs.append("Operating cash flow trails net income; earnings may be accrual-heavy.")
+    if math.isfinite(conversion) and conversion > 1.2:
+        obs.append("Operating cash flow comfortably exceeds net income.")
+    if cf.free_cash_flow < 0:
+        obs.append("Free cash flow is negative this period.")
+    if shareholder_returns > max(cf.free_cash_flow, 0) and shareholder_returns > 0:
+        obs.append("Dividends and buybacks exceed free cash flow and are partly debt or cash funded.")
+    if capex > 0 and inc.depreciation_amortization > 0 and capex / inc.depreciation_amortization < 0.8:
+        obs.append("Capex is below depreciation, suggesting under-investment in the asset base.")
+    return CashFlowAnalysis(
+        operating_cash_flow=cf.operating_cash_flow,
+        investing_cash_flow=cf.investing_cash_flow,
+        financing_cash_flow=cf.financing_cash_flow,
+        free_cash_flow=cf.free_cash_flow,
+        fcff=fcff,
+        fcfe=fcfe,
+        cash_conversion=conversion,
+        capex_intensity=safe_divide(capex, inc.revenue),
+        reinvestment_rate=safe_divide(capex - inc.depreciation_amortization + delta_nwc, nopat),
+        shareholder_yield_of_fcf=safe_divide(shareholder_returns, cf.free_cash_flow),
+        self_funding_ratio=safe_divide(cf.operating_cash_flow, capex + abs(cf.acquisitions)),
+        pattern=classify_cash_flow_pattern(cf.operating_cash_flow, cf.investing_cash_flow, cf.financing_cash_flow),
+        observations=obs,
+    )
+
+
+def cash_burn_runway(cash: float, monthly_burn: float) -> float:
+    """Months of runway for a cash-burning company (inf if not burning)."""
+    if monthly_burn <= 0:
+        return float("inf")
+    return cash / monthly_burn
+
+
+def indirect_cash_flow_bridge(
+    net_income: float,
+    non_cash_items: Mapping[str, float],
+    working_capital_changes: Mapping[str, float],
+) -> dict[str, Any]:
+    """Reconstruct operating cash flow with the indirect method.
+
+    ``working_capital_changes`` holds balance increases; increases in assets
+    consume cash while increases in liabilities release it.  Keys ending in
+    ``_liability`` or starting with ``payable``/``accrued`` are treated as
+    liabilities.
+    """
+    steps = [("net_income", net_income)]
+    total = net_income
+    for name, amount in non_cash_items.items():
+        steps.append((name, amount))
+        total += amount
+    for name, increase in working_capital_changes.items():
+        is_liability = name.endswith("_liability") or name.startswith(("payable", "accrued", "deferred_revenue"))
+        effect = increase if is_liability else -increase
+        steps.append((f"change_in_{name}", effect))
+        total += effect
+    return {"steps": [{"item": k, "amount": v} for k, v in steps], "operating_cash_flow": total}
