@@ -21115,3 +21115,395 @@ def cost_disclosure(amount: float, years: int, expected_return: float, ongoing_c
     net = invested * (1 + expected_return - ongoing_charge) ** years * (1 - exit_fee)
     riy = (gross / amount) ** (1 / years) - (net / amount) ** (1 / years) if years > 0 else 0.0
     return {"gross_value": gross, "net_value": net, "total_costs": gross - net, "reduction_in_yield": riy}
+
+
+# =============================================================================
+# SECTION 136. FUND NAV AND FEE CALCULATIONS
+# =============================================================================
+
+
+@dataclass
+class FeeTerms(ResultBase):
+    management_fee: float = 0.02
+    performance_fee: float = 0.20
+    hurdle_rate: float = 0.0
+    high_water_mark: bool = True
+    crystallization_per_year: int = 1
+    periods_per_year: int = 12
+
+
+def fund_nav_series(gross_returns: ArrayLike, terms: FeeTerms, initial_nav: float = 100.0) -> dict[str, Any]:
+    """Net NAV per share with management fees accrued each period and performance fees crystallised.
+
+    The performance fee is charged on gains above the high-water mark (and
+    the hurdle) at each crystallisation date.
+    """
+    r = as_array(gross_returns, "gross_returns", min_length=1)
+    k = terms.periods_per_year
+    crystallize_every = max(1, k // terms.crystallization_per_year)
+    nav = initial_nav
+    hwm = initial_nav
+    accrued_perf = 0.0
+    period_start_nav = initial_nav
+    navs, mgmt_total, perf_total = [], 0.0, 0.0
+    for i, g in enumerate(r, start=1):
+        nav *= 1 + g
+        mgmt = nav * terms.management_fee / k
+        nav -= mgmt
+        mgmt_total += mgmt
+        hurdle_nav = (hwm if terms.high_water_mark else period_start_nav) * (1 + terms.hurdle_rate) ** (crystallize_every / k)
+        accrued_perf = max(0.0, nav - hurdle_nav) * terms.performance_fee
+        if i % crystallize_every == 0:
+            nav -= accrued_perf
+            perf_total += accrued_perf
+            accrued_perf = 0.0
+            hwm = max(hwm, nav) if terms.high_water_mark else nav
+            period_start_nav = nav
+        navs.append(nav - accrued_perf)
+    gross_growth = float(np.prod(1 + r))
+    return {"nav": navs, "final_nav": navs[-1], "management_fees": mgmt_total, "performance_fees": perf_total,
+            "gross_return": gross_growth - 1, "net_return": navs[-1] / initial_nav - 1,
+            "fee_drag": gross_growth - navs[-1] / initial_nav, "high_water_mark": hwm}
+
+
+def equalisation_adjustment(subscription_nav: float, high_water_mark: float, performance_fee: float) -> dict[str, float]:
+    """Equalisation credit or depreciation deposit for an investor subscribing mid-period."""
+    if subscription_nav > high_water_mark:
+        credit = (subscription_nav - high_water_mark) * performance_fee
+        return {"equalisation_credit": credit, "depreciation_deposit": 0.0}
+    return {"equalisation_credit": 0.0, "depreciation_deposit": 0.0,
+            "recovery_needed": high_water_mark / subscription_nav - 1}
+
+
+def total_expense_ratio(expenses: Mapping[str, float], average_net_assets: float) -> dict[str, Any]:
+    ensure_positive(average_net_assets, "average_net_assets")
+    ratios = {k: v / average_net_assets for k, v in expenses.items()}
+    return {"ter": float(sum(ratios.values())), "components": ratios}
+
+
+# =============================================================================
+# SECTION 137. MARKET MICROSTRUCTURE
+# =============================================================================
+
+
+def order_book_imbalance(bid_sizes: ArrayLike, ask_sizes: ArrayLike, levels: int = 5) -> float:
+    """Depth imbalance in [-1, 1] over the top levels (positive = more bids)."""
+    b = as_array(bid_sizes, "bid_sizes")[:levels]
+    a = as_array(ask_sizes, "ask_sizes")[:levels]
+    total = b.sum() + a.sum()
+    return float((b.sum() - a.sum()) / total) if total > 0 else 0.0
+
+
+def microprice(best_bid: float, best_ask: float, bid_size: float, ask_size: float) -> float:
+    """Size-weighted mid price that leans towards the thinner side."""
+    total = bid_size + ask_size
+    require(total > 0, "sizes must be positive")
+    return (best_bid * ask_size + best_ask * bid_size) / total
+
+
+def effective_and_realized_spread(trade_prices: ArrayLike, mids_at_trade: ArrayLike, mids_after: ArrayLike,
+                                  sides: ArrayLike) -> dict[str, float]:
+    """Effective, realised spread and price impact in bps (side: +1 buy, -1 sell)."""
+    p, m0, m1, d = (as_array(x, n) for x, n in ((trade_prices, "trade_prices"), (mids_at_trade, "mids_at_trade"),
+                                                 (mids_after, "mids_after"), (sides, "sides")))
+    ensure_same_length(p, m0, m1, d, names=["price", "mid", "mid_after", "side"])
+    eff = 2 * d * (p - m0) / m0 * 1e4
+    real = 2 * d * (p - m1) / m0 * 1e4
+    impact = 2 * d * (m1 - m0) / m0 * 1e4
+    return {"effective_spread_bps": float(eff.mean()), "realized_spread_bps": float(real.mean()),
+            "price_impact_bps": float(impact.mean())}
+
+
+def kyle_lambda(price_changes: ArrayLike, signed_volume: ArrayLike) -> dict[str, float]:
+    """Kyle's lambda: price impact per unit of signed order flow (OLS slope)."""
+    dp = as_array(price_changes, "price_changes", min_length=10)
+    q = as_array(signed_volume, "signed_volume", min_length=10)
+    reg = ols(dp, q.reshape(-1, 1), names=["flow"], keep_residuals=False)
+    return {"lambda": reg.coefficients["flow"], "t_stat": reg.t_stats["flow"], "r_squared": reg.r_squared}
+
+
+def tick_rule_classification(prices: ArrayLike) -> np.ndarray:
+    """Lee-Ready style tick test: +1 uptick buy, -1 downtick sell, zero ticks inherit the last sign."""
+    p = as_array(prices, "prices", min_length=2)
+    signs = np.zeros(len(p))
+    last = 0.0
+    for i in range(1, len(p)):
+        if p[i] > p[i - 1]:
+            last = 1.0
+        elif p[i] < p[i - 1]:
+            last = -1.0
+        signs[i] = last
+    return signs
+
+
+def vpin(volumes: ArrayLike, prices: ArrayLike, bucket_volume: float, window: int = 50) -> dict[str, Any]:
+    """Volume-synchronised probability of informed trading using bulk volume classification."""
+    v = as_array(volumes, "volumes", min_length=10)
+    p = as_array(prices, "prices", min_length=10)
+    ensure_same_length(v, p, names=["volumes", "prices"])
+    dp = np.diff(np.log(p), prepend=np.log(p[0]))
+    sd = float(dp[1:].std(ddof=1)) or 1e-9
+    buy_frac = sstats.norm.cdf(dp / sd)
+    imbalances = []
+    acc_v = acc_buy = 0.0
+    for vol, bf in zip(v, buy_frac):
+        remaining = vol
+        while remaining > 0:
+            take = min(remaining, bucket_volume - acc_v)
+            acc_v += take
+            acc_buy += take * bf
+            remaining -= take
+            if acc_v >= bucket_volume - 1e-9:
+                imbalances.append(abs(2 * acc_buy - bucket_volume) / bucket_volume)
+                acc_v = acc_buy = 0.0
+    require(len(imbalances) >= 2, "not enough volume buckets; lower the bucket size")
+    series = pd.Series(imbalances).rolling(min(window, len(imbalances)), min_periods=1).mean()
+    return {"vpin": float(series.iloc[-1]), "buckets": len(imbalances), "series": series.tolist()}
+
+
+def intraday_volume_profile(timestamps: Sequence[Any], volumes: ArrayLike, bins: int = 13) -> dict[str, list[float]]:
+    """Average share of daily volume by intraday time bucket (U-shape detection)."""
+    ts = pd.to_datetime(list(timestamps))
+    v = as_array(volumes, "volumes")
+    frame = pd.DataFrame({"t": ts, "v": v})
+    frame["minute"] = frame["t"].dt.hour * 60 + frame["t"].dt.minute
+    frame["day"] = frame["t"].dt.date
+    frame["bucket"] = pd.cut(frame["minute"], bins, labels=False)
+    share = frame.groupby(["day", "bucket"])["v"].sum() / frame.groupby("day")["v"].sum()
+    prof = share.groupby("bucket").mean()
+    return {"bucket": [int(b) for b in prof.index], "share": prof.tolist()}
+
+
+# =============================================================================
+# SECTION 138. COMMODITY HEDGING PROGRAMS
+# =============================================================================
+
+
+def hedge_program_evaluation(exposure_volume: float, spot_prices: ArrayLike, futures_entry_price: float,
+                             hedge_ratio: float, *, budget_price: Optional[float] = None) -> dict[str, Any]:
+    """Distribution of effective procurement cost with and without a futures hedge."""
+    s = as_array(spot_prices, "spot_prices", min_length=10)
+    hedged_cost = exposure_volume * ((1 - hedge_ratio) * s + hedge_ratio * futures_entry_price)
+    unhedged_cost = exposure_volume * s
+    out = {"unhedged_mean": float(unhedged_cost.mean()), "hedged_mean": float(hedged_cost.mean()),
+           "unhedged_p95": float(np.quantile(unhedged_cost, 0.95)), "hedged_p95": float(np.quantile(hedged_cost, 0.95)),
+           "cost_at_risk_reduction": float(np.quantile(unhedged_cost, 0.95) - np.quantile(hedged_cost, 0.95)),
+           "volatility_reduction": float(1 - hedged_cost.std() / max(unhedged_cost.std(), EPSILON))}
+    if budget_price is not None:
+        budget = exposure_volume * budget_price
+        out["probability_over_budget_unhedged"] = float((unhedged_cost > budget).mean())
+        out["probability_over_budget_hedged"] = float((hedged_cost > budget).mean())
+    return out
+
+
+def layered_hedge_schedule(total_volume: float, months: int, target_ratios: Sequence[float]) -> list[dict[str, float]]:
+    """Rolling layered hedge: increase coverage as delivery approaches (ratios by months ahead)."""
+    require(len(target_ratios) >= 1, "need at least one target ratio")
+    rows = []
+    for m in range(1, months + 1):
+        ratio = target_ratios[min(m - 1, len(target_ratios) - 1)]
+        rows.append({"months_ahead": m, "target_hedge_ratio": ratio, "hedged_volume": total_volume / months * ratio})
+    return rows
+
+
+def optimal_commodity_hedge_ratio(spot_changes: ArrayLike, futures_changes: ArrayLike) -> dict[str, float]:
+    """Minimum variance hedge ratio with the number of contracts helper."""
+    return minimum_variance_hedge_ratio(spot_changes, futures_changes)
+
+
+# =============================================================================
+# SECTION 139. CLIMATE SCENARIO ANALYSIS
+# =============================================================================
+
+
+CLIMATE_SCENARIOS: dict[str, dict[str, float]] = {
+    # Illustrative sector equity value shocks under stylised transition / physical risk pathways.
+    "orderly_transition": {"Energy": -0.15, "Utilities": -0.05, "Materials": -0.08, "Industrials": -0.03,
+                           "Technology": 0.02, "Real Estate": -0.02, "Financials": -0.02, "default": 0.0},
+    "disorderly_transition": {"Energy": -0.40, "Utilities": -0.15, "Materials": -0.20, "Industrials": -0.10,
+                              "Consumer Discretionary": -0.06, "Technology": -0.02, "Financials": -0.08, "default": -0.03},
+    "hot_house_world": {"Real Estate": -0.20, "Utilities": -0.10, "Consumer Staples": -0.08, "Financials": -0.07,
+                        "Materials": -0.06, "Energy": 0.05, "default": -0.05},
+}
+
+
+def climate_scenario_impact(portfolio: Portfolio, scenario: str, carbon_intensity: Optional[Mapping[str, float]] = None,
+                            carbon_price_shock: float = 0.0) -> dict[str, Any]:
+    """Portfolio loss under a climate pathway with an optional carbon-intensity based add-on.
+
+    ``carbon_intensity`` (tCO2e per $m value) times the carbon price shock gives an extra
+    value haircut for each holding.
+    """
+    require(scenario in CLIMATE_SCENARIOS, f"unknown scenario '{scenario}'", available=sorted(CLIMATE_SCENARIOS))
+    shocks = CLIMATE_SCENARIOS[scenario]
+    rows = []
+    total = 0.0
+    for h in portfolio.holdings:
+        base = shocks.get(h.sector, shocks["default"])
+        extra = 0.0
+        if carbon_intensity and h.symbol in carbon_intensity:
+            extra = -carbon_intensity[h.symbol] * carbon_price_shock / 1e6
+        shock = max(base + extra, -1.0)
+        pnl = h.market_value * shock
+        total += pnl
+        rows.append({"symbol": h.symbol, "sector": h.sector, "shock": shock, "pnl": pnl})
+    return {"scenario": scenario, "pnl": total, "return": total / portfolio.total_value,
+            "positions": sorted(rows, key=lambda r: r["pnl"])}
+
+
+def implied_temperature_rise(portfolio_intensity: float, aligned_intensity: float, *, base_temperature: float = 1.5,
+                             sensitivity: float = 0.5) -> float:
+    """Simplified implied temperature rise from intensity overshoot versus a 1.5C-aligned benchmark."""
+    ensure_positive(aligned_intensity, "aligned_intensity")
+    overshoot = portfolio_intensity / aligned_intensity - 1
+    return base_temperature + sensitivity * max(overshoot, -0.5) * 2
+
+
+# =============================================================================
+# SECTION 140. REGULATORY FILING TEXT ANALYSIS
+# =============================================================================
+
+
+RISK_TAXONOMY: dict[str, tuple[str, ...]] = {
+    "macroeconomic": ("recession", "inflation", "interest rate", "economic conditions", "unemployment", "gdp"),
+    "competition": ("competition", "competitors", "competitive", "market share", "pricing pressure"),
+    "regulatory": ("regulation", "regulatory", "compliance", "government", "legislation", "antitrust", "sanction"),
+    "cybersecurity": ("cyber", "data breach", "security breach", "hacking", "ransomware", "privacy"),
+    "supply_chain": ("supply chain", "supplier", "suppliers", "shortage", "logistics", "manufacturing disruption"),
+    "liquidity": ("liquidity", "indebtedness", "covenant", "refinance", "credit facility", "borrowing"),
+    "litigation": ("litigation", "lawsuit", "legal proceedings", "claims", "settlement"),
+    "climate": ("climate", "emissions", "greenhouse", "weather events", "carbon"),
+    "talent": ("key personnel", "employees", "talent", "labor", "retain"),
+    "technology": ("technology", "obsolete", "innovation", "artificial intelligence", "platform"),
+    "geopolitical": ("geopolitical", "war", "conflict", "tariff", "trade policy", "political instability"),
+    "currency": ("foreign currency", "exchange rate", "currency fluctuations"),
+}
+
+
+def split_filing_sections(text: str) -> dict[str, str]:
+    """Split a 10-K style filing on 'Item N.' headings."""
+    pattern = re.compile(r"^\s*item\s+(\d+[a-z]?)\.?\s*(.*)$", re.I | re.M)
+    matches = list(pattern.finditer(text))
+    sections: dict[str, str] = {}
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        key = f"item_{m.group(1).lower()}"
+        sections[key] = (m.group(2) + "\n" + text[m.end():end]).strip()
+    if not sections:
+        sections["full_text"] = text
+    return sections
+
+
+def classify_risk_factors(text: str) -> dict[str, Any]:
+    """Count risk-taxonomy mentions and rank risk categories by emphasis."""
+    lowered = text.lower()
+    words = max(len(tokenize(text)), 1)
+    counts = {cat: sum(lowered.count(term) for term in terms) for cat, terms in RISK_TAXONOMY.items()}
+    total = sum(counts.values()) or 1
+    ranked = sorted(counts.items(), key=lambda kv: -kv[1])
+    return {"counts": counts, "share": {k: v / total for k, v in counts.items()},
+            "per_10k_words": {k: v / words * 10_000 for k, v in counts.items()},
+            "top_risks": [k for k, v in ranked[:3] if v > 0]}
+
+
+def risk_factor_changes(previous_text: str, current_text: str) -> dict[str, Any]:
+    """New, removed and intensified risk categories between two filings."""
+    prev = classify_risk_factors(previous_text)["per_10k_words"]
+    curr = classify_risk_factors(current_text)["per_10k_words"]
+    changes = {k: curr[k] - prev[k] for k in curr}
+    prev_sents = set(split_sentences(previous_text))
+    new_sentences = [s for s in split_sentences(current_text) if s not in prev_sents and len(s) > 40]
+    return {"emphasis_change": dict(sorted(changes.items(), key=lambda kv: -abs(kv[1]))),
+            "new_categories": [k for k in curr if curr[k] > 0 and prev[k] == 0],
+            "dropped_categories": [k for k in prev if prev[k] > 0 and curr[k] == 0],
+            "new_sentences": new_sentences[:20], "similarity": document_similarity(previous_text, current_text)}
+
+
+def boilerplate_score(text: str, reference_texts: Sequence[str]) -> float:
+    """Average similarity to other companies' filings (higher = more boilerplate)."""
+    require(bool(reference_texts), "reference texts are required")
+    _, mat = tfidf_vectors([text, *reference_texts])
+    return float(np.mean(mat[1:] @ mat[0]))
+
+
+# =============================================================================
+# SECTION 141. NETWORK ANALYTICS
+# =============================================================================
+
+
+def minimum_spanning_tree(corr: Any, labels: Sequence[str]) -> list[dict[str, Any]]:
+    """Mantegna minimum spanning tree on correlation distances (Kruskal)."""
+    c = as_matrix(corr, "correlation", square=True)
+    require(len(labels) == c.shape[0], "labels must match the matrix")
+    dist = np.sqrt(2 * (1 - np.clip(c, -1, 1)))
+    edges = sorted((dist[i, j], i, j) for i in range(len(labels)) for j in range(i + 1, len(labels)))
+    parent = list(range(len(labels)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    tree = []
+    for d, i, j in edges:
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[ri] = rj
+            tree.append({"source": labels[i], "target": labels[j], "distance": float(d), "correlation": float(c[i, j])})
+        if len(tree) == len(labels) - 1:
+            break
+    return tree
+
+
+def degree_centrality(edges: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    """Normalised degree centrality of nodes in an edge list."""
+    deg: Counter = Counter()
+    for e in edges:
+        deg[e["source"]] += 1
+        deg[e["target"]] += 1
+    n = len(deg)
+    return {k: v / max(n - 1, 1) for k, v in deg.most_common()}
+
+
+def eigenvector_centrality(adjacency: Any, labels: Sequence[str], iterations: int = 200) -> dict[str, float]:
+    """Power-iteration eigenvector centrality of a weighted adjacency matrix."""
+    a = np.abs(as_matrix(adjacency, "adjacency", square=True))
+    np.fill_diagonal(a, 0.0)
+    x = np.ones(len(labels))
+    for _ in range(iterations):
+        nxt = a @ x
+        norm = np.linalg.norm(nxt)
+        if norm == 0:
+            break
+        nxt /= norm
+        if np.allclose(nxt, x, atol=1e-10):
+            x = nxt
+            break
+        x = nxt
+    return dict(sorted(zip(labels, (x / x.sum()).tolist()), key=lambda kv: -kv[1]))
+
+
+def contagion_simulation(exposures: Any, capital: ArrayLike, initial_defaults: Sequence[int], lgd: float = 0.6,
+                         labels: Optional[Sequence[str]] = None) -> dict[str, Any]:
+    """Eisenberg-Noe style default cascade on an interbank exposure matrix (row i lends to column j)."""
+    e = as_matrix(exposures, "exposures", square=True)
+    cap = as_array(capital, "capital").copy()
+    n = len(cap)
+    names = list(labels) if labels else [f"bank_{i}" for i in range(n)]
+    defaulted = np.zeros(n, dtype=bool)
+    defaulted[list(initial_defaults)] = True
+    rounds = [[names[i] for i in initial_defaults]]
+    losses = np.zeros(n)
+    newly = defaulted.copy()
+    while newly.any():
+        loss = e[:, newly].sum(axis=1) * lgd
+        losses += loss
+        cap -= loss
+        nxt = (cap <= 0) & ~defaulted
+        defaulted |= nxt
+        newly = nxt
+        if nxt.any():
+            rounds.append([names[i] for i in np.where(nxt)[0]])
+    return {"defaulted": [names[i] for i in np.where(defaulted)[0]], "rounds": rounds, "losses": dict(zip(names, losses.tolist())),
+            "systemic_share_defaulted": float(defaulted.mean())}
