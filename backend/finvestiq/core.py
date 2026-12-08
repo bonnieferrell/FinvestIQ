@@ -8755,3 +8755,230 @@ def cash_flow_rebalance(current_values: Mapping[str, float], targets: Mapping[st
     for k in gaps:
         alloc[k] = alloc.get(k, 0.0) - shortfall * targets.get(k, 0.0)
     return alloc
+
+
+# =============================================================================
+# SECTION 40. PERFORMANCE METRICS
+# =============================================================================
+
+
+def sharpe_ratio(returns: ArrayLike, risk_free: float = 0.0, periods: Union[int, str] = "daily") -> float:
+    """Annualised Sharpe ratio (risk_free is an annual rate)."""
+    r = as_array(returns, "returns", min_length=2)
+    n = periods_per_year(periods)
+    excess = r - deannualize_return(risk_free, n)
+    sd = excess.std(ddof=1)
+    return safe_divide(float(excess.mean()) * math.sqrt(n), float(sd))
+
+
+def sortino_ratio(returns: ArrayLike, risk_free: float = 0.0, periods: Union[int, str] = "daily",
+                  target: Optional[float] = None) -> float:
+    """Annualised Sortino ratio using downside deviation below the target (default rf)."""
+    r = as_array(returns, "returns", min_length=2)
+    n = periods_per_year(periods)
+    mar = deannualize_return(risk_free, n) if target is None else target
+    excess = r - mar
+    downside = math.sqrt(np.mean(np.minimum(excess, 0) ** 2))
+    return safe_divide(float(excess.mean()) * math.sqrt(n), downside)
+
+
+def treynor_ratio(returns: ArrayLike, market_returns: ArrayLike, risk_free: float = 0.0,
+                  periods: Union[int, str] = "daily") -> float:
+    """Annualised excess return per unit of beta."""
+    r = as_array(returns, "returns", min_length=3)
+    m = as_array(market_returns, "market_returns", min_length=3)
+    n = periods_per_year(periods)
+    rf = deannualize_return(risk_free, n)
+    beta = estimate_beta(r - rf, m - rf)["beta"]
+    return safe_divide(float((r - rf).mean()) * n, beta)
+
+
+def jensens_alpha(returns: ArrayLike, market_returns: ArrayLike, risk_free: float = 0.0,
+                  periods: Union[int, str] = "daily") -> dict[str, float]:
+    """Annualised Jensen's alpha from the CAPM regression on excess returns."""
+    r = as_array(returns, "returns", min_length=3)
+    m = as_array(market_returns, "market_returns", min_length=3)
+    n = periods_per_year(periods)
+    rf = deannualize_return(risk_free, n)
+    reg = ols(r - rf, (m - rf).reshape(-1, 1), names=["market"], keep_residuals=False)
+    return {"alpha": reg.coefficients["const"] * n, "alpha_t_stat": reg.t_stats["const"],
+            "alpha_p_value": reg.p_values["const"], "beta": reg.coefficients["market"],
+            "r_squared": reg.r_squared}
+
+
+def information_ratio(returns: ArrayLike, benchmark_returns: ArrayLike, periods: Union[int, str] = "daily") -> float:
+    """Annualised active return divided by tracking error."""
+    r = as_array(returns, "returns", min_length=2)
+    b = as_array(benchmark_returns, "benchmark_returns", min_length=2)
+    ensure_same_length(r, b, names=["returns", "benchmark"])
+    active = r - b
+    n = periods_per_year(periods)
+    return safe_divide(float(active.mean()) * n, float(active.std(ddof=1)) * math.sqrt(n))
+
+
+def tracking_error(returns: ArrayLike, benchmark_returns: ArrayLike, periods: Union[int, str] = "daily") -> float:
+    """Annualised standard deviation of active returns."""
+    r = as_array(returns, "returns", min_length=2)
+    b = as_array(benchmark_returns, "benchmark_returns", min_length=2)
+    ensure_same_length(r, b, names=["returns", "benchmark"])
+    return float((r - b).std(ddof=1) * math.sqrt(periods_per_year(periods)))
+
+
+def calmar_ratio(returns: ArrayLike, periods: Union[int, str] = "daily") -> float:
+    """Annualised return over the absolute maximum drawdown."""
+    r = as_array(returns, "returns", min_length=2)
+    wealth = np.cumprod(1 + r)
+    mdd = float((wealth / np.maximum.accumulate(np.concatenate([[1.0], wealth]))[1:] - 1).min())
+    return safe_divide(annualized_return(r, periods), abs(mdd))
+
+
+def omega_ratio(returns: ArrayLike, threshold: float = 0.0) -> float:
+    """Probability-weighted gains over losses relative to a per-period threshold."""
+    r = as_array(returns, "returns")
+    gains = np.sum(np.maximum(r - threshold, 0))
+    losses = np.sum(np.maximum(threshold - r, 0))
+    return safe_divide(float(gains), float(losses), float("inf"))
+
+
+def m_squared(returns: ArrayLike, benchmark_returns: ArrayLike, risk_free: float = 0.0,
+              periods: Union[int, str] = "daily") -> float:
+    """Modigliani-Modigliani risk-adjusted performance (annualised return units)."""
+    r = as_array(returns, "returns", min_length=2)
+    b = as_array(benchmark_returns, "benchmark_returns", min_length=2)
+    n = periods_per_year(periods)
+    sr = sharpe_ratio(r, risk_free, n)
+    bench_vol = float(b.std(ddof=1) * math.sqrt(n))
+    return risk_free + sr * bench_vol
+
+
+def ulcer_index(returns: ArrayLike) -> float:
+    """Root mean square of percentage drawdowns."""
+    r = as_array(returns, "returns")
+    wealth = np.cumprod(1 + r)
+    dd = wealth / np.maximum.accumulate(wealth) - 1
+    return float(math.sqrt(np.mean((dd * 100) ** 2)))
+
+
+def gain_to_pain_ratio(returns: ArrayLike) -> float:
+    """Sum of returns divided by the absolute sum of negative returns."""
+    r = as_array(returns, "returns")
+    return safe_divide(float(r.sum()), abs(float(r[r < 0].sum())), float("inf"))
+
+
+def tail_ratio(returns: ArrayLike, quantile: float = 0.95) -> float:
+    """Ratio of the right tail (95th pct) to the absolute left tail (5th pct)."""
+    r = as_array(returns, "returns", min_length=20)
+    return safe_divide(float(np.quantile(r, quantile)), abs(float(np.quantile(r, 1 - quantile))))
+
+
+def kappa_ratio(returns: ArrayLike, order: int = 3, threshold: float = 0.0) -> float:
+    """Kaplan-Knowles kappa (order 2 = Sortino-like, 3 = Kappa 3)."""
+    r = as_array(returns, "returns")
+    lpm = np.mean(np.maximum(threshold - r, 0) ** order)
+    return safe_divide(float(r.mean() - threshold), lpm ** (1 / order))
+
+
+def rolling_sharpe(returns: ArrayLike, window: int = 63, periods: Union[int, str] = "daily") -> np.ndarray:
+    """Rolling annualised Sharpe ratio (rf = 0)."""
+    s = pd.Series(as_array(returns, "returns", min_length=window))
+    n = periods_per_year(periods)
+    return (s.rolling(window).mean() / s.rolling(window).std() * math.sqrt(n)).to_numpy()
+
+
+@dataclass
+class PerformanceReport(ResultBase):
+    annual_return: float
+    cumulative_return: float
+    annual_volatility: float
+    sharpe_ratio: float
+    sortino_ratio: float
+    calmar_ratio: float
+    omega_ratio: float
+    max_drawdown: float
+    ulcer_index: float
+    tail_ratio: float
+    best_period: float
+    worst_period: float
+    positive_periods: float
+    skewness: float
+    excess_kurtosis: float
+    treynor_ratio: Optional[float] = None
+    jensens_alpha: Optional[float] = None
+    beta: Optional[float] = None
+    information_ratio: Optional[float] = None
+    tracking_error: Optional[float] = None
+    m_squared: Optional[float] = None
+
+
+def performance_report(returns: ArrayLike, *, benchmark_returns: Optional[ArrayLike] = None,
+                       risk_free: float = 0.0, periods: Union[int, str] = "daily") -> PerformanceReport:
+    """Complete risk-adjusted performance report."""
+    r = as_array(returns, "returns", min_length=20)
+    wealth = np.cumprod(1 + r)
+    mdd = float((wealth / np.maximum.accumulate(np.concatenate([[1.0], wealth]))[1:] - 1).min())
+    report = PerformanceReport(
+        annual_return=annualized_return(r, periods),
+        cumulative_return=float(wealth[-1] - 1),
+        annual_volatility=annualized_volatility(r, periods),
+        sharpe_ratio=sharpe_ratio(r, risk_free, periods),
+        sortino_ratio=sortino_ratio(r, risk_free, periods),
+        calmar_ratio=calmar_ratio(r, periods),
+        omega_ratio=omega_ratio(r),
+        max_drawdown=mdd,
+        ulcer_index=ulcer_index(r),
+        tail_ratio=tail_ratio(r),
+        best_period=float(r.max()),
+        worst_period=float(r.min()),
+        positive_periods=float((r > 0).mean()),
+        skewness=float(sstats.skew(r)),
+        excess_kurtosis=float(sstats.kurtosis(r)),
+    )
+    if benchmark_returns is not None:
+        b = as_array(benchmark_returns, "benchmark_returns", min_length=20)
+        ensure_same_length(r, b, names=["returns", "benchmark"])
+        ja = jensens_alpha(r, b, risk_free, periods)
+        report.treynor_ratio = treynor_ratio(r, b, risk_free, periods)
+        report.jensens_alpha = ja["alpha"]
+        report.beta = ja["beta"]
+        report.information_ratio = information_ratio(r, b, periods)
+        report.tracking_error = tracking_error(r, b, periods)
+        report.m_squared = m_squared(r, b, risk_free, periods)
+    return report
+
+
+def calendar_returns(returns: pd.Series) -> pd.DataFrame:
+    """Monthly return table (years x months) with an annual column."""
+    require(isinstance(returns.index, pd.DatetimeIndex), "returns need a DatetimeIndex")
+    monthly = (1 + returns).resample("ME").prod() - 1
+    table = monthly.groupby([monthly.index.year, monthly.index.month]).first().unstack()
+    table.columns = [calendar.month_abbr[m] for m in table.columns]
+    annual = (1 + returns).resample("YE").prod() - 1
+    table["Year"] = annual.groupby(annual.index.year).first()
+    return table
+
+
+def time_weighted_return(values: ArrayLike, cash_flows: ArrayLike) -> float:
+    """TWR from period-end values and external flows occurring at period start."""
+    v = as_array(values, "values", min_length=2)
+    cf = as_array(cash_flows, "cash_flows")
+    require(len(cf) == len(v), "cash flows must align with values (first flow ignored)")
+    growth = 1.0
+    for t in range(1, len(v)):
+        start = v[t - 1] + cf[t]
+        require(start > 0, "start-of-period value must be positive")
+        growth *= v[t] / start
+    return growth - 1
+
+
+def money_weighted_return(cash_flows: ArrayLike, dates: Sequence[Union[str, _dt.date]]) -> float:
+    """Investor IRR (MWR) from dated flows: contributions negative, final value positive."""
+    return xirr(cash_flows, dates)
+
+
+def modified_dietz_return(begin_value: float, end_value: float, flows: Sequence[tuple[float, float]]) -> float:
+    """Modified Dietz return. ``flows`` holds (amount, weight) with weight = fraction of period remaining."""
+    net = sum(a for a, _ in flows)
+    weighted = sum(a * w for a, w in flows)
+    denom = begin_value + weighted
+    require(abs(denom) > EPSILON, "average capital is zero")
+    return (end_value - begin_value - net) / denom
