@@ -6431,3 +6431,246 @@ def compare_garch_models(returns: ArrayLike) -> list[dict[str, Any]]:
             except (ConvergenceError, ValidationError) as exc:
                 logger.debug("GARCH %s/%s failed: %s", model, dist, exc)
     return sorted(rows, key=lambda r: r["bic"])
+
+
+# =============================================================================
+# SECTION 29. TIME-SERIES UTILITIES AND SMOOTHING
+# =============================================================================
+
+
+def adf_test(values: ArrayLike, lags: Optional[int] = None, alpha: float = 0.05,
+             regression: str = "c") -> TestResult:
+    """Augmented Dickey-Fuller unit-root test.
+
+    Uses statsmodels' MacKinnon p-values when available; otherwise computes
+    the ADF regression directly and uses MacKinnon's asymptotic critical
+    values to approximate the decision.
+    """
+    x = as_array(values, "values", min_length=20)
+    try:
+        from statsmodels.tsa.stattools import adfuller  # type: ignore
+
+        stat, p, used_lag, nobs, crit, _ = adfuller(x, maxlag=lags, regression=regression,
+                                                     autolag="AIC" if lags is None else None)
+        return _decide("Augmented Dickey-Fuller", stat, p, alpha, "the series has a unit root",
+                       "the series is stationary", "the series is non-stationary (unit root)",
+                       lags=int(used_lag), critical_values={k: float(v) for k, v in crit.items()})
+    except ImportError:  # pragma: no cover - optional dependency
+        pass
+    k = lags if lags is not None else int(math.floor(12 * (len(x) / 100) ** 0.25))
+    dx = np.diff(x)
+    y = dx[k:]
+    cols = [x[k:-1]]
+    cols += [dx[k - j : len(dx) - j] for j in range(1, k + 1)]
+    res = ols(y, np.column_stack(cols), keep_residuals=False)
+    stat = res.t_stats["x1"]
+    crit = {"1%": -3.43, "5%": -2.86, "10%": -2.57}
+    p = 0.01 if stat < crit["1%"] else 0.05 if stat < crit["5%"] else 0.10 if stat < crit["10%"] else 0.5
+    return _decide("Augmented Dickey-Fuller", stat, p, alpha, "the series has a unit root",
+                   "the series is stationary", "the series is non-stationary (unit root)",
+                   lags=k, critical_values=crit)
+
+
+def kpss_test(values: ArrayLike, alpha: float = 0.05, regression: str = "c") -> TestResult:
+    """KPSS stationarity test (null: the series is stationary)."""
+    x = as_array(values, "values", min_length=20)
+    n = len(x)
+    if regression == "ct":
+        t = np.arange(n)
+        resid = x - np.polyval(np.polyfit(t, x, 1), t)
+        crit = {"10%": 0.119, "5%": 0.146, "2.5%": 0.176, "1%": 0.216}
+    else:
+        resid = x - x.mean()
+        crit = {"10%": 0.347, "5%": 0.463, "2.5%": 0.574, "1%": 0.739}
+    s = np.cumsum(resid)
+    lags = int(math.ceil(12 * (n / 100) ** 0.25))
+    gamma0 = resid @ resid / n
+    lr_var = gamma0 + 2 * sum((1 - j / (lags + 1)) * (resid[j:] @ resid[:-j]) / n for j in range(1, lags + 1))
+    stat = float(s @ s / (n**2 * lr_var))
+    levels = [(0.216 if regression == "ct" else 0.739, 0.01), (crit["2.5%"], 0.025), (crit["5%"], 0.05), (crit["10%"], 0.10)]
+    p = 0.10
+    for threshold, level in levels:
+        if stat >= threshold:
+            p = level
+            break
+    else:
+        p = 0.10 + 0.4 * (1 - stat / crit["10%"])
+    return _decide("KPSS", stat, p, alpha, "the series is stationary",
+                   "the series is non-stationary", "stationarity cannot be rejected",
+                   critical_values=crit)
+
+
+def stationarity_report(values: ArrayLike) -> dict[str, Any]:
+    """Combine ADF and KPSS to classify stationarity."""
+    adf = adf_test(values)
+    kp = kpss_test(values)
+    if adf.reject_null and not kp.reject_null:
+        verdict = "stationary"
+    elif not adf.reject_null and kp.reject_null:
+        verdict = "non-stationary"
+    elif adf.reject_null and kp.reject_null:
+        verdict = "difference-stationary or structural break"
+    else:
+        verdict = "inconclusive"
+    return {"adf": adf, "kpss": kp, "verdict": verdict}
+
+
+def simple_exponential_smoothing(values: ArrayLike, alpha: float = 0.3, steps: int = 5) -> dict[str, Any]:
+    """Simple exponential smoothing with flat forecasts."""
+    x = as_array(values, "values", min_length=2)
+    ensure_in_range(alpha, 0.0, 1.0, "alpha")
+    level = np.empty(len(x))
+    level[0] = x[0]
+    for t in range(1, len(x)):
+        level[t] = alpha * x[t] + (1 - alpha) * level[t - 1]
+    sse = float(np.sum((x[1:] - level[:-1]) ** 2))
+    return {"fitted": level.tolist(), "forecast": [float(level[-1])] * steps, "sse": sse}
+
+
+def holt_linear(values: ArrayLike, alpha: float = 0.3, beta: float = 0.1, steps: int = 5,
+                damped: Optional[float] = None) -> dict[str, Any]:
+    """Holt's linear trend method with optional damping parameter phi."""
+    x = as_array(values, "values", min_length=3)
+    phi = 1.0 if damped is None else damped
+    level, trend = x[0], x[1] - x[0]
+    fitted = [x[0]]
+    for t in range(1, len(x)):
+        prev_level = level
+        fitted.append(level + phi * trend)
+        level = alpha * x[t] + (1 - alpha) * (prev_level + phi * trend)
+        trend = beta * (level - prev_level) + (1 - beta) * phi * trend
+    fc = []
+    damp_sum = 0.0
+    for h in range(1, steps + 1):
+        damp_sum += phi**h
+        fc.append(float(level + damp_sum * trend))
+    sse = float(np.sum((x - np.array(fitted)) ** 2))
+    return {"fitted": [float(v) for v in fitted], "forecast": fc, "level": float(level),
+            "trend": float(trend), "sse": sse}
+
+
+def holt_winters_additive(values: ArrayLike, season_length: int, alpha: float = 0.3, beta: float = 0.05,
+                          gamma: float = 0.2, steps: int = 12) -> dict[str, Any]:
+    """Additive Holt-Winters seasonal method."""
+    x = as_array(values, "values", min_length=2 * season_length)
+    m = season_length
+    level = x[:m].mean()
+    trend = (x[m : 2 * m].mean() - x[:m].mean()) / m
+    season = list(x[:m] - level)
+    fitted = []
+    for t in range(len(x)):
+        s = season[t % m]
+        fitted.append(level + trend + s)
+        prev_level = level
+        level = alpha * (x[t] - s) + (1 - alpha) * (level + trend)
+        trend = beta * (level - prev_level) + (1 - beta) * trend
+        season[t % m] = gamma * (x[t] - level) + (1 - gamma) * s
+    n = len(x)
+    fc = [float(level + h * trend + season[(n + h - 1) % m]) for h in range(1, steps + 1)]
+    return {"fitted": [float(v) for v in fitted], "forecast": fc,
+            "sse": float(np.sum((x - np.array(fitted)) ** 2))}
+
+
+def optimize_smoothing(values: ArrayLike, method: str = "holt", season_length: int = 12) -> dict[str, Any]:
+    """Choose smoothing parameters by minimising in-sample SSE."""
+    x = as_array(values, "values", min_length=6)
+    if method == "ses":
+        res = sopt.minimize_scalar(lambda a: simple_exponential_smoothing(x, a)["sse"], bounds=(0.01, 0.99),
+                                   method="bounded")
+        return {"alpha": float(res.x), **simple_exponential_smoothing(x, float(res.x))}
+    if method == "holt":
+        res = sopt.minimize(lambda p: holt_linear(x, p[0], p[1])["sse"], [0.3, 0.1],
+                            bounds=[(0.01, 0.99), (0.01, 0.99)], method="L-BFGS-B")
+        a, b = res.x
+        return {"alpha": float(a), "beta": float(b), **holt_linear(x, a, b)}
+    if method == "holt_winters":
+        res = sopt.minimize(lambda p: holt_winters_additive(x, season_length, *p)["sse"], [0.3, 0.05, 0.2],
+                            bounds=[(0.01, 0.99)] * 3, method="L-BFGS-B")
+        a, b, g = res.x
+        return {"alpha": float(a), "beta": float(b), "gamma": float(g),
+                **holt_winters_additive(x, season_length, a, b, g)}
+    raise ValidationError(f"unknown smoothing method '{method}'")
+
+
+def seasonal_decompose(values: ArrayLike, period: int) -> dict[str, list[float]]:
+    """Classical additive decomposition into trend, seasonal and residual."""
+    x = as_array(values, "values", min_length=2 * period)
+    s = pd.Series(x)
+    if period % 2 == 0:
+        trend = s.rolling(period, center=True).mean().rolling(2, center=True).mean().shift(-1)
+    else:
+        trend = s.rolling(period, center=True).mean()
+    detrended = s - trend
+    seasonal_idx = detrended.groupby(np.arange(len(x)) % period).mean()
+    seasonal_idx -= seasonal_idx.mean()
+    seasonal = np.array([seasonal_idx[i % period] for i in range(len(x))])
+    resid = x - trend.to_numpy() - seasonal
+    return {"trend": trend.to_list(), "seasonal": seasonal.tolist(), "residual": resid.tolist()}
+
+
+def hodrick_prescott_filter(values: ArrayLike, lamb: float = 1600.0) -> dict[str, list[float]]:
+    """HP filter separating trend and cycle via a sparse linear solve."""
+    from scipy import sparse
+    from scipy.sparse.linalg import spsolve
+
+    x = as_array(values, "values", min_length=4)
+    n = len(x)
+    d = sparse.diags([np.ones(n - 2), -2 * np.ones(n - 2), np.ones(n - 2)], [0, 1, 2], shape=(n - 2, n))
+    trend = spsolve(sparse.eye(n) + lamb * (d.T @ d), x)
+    return {"trend": np.asarray(trend).tolist(), "cycle": (x - trend).tolist()}
+
+
+def detect_structural_break(values: ArrayLike, min_segment: int = 10) -> dict[str, Any]:
+    """Single mean break point that maximises the Chow F-statistic."""
+    x = as_array(values, "values", min_length=2 * min_segment + 1)
+    n = len(x)
+    sse_full = float(np.sum((x - x.mean()) ** 2))
+    best = {"index": None, "f_statistic": 0.0}
+    for k in range(min_segment, n - min_segment):
+        a, b = x[:k], x[k:]
+        sse_split = float(np.sum((a - a.mean()) ** 2) + np.sum((b - b.mean()) ** 2))
+        if sse_split <= 0:
+            continue
+        f = ((sse_full - sse_split) / 1) / (sse_split / (n - 2))
+        if f > best["f_statistic"]:
+            best = {"index": k, "f_statistic": f}
+    if best["index"] is not None:
+        k = best["index"]
+        best["p_value"] = float(sstats.f.sf(best["f_statistic"], 1, n - 2))
+        best["mean_before"] = float(x[:k].mean())
+        best["mean_after"] = float(x[k:].mean())
+    return best
+
+
+def hurst_exponent(values: ArrayLike, max_lag: int = 100) -> float:
+    """Hurst exponent from the scaling of lagged differences (0.5 = random walk)."""
+    x = as_array(values, "values", min_length=max_lag + 10)
+    lags = np.arange(2, max_lag)
+    tau = np.array([np.std(x[lag:] - x[:-lag]) for lag in lags])
+    valid = tau > 0
+    slope = np.polyfit(np.log(lags[valid]), np.log(tau[valid]), 1)[0]
+    return float(slope)
+
+
+def cointegration_test(y: ArrayLike, x: ArrayLike, alpha: float = 0.05) -> dict[str, Any]:
+    """Engle-Granger two-step cointegration test with hedge ratio."""
+    a = as_array(y, "y", min_length=30)
+    b = as_array(x, "x", min_length=30)
+    ensure_same_length(a, b, names=["y", "x"])
+    reg = ols(a, b.reshape(-1, 1), names=["x"])
+    spread = np.asarray(reg.residuals)
+    try:
+        from statsmodels.tsa.stattools import coint  # type: ignore
+
+        stat, p, crit = coint(a, b)
+        test = _decide("Engle-Granger", stat, p, alpha, "no cointegration", "the series are cointegrated",
+                       "no evidence of cointegration", critical_values=[float(c) for c in crit])
+    except ImportError:  # pragma: no cover
+        test = adf_test(spread, alpha=alpha, regression="n")
+    half_life = float("nan")
+    try:
+        half_life = fit_ornstein_uhlenbeck(spread, dt=1.0)["half_life_periods"]
+    except ValidationError:
+        pass
+    return {"test": test, "hedge_ratio": reg.coefficients["x"], "intercept": reg.coefficients["const"],
+            "spread_zscore": float(zscore(spread)[-1]), "half_life": half_life}
