@@ -6231,3 +6231,203 @@ def rolling_origin_evaluation(values: ArrayLike, order: tuple[int, int, int], *,
         preds.append(res.forecast[-1])
         actuals.append(x[start + horizon - 1])
     return {"order": order, "folds": len(preds), **forecast_accuracy(actuals, preds)}
+
+
+# =============================================================================
+# SECTION 28. GARCH MODELLING
+# =============================================================================
+
+
+@dataclass
+class GarchResult(ResultBase):
+    model: str
+    mu: float
+    omega: float
+    alpha: float
+    beta: float
+    gamma: float
+    persistence: float
+    long_run_volatility: float
+    half_life: float
+    log_likelihood: float
+    aic: float
+    bic: float
+    conditional_volatility: list[float]
+    forecast_volatility: list[float]
+    distribution: str
+    nu: Optional[float] = None
+
+
+def _garch_variance(eps: np.ndarray, omega: float, alpha: float, beta: float, gamma: float,
+                    model: str, init_var: float) -> np.ndarray:
+    n = len(eps)
+    sig2 = np.empty(n)
+    sig2[0] = init_var
+    if model == "egarch":
+        log_s = math.log(init_var)
+        e_abs = math.sqrt(2 / math.pi)
+        for t in range(1, n):
+            z = eps[t - 1] / math.sqrt(sig2[t - 1])
+            log_s = omega + beta * log_s + alpha * (abs(z) - e_abs) + gamma * z
+            log_s = clamp(log_s, -50.0, 50.0)
+            sig2[t] = math.exp(log_s)
+        return sig2
+    for t in range(1, n):
+        leverage = gamma * eps[t - 1] ** 2 if (model == "gjr" and eps[t - 1] < 0) else 0.0
+        sig2[t] = omega + alpha * eps[t - 1] ** 2 + leverage + beta * sig2[t - 1]
+    return sig2
+
+
+def fit_garch(
+    returns: ArrayLike,
+    *,
+    model: str = "garch",
+    distribution: str = "normal",
+    forecast_horizon: int = 10,
+    periods: Union[int, str] = "daily",
+) -> GarchResult:
+    """Maximum likelihood GARCH(1,1), GJR-GARCH(1,1) or EGARCH(1,1).
+
+    Returns are rescaled internally by 100 for numerical stability; reported
+    parameters and volatilities are in the original units.  Volatility
+    outputs are annualised with ``periods``.
+    """
+    require(model in {"garch", "gjr", "egarch"}, "model must be garch, gjr or egarch")
+    require(distribution in {"normal", "t"}, "distribution must be normal or t")
+    r = as_array(returns, "returns", min_length=50) * 100.0
+    var0 = float(r.var())
+    use_t = distribution == "t"
+
+    def unpack(params: np.ndarray) -> tuple[float, float, float, float, float, float]:
+        mu, omega, alpha, beta = params[:4]
+        gamma = params[4] if model in {"gjr", "egarch"} else 0.0
+        nu = params[-1] if use_t else float("inf")
+        return mu, omega, alpha, beta, gamma, nu
+
+    def neg_ll(params: np.ndarray) -> float:
+        mu, omega, alpha, beta, gamma, nu = unpack(params)
+        eps = r - mu
+        if model != "egarch":
+            if omega <= 0 or alpha < 0 or beta < 0 or alpha + beta + 0.5 * gamma >= 0.9999:
+                return 1e10
+            if model == "gjr" and alpha + gamma < 0:
+                return 1e10
+        elif abs(beta) >= 0.9999:
+            return 1e10
+        if use_t and nu <= 2.05:
+            return 1e10
+        sig2 = _garch_variance(eps, omega, alpha, beta, gamma, model, var0)
+        if not np.all(np.isfinite(sig2)) or np.any(sig2 <= 0):
+            return 1e10
+        if use_t:
+            scale = (nu - 2) / nu
+            z2 = eps**2 / (sig2 * scale)
+            ll = (math.lgamma((nu + 1) / 2) - math.lgamma(nu / 2) - 0.5 * math.log(math.pi * nu)
+                  - 0.5 * np.log(sig2 * scale) - (nu + 1) / 2 * np.log1p(z2 / nu))
+            return float(-np.sum(ll))
+        return float(0.5 * np.sum(np.log(2 * math.pi * sig2) + eps**2 / sig2))
+
+    if model == "egarch":
+        x0 = [r.mean(), 0.05 * math.log(var0) * (1 - 0.95), 0.1, 0.95, -0.05]
+        bounds = [(None, None), (-5, 5), (-1, 2), (-0.9999, 0.9999), (-1, 1)]
+    else:
+        x0 = [r.mean(), var0 * 0.05, 0.08, 0.88]
+        bounds = [(None, None), (1e-8, None), (0.0, 1.0), (0.0, 1.0)]
+        if model == "gjr":
+            x0.append(0.05)
+            bounds.append((-1.0, 1.0))
+    if use_t:
+        x0.append(8.0)
+        bounds.append((2.1, 200.0))
+    res = sopt.minimize(neg_ll, np.asarray(x0, dtype=float), method="L-BFGS-B", bounds=bounds)
+    if not res.success or res.fun >= 1e9:
+        res = sopt.minimize(neg_ll, np.asarray(x0, dtype=float), method="Nelder-Mead",
+                            options={"maxiter": 20_000, "xatol": 1e-8, "fatol": 1e-8})
+    if res.fun >= 1e9:
+        raise ConvergenceError("GARCH likelihood optimisation failed")
+    mu, omega, alpha, beta, gamma, nu = unpack(res.x)
+    eps = r - mu
+    sig2 = _garch_variance(eps, omega, alpha, beta, gamma, model, var0)
+    n_per = periods_per_year(periods)
+    if model == "egarch":
+        persistence = abs(beta)
+        long_run_var = math.exp(omega / (1 - beta)) if abs(beta) < 1 else float("nan")
+    else:
+        persistence = alpha + beta + 0.5 * gamma
+        long_run_var = omega / (1 - persistence) if persistence < 1 else float("nan")
+    # Multi-step variance forecast.
+    last_eps = eps[-1]
+    next_var = (omega + alpha * last_eps**2 + (gamma * last_eps**2 if model == "gjr" and last_eps < 0 else 0.0)
+                + beta * sig2[-1]) if model != "egarch" else _garch_variance(
+                    np.append(eps, 0.0), omega, alpha, beta, gamma, model, var0)[-1]
+    fc_var = []
+    v = next_var
+    for _ in range(forecast_horizon):
+        fc_var.append(v)
+        if math.isfinite(long_run_var):
+            v = long_run_var + persistence * (v - long_run_var)
+    k = len(res.x)
+    ll = -float(res.fun) - len(r) * math.log(100.0)
+    half_life = math.log(0.5) / math.log(persistence) if 0 < persistence < 1 else float("inf")
+    return GarchResult(
+        model=model,
+        mu=float(mu / 100),
+        omega=float(omega / 1e4) if model != "egarch" else float(omega),
+        alpha=float(alpha),
+        beta=float(beta),
+        gamma=float(gamma),
+        persistence=float(persistence),
+        long_run_volatility=float(math.sqrt(long_run_var) / 100 * math.sqrt(n_per)) if math.isfinite(long_run_var) else float("nan"),
+        half_life=float(half_life),
+        log_likelihood=ll,
+        aic=2 * k - 2 * ll,
+        bic=k * math.log(len(r)) - 2 * ll,
+        conditional_volatility=(np.sqrt(sig2) / 100 * math.sqrt(n_per)).tolist(),
+        forecast_volatility=(np.sqrt(np.array(fc_var)) / 100 * math.sqrt(n_per)).tolist(),
+        distribution=distribution,
+        nu=float(nu) if use_t else None,
+    )
+
+
+def simulate_garch(
+    omega: float, alpha: float, beta: float, n: int, *, mu: float = 0.0, gamma: float = 0.0,
+    seed: Optional[int] = None, burn: int = 500,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Simulate returns from a (GJR-)GARCH(1,1) with normal innovations."""
+    require(alpha + beta + 0.5 * gamma < 1, "process must be covariance stationary")
+    rng = np.random.default_rng(seed)
+    total = n + burn
+    eps = np.empty(total)
+    sig2 = np.empty(total)
+    sig2[0] = omega / (1 - alpha - beta - 0.5 * gamma)
+    eps[0] = math.sqrt(sig2[0]) * rng.standard_normal()
+    for t in range(1, total):
+        lev = gamma * eps[t - 1] ** 2 if eps[t - 1] < 0 else 0.0
+        sig2[t] = omega + alpha * eps[t - 1] ** 2 + lev + beta * sig2[t - 1]
+        eps[t] = math.sqrt(sig2[t]) * rng.standard_normal()
+    return mu + eps[burn:], np.sqrt(sig2[burn:])
+
+
+def garch_var_forecast(result: GarchResult, confidence: float = 0.99, periods: Union[int, str] = "daily") -> dict[str, float]:
+    """One-step-ahead VaR from a fitted GARCH model."""
+    ensure_probability(confidence, "confidence")
+    vol = result.forecast_volatility[0] / math.sqrt(periods_per_year(periods))
+    if result.distribution == "t" and result.nu:
+        q = student_t_scaled_quantile(1 - confidence, result.nu)
+    else:
+        q = float(sstats.norm.ppf(1 - confidence))
+    return {"volatility": vol, "var": float(-(result.mu + q * vol)), "confidence": confidence}
+
+
+def compare_garch_models(returns: ArrayLike) -> list[dict[str, Any]]:
+    """Fit GARCH, GJR and EGARCH (normal and t) and rank them by BIC."""
+    rows = []
+    for model in ("garch", "gjr", "egarch"):
+        for dist in ("normal", "t"):
+            try:
+                res = fit_garch(returns, model=model, distribution=dist)
+                rows.append({"model": model, "distribution": dist, "aic": res.aic, "bic": res.bic,
+                             "persistence": res.persistence, "log_likelihood": res.log_likelihood})
+            except (ConvergenceError, ValidationError) as exc:
+                logger.debug("GARCH %s/%s failed: %s", model, dist, exc)
+    return sorted(rows, key=lambda r: r["bic"])
