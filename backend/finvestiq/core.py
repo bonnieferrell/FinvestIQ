@@ -5559,3 +5559,197 @@ def bootstrap_paths(returns: ArrayLike, horizon: int, paths: int = 5_000, *, blo
     starts = rng.integers(0, len(r) - block_size + 1, (paths, n_blocks))
     idx = (starts[:, :, None] + np.arange(block_size)).reshape(paths, -1)[:, :horizon]
     return r[idx]
+
+
+# =============================================================================
+# SECTION 25. ADVANCED STOCHASTIC PROCESSES
+# =============================================================================
+
+
+def simulate_merton_jump_diffusion(
+    s0: float,
+    mu: float,
+    sigma: float,
+    jump_intensity: float,
+    jump_mean: float,
+    jump_std: float,
+    horizon_years: float,
+    steps: int = 252,
+    paths: int = 5_000,
+    *,
+    seed: Optional[int] = None,
+) -> np.ndarray:
+    """Merton (1976) jump-diffusion paths.
+
+    Jumps arrive as a Poisson process with intensity ``jump_intensity`` per
+    year; log jump sizes are N(jump_mean, jump_std^2).  The drift is
+    compensated so that ``mu`` remains the expected return.
+    """
+    ensure_positive(s0, "s0")
+    ensure_positive(jump_intensity, "jump_intensity", allow_zero=True)
+    rng = np.random.default_rng(seed)
+    dt = horizon_years / steps
+    kappa = math.exp(jump_mean + 0.5 * jump_std**2) - 1
+    drift = (mu - 0.5 * sigma**2 - jump_intensity * kappa) * dt
+    z = rng.standard_normal((paths, steps))
+    n_jumps = rng.poisson(jump_intensity * dt, (paths, steps))
+    jump_sizes = n_jumps * jump_mean + np.sqrt(n_jumps) * jump_std * rng.standard_normal((paths, steps))
+    increments = drift + sigma * math.sqrt(dt) * z + jump_sizes
+    return s0 * np.exp(np.concatenate([np.zeros((paths, 1)), np.cumsum(increments, axis=1)], axis=1))
+
+
+def merton_jump_call_price(
+    spot: float, strike: float, t: float, rate: float, sigma: float,
+    jump_intensity: float, jump_mean: float, jump_std: float, terms: int = 60,
+) -> float:
+    """Closed-form Merton jump-diffusion call as a Poisson mixture of BS prices."""
+    kappa = math.exp(jump_mean + 0.5 * jump_std**2) - 1
+    lam_prime = jump_intensity * (1 + kappa)
+    price = 0.0
+    for n in range(terms):
+        sigma_n = math.sqrt(sigma**2 + n * jump_std**2 / t)
+        r_n = rate - jump_intensity * kappa + n * math.log(1 + kappa) / t
+        weight = math.exp(-lam_prime * t) * (lam_prime * t) ** n / math.factorial(n)
+        price += weight * black_scholes_price(spot, strike, t, r_n, sigma_n, OptionType.CALL)
+    return price
+
+
+def simulate_heston(
+    s0: float,
+    v0: float,
+    mu: float,
+    kappa: float,
+    theta: float,
+    xi: float,
+    rho: float,
+    horizon_years: float,
+    steps: int = 252,
+    paths: int = 5_000,
+    *,
+    seed: Optional[int] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Heston stochastic volatility with full-truncation Euler.
+
+    Returns ``(prices, variances)`` each of shape paths x steps+1.
+    """
+    ensure_in_range(rho, -1.0, 1.0, "rho")
+    ensure_positive(v0, "v0", allow_zero=True)
+    rng = np.random.default_rng(seed)
+    dt = horizon_years / steps
+    s = np.full((paths, steps + 1), float(s0))
+    v = np.full((paths, steps + 1), float(v0))
+    for t in range(steps):
+        z1 = rng.standard_normal(paths)
+        z2 = rho * z1 + math.sqrt(1 - rho**2) * rng.standard_normal(paths)
+        v_pos = np.maximum(v[:, t], 0.0)
+        v[:, t + 1] = v[:, t] + kappa * (theta - v_pos) * dt + xi * np.sqrt(v_pos * dt) * z2
+        s[:, t + 1] = s[:, t] * np.exp((mu - 0.5 * v_pos) * dt + np.sqrt(v_pos * dt) * z1)
+    return s, np.maximum(v, 0.0)
+
+
+def feller_condition(kappa: float, theta: float, xi: float) -> bool:
+    """True when 2 kappa theta > xi^2 (variance stays strictly positive)."""
+    return 2 * kappa * theta > xi**2
+
+
+def simulate_ornstein_uhlenbeck(
+    x0: float,
+    theta: float,
+    mu: float,
+    sigma: float,
+    horizon_years: float,
+    steps: int = 252,
+    paths: int = 1_000,
+    *,
+    seed: Optional[int] = None,
+) -> np.ndarray:
+    """Exact simulation of dX = theta (mu - X) dt + sigma dW."""
+    ensure_positive(theta, "theta")
+    rng = np.random.default_rng(seed)
+    dt = horizon_years / steps
+    decay = math.exp(-theta * dt)
+    sd = sigma * math.sqrt((1 - decay**2) / (2 * theta))
+    x = np.empty((paths, steps + 1))
+    x[:, 0] = x0
+    for t in range(steps):
+        x[:, t + 1] = mu + (x[:, t] - mu) * decay + sd * rng.standard_normal(paths)
+    return x
+
+
+def fit_ornstein_uhlenbeck(series: ArrayLike, dt: float = 1.0 / TRADING_DAYS_PER_YEAR) -> dict[str, float]:
+    """Estimate OU parameters by AR(1) regression; also returns the half-life."""
+    x = as_array(series, "series", min_length=10)
+    y, xl = x[1:], x[:-1]
+    b, a, *_ = sstats.linregress(xl, y)
+    require(0 < b < 1, "series is not mean reverting (AR coefficient not in (0, 1))", ar=float(b))
+    resid = y - (a + b * xl)
+    theta = -math.log(b) / dt
+    mu = a / (1 - b)
+    sigma = float(resid.std(ddof=2)) * math.sqrt(2 * theta / (1 - b**2))
+    half_life = math.log(2) / theta
+    return {"theta": theta, "mu": mu, "sigma": sigma, "half_life_years": half_life,
+            "half_life_periods": half_life / dt, "ar_coefficient": float(b)}
+
+
+def simulate_cir(
+    r0: float, kappa: float, theta: float, sigma: float, horizon_years: float,
+    steps: int = 252, paths: int = 1_000, *, seed: Optional[int] = None,
+) -> np.ndarray:
+    """Cox-Ingersoll-Ross short rate with full truncation."""
+    rng = np.random.default_rng(seed)
+    dt = horizon_years / steps
+    r = np.empty((paths, steps + 1))
+    r[:, 0] = r0
+    for t in range(steps):
+        rp = np.maximum(r[:, t], 0)
+        r[:, t + 1] = r[:, t] + kappa * (theta - rp) * dt + sigma * np.sqrt(rp * dt) * rng.standard_normal(paths)
+    return np.maximum(r, 0)
+
+
+def vasicek_zero_coupon_price(r0: float, kappa: float, theta: float, sigma: float, t: float) -> float:
+    """Closed-form Vasicek zero-coupon bond price."""
+    ensure_positive(kappa, "kappa")
+    b = (1 - math.exp(-kappa * t)) / kappa
+    a = math.exp((theta - sigma**2 / (2 * kappa**2)) * (b - t) - sigma**2 * b**2 / (4 * kappa))
+    return a * math.exp(-b * r0)
+
+
+def simulate_regime_switching(
+    s0: float,
+    mus: Sequence[float],
+    sigmas: Sequence[float],
+    transition: np.ndarray,
+    horizon_years: float,
+    steps: int = 252,
+    paths: int = 2_000,
+    *,
+    initial_state: int = 0,
+    seed: Optional[int] = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Markov regime-switching GBM; returns prices and the regime path."""
+    p = as_matrix(transition, "transition", square=True)
+    k = p.shape[0]
+    require(len(mus) == k and len(sigmas) == k, "one mu and sigma per regime is required")
+    require(np.allclose(p.sum(axis=1), 1.0), "transition rows must sum to 1")
+    rng = np.random.default_rng(seed)
+    dt = horizon_years / steps
+    states = np.empty((paths, steps + 1), dtype=int)
+    states[:, 0] = initial_state
+    cum = np.cumsum(p, axis=1)
+    mu_a, sig_a = np.asarray(mus), np.asarray(sigmas)
+    log_s = np.zeros((paths, steps + 1))
+    for t in range(steps):
+        st = states[:, t]
+        z = rng.standard_normal(paths)
+        log_s[:, t + 1] = log_s[:, t] + (mu_a[st] - 0.5 * sig_a[st] ** 2) * dt + sig_a[st] * math.sqrt(dt) * z
+        u = rng.random(paths)
+        states[:, t + 1] = (u[:, None] > cum[st]).sum(axis=1)
+    return s0 * np.exp(log_s), states
+
+
+def brownian_bridge(start: float, end: float, steps: int, sigma: float = 1.0, *, seed: Optional[int] = None) -> np.ndarray:
+    """Brownian bridge between two fixed values over unit time."""
+    rng = np.random.default_rng(seed)
+    t = np.linspace(0, 1, steps + 1)
+    w = np.concatenate([[0.0], np.cumsum(rng.standard_normal(steps) * math.sqrt(1 / steps))])
+    return start + (end - start) * t + sigma * (w - t * w[-1])
