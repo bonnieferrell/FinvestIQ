@@ -8036,3 +8036,108 @@ def resampled_efficient_weights(
         cov_s = nearest_psd(np.cov(sample, rowvar=False))
         acc += np.array(list(mean_variance_optimize(mu_s, cov_s, risk_aversion=risk_aversion).weights.values()))
     return acc / simulations
+
+
+# =============================================================================
+# SECTION 36. EFFICIENT FRONTIER
+# =============================================================================
+
+
+@dataclass
+class FrontierPoint(ResultBase):
+    expected_return: float
+    volatility: float
+    sharpe_ratio: float
+    weights: dict[str, float]
+
+
+@dataclass
+class EfficientFrontier(ResultBase):
+    points: list[FrontierPoint]
+    minimum_variance: FrontierPoint
+    maximum_sharpe: FrontierPoint
+    capital_market_line: list[dict[str, float]]
+    asset_points: list[dict[str, float]]
+
+
+def efficient_frontier(
+    expected_returns: ArrayLike,
+    cov: Any,
+    *,
+    names: Optional[Sequence[str]] = None,
+    n_points: int = 40,
+    constraints: Optional[OptimizationConstraints] = None,
+    risk_free: float = DEFAULT_RISK_FREE_RATE,
+) -> EfficientFrontier:
+    """Trace the efficient frontier between the minimum variance portfolio and
+    the highest achievable return under the constraints."""
+    ensure_int(n_points, "n_points", minimum=2)
+    mu, c, labels = _validate_inputs(expected_returns, cov, names)
+    cons = constraints or OptimizationConstraints()
+    gmv = minimum_variance_portfolio(c, expected_returns=mu, names=labels, constraints=cons, risk_free=risk_free)
+    tan = maximum_sharpe_portfolio(mu, c, names=labels, constraints=cons, risk_free=risk_free)
+    # Highest achievable return: a linear programme over the same constraints.
+    n = len(mu)
+    res_max = sopt.minimize(lambda w: -(w @ mu), np.full(n, cons.budget / n), method="SLSQP",
+                            bounds=cons.bounds(n), constraints=_scipy_constraints(cons, n, labels, None, None))
+    max_ret = float(res_max.x @ mu)
+    points: list[FrontierPoint] = []
+    for target in np.linspace(gmv.expected_return, max_ret, n_points):
+        cons_t = dataclasses.replace(cons, target_return=float(target))
+        try:
+            r = minimum_variance_portfolio(c, expected_returns=mu, names=labels, constraints=cons_t, risk_free=risk_free)
+        except (ValidationError, OptimizationError):
+            continue
+        if not r.success:
+            continue
+        points.append(FrontierPoint(r.expected_return, r.volatility, r.sharpe_ratio, r.weights))
+    to_point = lambda r: FrontierPoint(r.expected_return, r.volatility, r.sharpe_ratio, r.weights)  # noqa: E731
+    max_vol = max([p.volatility for p in points] + [tan.volatility]) * 1.2
+    cml = [{"volatility": float(v), "expected_return": float(risk_free + tan.sharpe_ratio * v)}
+           for v in np.linspace(0, max_vol, 20)]
+    assets = [{"name": lab, "expected_return": float(mu[i]), "volatility": float(math.sqrt(c[i, i]))}
+              for i, lab in enumerate(labels)]
+    return EfficientFrontier(points=points, minimum_variance=to_point(gmv), maximum_sharpe=to_point(tan),
+                             capital_market_line=cml, asset_points=assets)
+
+
+def analytical_frontier(expected_returns: ArrayLike, cov: Any, n_points: int = 50) -> dict[str, Any]:
+    """Unconstrained (shorting allowed) frontier from the Merton (1972) constants."""
+    mu = as_array(expected_returns, "expected_returns")
+    c = as_matrix(cov, "cov", square=True)
+    inv = np.linalg.inv(c)
+    ones = np.ones(len(mu))
+    a = float(ones @ inv @ ones)
+    b = float(ones @ inv @ mu)
+    cc = float(mu @ inv @ mu)
+    d = a * cc - b**2
+    require(d > 0, "expected returns are collinear; frontier is degenerate")
+    gmv_ret = b / a
+    targets = np.linspace(gmv_ret, gmv_ret + 3 * math.sqrt(1 / a), n_points)
+    vols = np.sqrt((a * targets**2 - 2 * b * targets + cc) / d)
+    return {"a": a, "b": b, "c": cc, "d": d, "gmv_return": gmv_ret, "gmv_volatility": math.sqrt(1 / a),
+            "returns": targets.tolist(), "volatilities": vols.tolist()}
+
+
+def frontier_weight_transitions(frontier: EfficientFrontier) -> pd.DataFrame:
+    """Asset weights along the frontier (rows = frontier points)."""
+    rows = [{"expected_return": p.expected_return, "volatility": p.volatility, **p.weights}
+            for p in frontier.points]
+    return pd.DataFrame(rows)
+
+
+def portfolio_efficiency_gap(weights: ArrayLike, frontier: EfficientFrontier) -> dict[str, float]:
+    """Distance of a portfolio below the frontier at its own volatility."""
+    pts = sorted(frontier.points, key=lambda p: p.volatility)
+    require(len(pts) >= 2, "frontier has too few points")
+    w = as_array(weights, "weights")
+    names = list(pts[0].weights)
+    mu = np.array([a["expected_return"] for a in frontier.asset_points])
+    vols = np.array([a["volatility"] for a in frontier.asset_points])
+    require(len(w) == len(names), "weights must match frontier assets")
+    # Rebuild covariance from frontier weights is impossible; use the points' interpolation.
+    ret = float(w @ mu)
+    vol_upper_bound = float(np.abs(w) @ vols)
+    frontier_ret = linear_interpolate(vol_upper_bound, [p.volatility for p in pts], [p.expected_return for p in pts])
+    return {"portfolio_return": ret, "frontier_return_at_vol_bound": frontier_ret,
+            "return_gap": frontier_ret - ret}
