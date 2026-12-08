@@ -20333,3 +20333,362 @@ def volatility_risk_premium(implied_vols: ArrayLike, subsequent_realized_vols: A
     spread = iv - rv
     return {"mean_premium": float(spread.mean()), "median_premium": float(np.median(spread)),
             "positive_share": float((spread > 0).mean()), "t_stat": float(spread.mean() / (spread.std(ddof=1) / math.sqrt(len(spread))))}
+
+
+# =============================================================================
+# SECTION 126. SHORT-RATE MODEL CALIBRATION
+# =============================================================================
+
+
+def vasicek_yield(r0: float, kappa: float, theta: float, sigma: float, t: float) -> float:
+    """Continuously compounded zero yield implied by the Vasicek model."""
+    return -math.log(vasicek_zero_coupon_price(r0, kappa, theta, sigma, t)) / t
+
+
+def cir_zero_coupon_price(r0: float, kappa: float, theta: float, sigma: float, t: float) -> float:
+    """Closed-form CIR zero-coupon bond price."""
+    gamma = math.sqrt(kappa**2 + 2 * sigma**2)
+    denom = (gamma + kappa) * (math.exp(gamma * t) - 1) + 2 * gamma
+    a = (2 * gamma * math.exp((kappa + gamma) * t / 2) / denom) ** (2 * kappa * theta / sigma**2)
+    b = 2 * (math.exp(gamma * t) - 1) / denom
+    return a * math.exp(-b * r0)
+
+
+def calibrate_short_rate_model(maturities: ArrayLike, zero_yields: ArrayLike, model: str = "vasicek") -> dict[str, Any]:
+    """Fit Vasicek or CIR parameters to an observed zero curve (least squares on yields)."""
+    m = as_array(maturities, "maturities", min_length=4)
+    y = as_array(zero_yields, "zero_yields", min_length=4)
+    require(model in {"vasicek", "cir"}, "model must be vasicek or cir")
+
+    def model_yield(params: np.ndarray, t: float) -> float:
+        r0, kappa, theta, sigma = params
+        if model == "vasicek":
+            return vasicek_yield(r0, kappa, theta, sigma, t)
+        return -math.log(cir_zero_coupon_price(max(r0, 1e-8), kappa, theta, sigma, t)) / t
+
+    def loss(params: np.ndarray) -> float:
+        if params[1] <= 0 or params[3] <= 0 or (model == "cir" and params[2] <= 0):
+            return 1e6
+        try:
+            return float(sum((model_yield(params, t) - yy) ** 2 for t, yy in zip(m, y)))
+        except (OverflowError, ValueError):
+            return 1e6
+
+    x0 = np.array([y[0], 0.3, y[-1], 0.01])
+    res = sopt.minimize(loss, x0, method="Nelder-Mead", options={"maxiter": 8000, "xatol": 1e-10, "fatol": 1e-14})
+    r0, kappa, theta, sigma = res.x
+    fitted = [model_yield(res.x, t) for t in m]
+    return {"model": model, "r0": float(r0), "kappa": float(kappa), "theta": float(theta), "sigma": float(sigma),
+            "rmse_bp": float(math.sqrt(res.fun / len(m)) * 1e4), "fitted_yields": fitted,
+            "feller_satisfied": bool(2 * kappa * theta > sigma**2) if model == "cir" else None}
+
+
+def hull_white_theta(curve: DiscountCurve, a: float, sigma: float, t: float, h: float = 1e-4) -> float:
+    """Hull-White drift term theta(t) fitting the initial forward curve exactly."""
+    def inst_fwd(x: float) -> float:
+        x = max(x, h)
+        return -(math.log(curve.discount(x + h)) - math.log(curve.discount(x - h if x > h else x))) / (2 * h if x > h else h)
+
+    f = inst_fwd(t)
+    dfdt = (inst_fwd(t + h) - inst_fwd(max(t - h, h))) / (2 * h)
+    return dfdt + a * f + sigma**2 / (2 * a) * (1 - math.exp(-2 * a * t))
+
+
+def hull_white_zcb_option(curve: DiscountCurve, a: float, sigma: float, option_expiry: float, bond_maturity: float,
+                          strike: float, call: bool = True) -> float:
+    """European option on a zero-coupon bond under Hull-White (Jamshidian closed form)."""
+    p_t = curve.discount(option_expiry)
+    p_s = curve.discount(bond_maturity)
+    b = (1 - math.exp(-a * (bond_maturity - option_expiry))) / a
+    sigma_p = sigma * math.sqrt((1 - math.exp(-2 * a * option_expiry)) / (2 * a)) * b
+    h = math.log(p_s / (p_t * strike)) / sigma_p + sigma_p / 2
+    if call:
+        return p_s * sstats.norm.cdf(h) - strike * p_t * sstats.norm.cdf(h - sigma_p)
+    return strike * p_t * sstats.norm.cdf(-h + sigma_p) - p_s * sstats.norm.cdf(-h)
+
+
+# =============================================================================
+# SECTION 127. UTILITY-BASED PORTFOLIO CHOICE
+# =============================================================================
+
+
+def crra_utility(wealth: ArrayLike, gamma: float) -> np.ndarray:
+    """Constant relative risk aversion utility."""
+    w = as_array(wealth, "wealth")
+    require(bool(np.all(w > 0)), "wealth must be positive for CRRA utility")
+    return np.log(w) if abs(gamma - 1) < 1e-12 else (w ** (1 - gamma) - 1) / (1 - gamma)
+
+
+def certainty_equivalent(wealth_outcomes: ArrayLike, gamma: float) -> float:
+    """Sure wealth giving the same expected CRRA utility as a distribution of outcomes."""
+    w = as_array(wealth_outcomes, "wealth_outcomes")
+    eu = float(np.mean(crra_utility(w, gamma)))
+    if abs(gamma - 1) < 1e-12:
+        return math.exp(eu)
+    return (eu * (1 - gamma) + 1) ** (1 / (1 - gamma))
+
+
+def expected_utility_optimize(scenario_returns: Any, gamma: float = 3.0, *, names: Optional[Sequence[str]] = None,
+                              max_weight: float = 1.0) -> dict[str, Any]:
+    """Maximise expected CRRA utility over scenarios (captures skew and fat tails, unlike MVO)."""
+    r = as_matrix(scenario_returns, "scenario_returns", min_rows=50)
+    n = r.shape[1]
+    labels = list(names) if names else [f"asset_{i + 1}" for i in range(n)]
+
+    def neg_eu(w: np.ndarray) -> float:
+        wealth = 1 + r @ w
+        if np.any(wealth <= 0):
+            return 1e6
+        return -float(np.mean(crra_utility(wealth, gamma)))
+
+    res = sopt.minimize(neg_eu, np.full(n, 1 / n), method="SLSQP", bounds=[(0, max_weight)] * n,
+                        constraints=[{"type": "eq", "fun": lambda w: w.sum() - 1}], options={"ftol": 1e-12})
+    w = res.x
+    wealth = 1 + r @ w
+    return {"weights": dict(zip(labels, w.tolist())), "expected_return": float(wealth.mean() - 1),
+            "certainty_equivalent_return": certainty_equivalent(wealth, gamma) - 1, "success": bool(res.success)}
+
+
+def merton_optimal_share(expected_excess_return: float, volatility: float, gamma: float) -> float:
+    """Merton's optimal constant risky share (mu - r) / (gamma sigma^2)."""
+    ensure_positive(volatility, "volatility")
+    ensure_positive(gamma, "gamma")
+    return expected_excess_return / (gamma * volatility**2)
+
+
+def omega_optimize(scenario_returns: Any, threshold: float = 0.0, *, names: Optional[Sequence[str]] = None) -> dict[str, Any]:
+    """Maximise the Omega ratio over scenarios (long-only, fully invested)."""
+    r = as_matrix(scenario_returns, "scenario_returns", min_rows=30)
+    n = r.shape[1]
+    labels = list(names) if names else [f"asset_{i + 1}" for i in range(n)]
+
+    def neg_omega(w: np.ndarray) -> float:
+        p = r @ w
+        gains = np.maximum(p - threshold, 0).sum()
+        losses = np.maximum(threshold - p, 0).sum()
+        return -gains / max(losses, 1e-12)
+
+    res = sopt.minimize(neg_omega, np.full(n, 1 / n), method="SLSQP", bounds=[(0, 1)] * n,
+                        constraints=[{"type": "eq", "fun": lambda w: w.sum() - 1}])
+    return {"weights": dict(zip(labels, res.x.tolist())), "omega": float(-res.fun)}
+
+
+def stochastic_dominance(a: ArrayLike, b: ArrayLike, grid_points: int = 200) -> dict[str, bool]:
+    """First and second order stochastic dominance of return distribution a over b."""
+    x, y = as_array(a, "a", min_length=10), as_array(b, "b", min_length=10)
+    grid = np.linspace(min(x.min(), y.min()), max(x.max(), y.max()), grid_points)
+    fa = np.searchsorted(np.sort(x), grid, side="right") / len(x)
+    fb = np.searchsorted(np.sort(y), grid, side="right") / len(y)
+    first = bool(np.all(fa <= fb + 1e-12) and np.any(fa < fb - 1e-12))
+    step = grid[1] - grid[0]
+    ia, ib = np.cumsum(fa) * step, np.cumsum(fb) * step
+    second = bool(np.all(ia <= ib + 1e-12) and np.any(ia < ib - 1e-12))
+    return {"first_order": first, "second_order": second}
+
+
+# =============================================================================
+# SECTION 128. SMALL BUSINESS VALUATION AND MERGER MODELLING
+# =============================================================================
+
+
+def sellers_discretionary_earnings(net_income: float, owner_compensation: float, interest: float, depreciation: float,
+                                   one_off_expenses: float = 0.0, non_operating_income: float = 0.0) -> float:
+    """SDE: earnings available to one full-time owner-operator."""
+    return net_income + owner_compensation + interest + depreciation + one_off_expenses - non_operating_income
+
+
+def small_business_valuation(sde: float, ebitda: float, revenue: float, *, industry_sde_multiple: float = 2.5,
+                             industry_ebitda_multiple: float = 4.5, industry_revenue_multiple: float = 0.6,
+                             owner_dependence: float = 0.5, customer_concentration: float = 0.2,
+                             growth: float = 0.03) -> dict[str, Any]:
+    """Blended multiple valuation with qualitative risk adjustments (0-1 scales)."""
+    risk_adj = 1 - 0.25 * clamp(owner_dependence, 0, 1) - 0.3 * clamp(customer_concentration, 0, 1) + clamp(growth, -0.2, 0.3)
+    values = {"sde_method": sde * industry_sde_multiple * risk_adj,
+              "ebitda_method": ebitda * industry_ebitda_multiple * risk_adj,
+              "revenue_method": revenue * industry_revenue_multiple * risk_adj}
+    weights = {"sde_method": 0.5, "ebitda_method": 0.35, "revenue_method": 0.15}
+    blended = sum(values[k] * weights[k] for k in values)
+    return {"values": values, "risk_adjustment": risk_adj, "blended_value": blended,
+            "range": [min(values.values()), max(values.values())]}
+
+
+def merger_synergy_npv(revenue_synergies: Sequence[float], cost_synergies: Sequence[float], integration_costs: Sequence[float],
+                       margin_on_revenue_synergies: float, tax_rate: float, discount_rate: float,
+                       terminal_growth: float = 0.02) -> dict[str, float]:
+    """NPV of synergies net of integration costs, with a terminal value on the final year."""
+    n = max(len(revenue_synergies), len(cost_synergies), len(integration_costs))
+    pad = lambda s: list(s) + [s[-1] if s else 0.0] * (n - len(s))  # noqa: E731
+    rev, cost, integ = pad(revenue_synergies), pad(cost_synergies), pad(integration_costs) if integration_costs else [0.0] * n
+    flows = [(rev[t] * margin_on_revenue_synergies + cost[t]) * (1 - tax_rate) - integ[t] * (1 - tax_rate) for t in range(n)]
+    pv = sum(f / (1 + discount_rate) ** (t + 1) for t, f in enumerate(flows))
+    steady = (rev[-1] * margin_on_revenue_synergies + cost[-1]) * (1 - tax_rate)
+    tv = steady * (1 + terminal_growth) / (discount_rate - terminal_growth) / (1 + discount_rate) ** n
+    return {"pv_explicit": pv, "pv_terminal": tv, "synergy_npv": pv + tv, "annual_run_rate_after_tax": steady}
+
+
+def exchange_ratio_analysis(acquirer_price: float, target_price: float, premium: float, acquirer_shares: float,
+                            target_shares: float) -> dict[str, float]:
+    """All-stock deal exchange ratio and pro forma ownership."""
+    ratio = target_price * (1 + premium) / acquirer_price
+    new_shares = ratio * target_shares
+    return {"exchange_ratio": ratio, "new_shares": new_shares,
+            "target_ownership": new_shares / (acquirer_shares + new_shares),
+            "deal_value": new_shares * acquirer_price}
+
+
+def contribution_analysis(acquirer: Mapping[str, float], target: Mapping[str, float]) -> dict[str, float]:
+    """Relative contribution of each party to combined revenue, EBITDA, net income, etc."""
+    return {k: safe_divide(target[k], acquirer[k] + target[k]) for k in acquirer if k in target}
+
+
+# =============================================================================
+# SECTION 129. RETIREMENT INCOME STRATEGIES
+# =============================================================================
+
+
+def guardrails_withdrawal(portfolio_value: float, initial_rate: float, years: int, expected_return: float,
+                          volatility: float, *, inflation: float = 0.025, upper_guard: float = 0.8, lower_guard: float = 1.2,
+                          adjustment: float = 0.1, simulations: int = 3_000, seed: Optional[int] = 0) -> dict[str, Any]:
+    """Guyton-Klinger style guardrails: cut spending after bad years, raise after good ones."""
+    rng = np.random.default_rng(seed)
+    log_mu = math.log1p(expected_return) - 0.5 * volatility**2
+    shocks = np.exp(log_mu + volatility * rng.standard_normal((simulations, years)))
+    bal = np.full(simulations, portfolio_value, dtype=float)
+    spend = np.full(simulations, portfolio_value * initial_rate)
+    min_spend = spend.copy()
+    total_income = np.zeros(simulations)
+    depleted = np.zeros(simulations, dtype=bool)
+    for y in range(years):
+        rate_now = np.divide(spend, bal, out=np.full(simulations, np.inf), where=bal > 0)
+        spend = np.where(rate_now > initial_rate * lower_guard, spend * (1 - adjustment), spend)
+        spend = np.where(rate_now < initial_rate * upper_guard, spend * (1 + adjustment), spend)
+        paid = np.minimum(spend, bal)
+        total_income += paid
+        bal = (bal - paid) * shocks[:, y]
+        depleted |= bal <= 1e-6
+        min_spend = np.minimum(min_spend, spend)
+        spend *= 1 + inflation
+    return {"success_probability": float((~depleted).mean()), "median_lifetime_income": float(np.median(total_income)),
+            "median_ending_balance": float(np.median(bal)),
+            "p10_minimum_spending": float(np.quantile(min_spend, 0.1))}
+
+
+def bucket_strategy(portfolio_value: float, annual_spending: float, *, cash_years: int = 2, bond_years: int = 5) -> dict[str, float]:
+    """Three-bucket retirement allocation: cash, bonds and growth."""
+    cash = min(portfolio_value, annual_spending * cash_years)
+    bonds = min(portfolio_value - cash, annual_spending * bond_years)
+    growth = portfolio_value - cash - bonds
+    return {"cash_bucket": cash, "bond_bucket": bonds, "growth_bucket": growth,
+            "years_covered_without_equities": (cash + bonds) / annual_spending if annual_spending else float("inf")}
+
+
+def social_security_breakeven(benefit_early: float, benefit_late: float, age_early: int, age_late: int) -> float:
+    """Age at which delaying benefits pays off (undiscounted)."""
+    require(benefit_late > benefit_early and age_late > age_early, "late benefit must be larger and later")
+    foregone = benefit_early * 12 * (age_late - age_early)
+    return age_late + foregone / ((benefit_late - benefit_early) * 12)
+
+
+def required_minimum_distribution(balance: float, age: int) -> dict[str, float]:
+    """RMD using the IRS Uniform Lifetime Table (2022+) distribution periods for ages 73-100."""
+    table = {73: 26.5, 74: 25.5, 75: 24.6, 76: 23.7, 77: 22.9, 78: 22.0, 79: 21.1, 80: 20.2, 81: 19.4, 82: 18.5,
+             83: 17.7, 84: 16.8, 85: 16.0, 86: 15.2, 87: 14.4, 88: 13.7, 89: 12.9, 90: 12.2, 91: 11.5, 92: 10.8,
+             93: 10.1, 94: 9.5, 95: 8.9, 96: 8.4, 97: 7.8, 98: 7.3, 99: 6.8, 100: 6.4}
+    if age < 73:
+        return {"rmd": 0.0, "distribution_period": float("nan")}
+    period = table.get(min(age, 100), 6.4)
+    return {"rmd": balance / period, "distribution_period": period}
+
+
+# =============================================================================
+# SECTION 130. COUNTRY RISK
+# =============================================================================
+
+
+def sovereign_risk_score(debt_to_gdp: float, fiscal_balance: float, current_account: float, fx_reserves_months: float,
+                         inflation: float, gdp_growth: float, governance: float) -> dict[str, Any]:
+    """0-100 sovereign risk score (higher = riskier) from macro fundamentals (ratios as decimals)."""
+    components = {
+        "debt": clamp((debt_to_gdp - 0.4) / 0.8, 0, 1) * 25,
+        "fiscal": clamp(-fiscal_balance / 0.08, 0, 1) * 15,
+        "external": clamp(-current_account / 0.06, 0, 1) * 15,
+        "reserves": clamp((6 - fx_reserves_months) / 6, 0, 1) * 10,
+        "inflation": clamp((inflation - 0.03) / 0.2, 0, 1) * 15,
+        "growth": clamp((0.03 - gdp_growth) / 0.06, 0, 1) * 10,
+        "governance": clamp(1 - governance, 0, 1) * 10,
+    }
+    score = float(sum(components.values()))
+    bucket = "low" if score < 25 else "moderate" if score < 45 else "elevated" if score < 65 else "high"
+    return {"score": score, "risk": bucket, "components": components}
+
+
+def country_risk_premium(sovereign_default_spread: float, equity_vol: float, bond_vol: float) -> float:
+    """Damodaran-style country risk premium: default spread scaled by relative equity volatility."""
+    ensure_positive(bond_vol, "bond_vol")
+    return sovereign_default_spread * equity_vol / bond_vol
+
+
+def lambda_exposure(revenue_share_in_country: float, average_company_share: float) -> float:
+    """Company-specific exposure to country risk relative to the average local firm."""
+    ensure_positive(average_company_share, "average_company_share")
+    return revenue_share_in_country / average_company_share
+
+
+# =============================================================================
+# SECTION 131. COMMENTARY GENERATION
+# =============================================================================
+
+
+def _direction_word(value: float, up: str = "rose", down: str = "fell", flat: str = "was flat") -> str:
+    if value > 0.0005:
+        return up
+    if value < -0.0005:
+        return down
+    return flat
+
+
+def portfolio_commentary(portfolio_return: float, benchmark_return: float, top_contributors: Sequence[tuple[str, float]],
+                         bottom_contributors: Sequence[tuple[str, float]], period: str = "the month",
+                         market_context: Optional[str] = None) -> str:
+    """Client-letter style performance commentary built from computed figures."""
+    active = portfolio_return - benchmark_return
+    parts = [f"Over {period} the portfolio {_direction_word(portfolio_return, 'returned', 'lost', 'was flat at')} "
+             f"{abs(portfolio_return):.2%}, {'ahead of' if active >= 0 else 'behind'} the benchmark's "
+             f"{benchmark_return:+.2%} by {abs(active) * 1e4:.0f} basis points."]
+    if market_context:
+        parts.append(market_context.strip().rstrip(".") + ".")
+    if top_contributors:
+        names = ", ".join(f"{s} ({c * 1e4:+.0f} bp)" for s, c in top_contributors[:3])
+        parts.append(f"The largest positive contributions came from {names}.")
+    if bottom_contributors:
+        names = ", ".join(f"{s} ({c * 1e4:+.0f} bp)" for s, c in bottom_contributors[:3])
+        parts.append(f"Detractors included {names}.")
+    parts.append("Past performance does not guarantee future results.")
+    return " ".join(parts)
+
+
+def market_commentary(tiles: Sequence[Mapping[str, Any]]) -> str:
+    """Short cross-asset market wrap from dashboard tiles."""
+    if not tiles:
+        return "No market data available."
+    best = max(tiles, key=lambda t: t["change_1d"])
+    worst = min(tiles, key=lambda t: t["change_1d"])
+    eq = next((t for t in tiles if t["symbol"] in ("SPY", "QQQ")), None)
+    text = []
+    if eq:
+        text.append(f"US equities ({eq['symbol']}) {_direction_word(eq['change_1d'])} {abs(eq['change_1d']):.2%} on the day.")
+    text.append(f"{best['symbol']} led with {best['change_1d']:+.2%} while {worst['symbol']} lagged at {worst['change_1d']:+.2%}.")
+    high_vol = [t["symbol"] for t in tiles if t.get("volatility_30d", 0) > 0.4]
+    if high_vol:
+        text.append(f"Volatility is elevated in {', '.join(high_vol)}.")
+    return " ".join(text)
+
+
+def risk_commentary(report: RiskReport) -> str:
+    """Narrative paragraph for a risk report."""
+    lines = list(report.commentary)
+    if report.limit_breaches:
+        lines.append(f"Action required: {len(report.limit_breaches)} limit breach(es) need review.")
+    else:
+        lines.append("All monitored risk limits are within tolerance.")
+    return " ".join(lines)
