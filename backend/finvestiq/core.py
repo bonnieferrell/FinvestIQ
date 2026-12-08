@@ -23520,7 +23520,8 @@ def entropy_pooling(scenarios: Any, prior_probabilities: Optional[ArrayLike] = N
         value = -(np.sum(p) + mu_eq @ b + (mu_in @ h if k_in else 0.0))
         grad_eq = b - a @ p
         grad_in = h - g @ p if k_in else np.zeros(0)
-        return -value, -np.concatenate([grad_eq, grad_in])
+        # Minimise the negative dual; its gradient is (b - A p, h - G p).
+        return -value, np.concatenate([grad_eq, grad_in])
 
     bounds = [(None, None)] * k_eq + [(0, None)] * k_in
     res = sopt.minimize(dual, np.zeros(k_eq + k_in), jac=True, method="L-BFGS-B", bounds=bounds,
