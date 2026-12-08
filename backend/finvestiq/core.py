@@ -4705,3 +4705,278 @@ def evt_var(values: ArrayLike, confidence: float = 0.99, threshold_quantile: flo
         var = u + beta / xi * ((q / rate) ** (-xi) - 1)
     es = (var + beta - xi * u) / (1 - xi) if xi < 1 else float("inf")
     return {"var": float(var), "expected_shortfall": float(es), **tail}
+
+
+# =============================================================================
+# SECTION 21. STATISTICAL HYPOTHESIS TESTING
+# =============================================================================
+
+
+@dataclass
+class TestResult(ResultBase):
+    test: str
+    statistic: float
+    p_value: float
+    reject_null: bool
+    alpha: float
+    null_hypothesis: str
+    conclusion: str
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+def _decide(test: str, stat: float, p: float, alpha: float, null: str, reject_msg: str,
+            keep_msg: str, **extra: Any) -> TestResult:
+    reject = bool(p < alpha)
+    return TestResult(test=test, statistic=float(stat), p_value=float(p), reject_null=reject,
+                      alpha=alpha, null_hypothesis=null,
+                      conclusion=reject_msg if reject else keep_msg, extra=extra)
+
+
+def t_test_mean(values: ArrayLike, mu0: float = 0.0, alpha: float = 0.05,
+                alternative: str = "two-sided") -> TestResult:
+    """One-sample t-test (e.g. is the mean return different from zero?)."""
+    x = as_array(values, "values", min_length=3)
+    res = sstats.ttest_1samp(x, mu0, alternative=alternative)
+    ci = sstats.t.interval(1 - alpha, len(x) - 1, loc=x.mean(), scale=sstats.sem(x))
+    return _decide("one-sample t-test", res.statistic, res.pvalue, alpha, f"mean = {mu0}",
+                   f"the mean differs from {mu0}", f"no evidence the mean differs from {mu0}",
+                   mean=float(x.mean()), ci_low=float(ci[0]), ci_high=float(ci[1]))
+
+
+def t_test_two_sample(a: ArrayLike, b: ArrayLike, alpha: float = 0.05, *, equal_var: bool = False) -> TestResult:
+    """Welch (default) or Student two-sample t-test."""
+    x = as_array(a, "a", min_length=3)
+    y = as_array(b, "b", min_length=3)
+    res = sstats.ttest_ind(x, y, equal_var=equal_var)
+    return _decide("Welch t-test" if not equal_var else "two-sample t-test", res.statistic, res.pvalue,
+                   alpha, "means are equal", "the means differ", "no evidence the means differ",
+                   mean_difference=float(x.mean() - y.mean()))
+
+
+def paired_t_test(a: ArrayLike, b: ArrayLike, alpha: float = 0.05) -> TestResult:
+    """Paired t-test, e.g. strategy vs benchmark on the same dates."""
+    x = as_array(a, "a", min_length=3)
+    y = as_array(b, "b", min_length=3)
+    ensure_same_length(x, y, names=["a", "b"])
+    res = sstats.ttest_rel(x, y)
+    return _decide("paired t-test", res.statistic, res.pvalue, alpha, "mean difference = 0",
+                   "the paired means differ", "no evidence the paired means differ",
+                   mean_difference=float((x - y).mean()))
+
+
+def mann_whitney_test(a: ArrayLike, b: ArrayLike, alpha: float = 0.05) -> TestResult:
+    """Non-parametric test of location shift between two samples."""
+    res = sstats.mannwhitneyu(as_array(a, "a"), as_array(b, "b"), alternative="two-sided")
+    return _decide("Mann-Whitney U", res.statistic, res.pvalue, alpha, "distributions are equal",
+                   "the distributions differ in location", "no evidence of a location shift")
+
+
+def wilcoxon_signed_rank(a: ArrayLike, b: Optional[ArrayLike] = None, alpha: float = 0.05) -> TestResult:
+    """Wilcoxon signed-rank test on a sample or on paired differences."""
+    x = as_array(a, "a", min_length=5)
+    diff = x if b is None else x - as_array(b, "b")
+    res = sstats.wilcoxon(diff)
+    return _decide("Wilcoxon signed-rank", res.statistic, res.pvalue, alpha, "median difference = 0",
+                   "the median difference is non-zero", "no evidence of a non-zero median difference")
+
+
+def jarque_bera_test(values: ArrayLike, alpha: float = 0.05) -> TestResult:
+    """Jarque-Bera normality test based on skewness and kurtosis."""
+    x = as_array(values, "values", min_length=8)
+    n = len(x)
+    s = sstats.skew(x)
+    k = sstats.kurtosis(x)
+    jb = n / 6 * (s**2 + k**2 / 4)
+    p = sstats.chi2.sf(jb, 2)
+    return _decide("Jarque-Bera", jb, p, alpha, "data are normally distributed",
+                   "returns are not normally distributed", "normality cannot be rejected",
+                   skewness=float(s), excess_kurtosis=float(k))
+
+
+def shapiro_wilk_test(values: ArrayLike, alpha: float = 0.05) -> TestResult:
+    """Shapiro-Wilk normality test (best for n < 5000)."""
+    x = as_array(values, "values", min_length=3)
+    res = sstats.shapiro(x[:5000])
+    return _decide("Shapiro-Wilk", res.statistic, res.pvalue, alpha, "data are normally distributed",
+                   "data are not normally distributed", "normality cannot be rejected")
+
+
+def ljung_box_test(values: ArrayLike, lags: int = 10, alpha: float = 0.05, *, fitted_params: int = 0) -> TestResult:
+    """Ljung-Box test for autocorrelation up to ``lags``."""
+    x = as_array(values, "values", min_length=lags + 5)
+    n = len(x)
+    rho = autocorrelation(x, lags)
+    q = n * (n + 2) * sum(rho[k] ** 2 / (n - k) for k in range(1, lags + 1))
+    dof = max(lags - fitted_params, 1)
+    p = sstats.chi2.sf(q, dof)
+    return _decide("Ljung-Box", q, p, alpha, "no autocorrelation up to the lag",
+                   "significant autocorrelation is present", "no significant autocorrelation",
+                   lags=lags)
+
+
+def arch_lm_test(values: ArrayLike, lags: int = 5, alpha: float = 0.05) -> TestResult:
+    """Engle's ARCH-LM test for conditional heteroskedasticity."""
+    x = as_array(values, "values", min_length=lags + 10)
+    e2 = (x - x.mean()) ** 2
+    y = e2[lags:]
+    X = np.column_stack([np.ones(len(y))] + [e2[lags - k : len(e2) - k] for k in range(1, lags + 1)])
+    beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+    resid = y - X @ beta
+    r2 = 1 - (resid @ resid) / ((y - y.mean()) @ (y - y.mean()))
+    lm = len(y) * r2
+    p = sstats.chi2.sf(lm, lags)
+    return _decide("ARCH-LM", lm, p, alpha, "no ARCH effects",
+                   "volatility clustering (ARCH effects) detected", "no evidence of ARCH effects")
+
+
+def runs_test(values: ArrayLike, alpha: float = 0.05) -> TestResult:
+    """Wald-Wolfowitz runs test for randomness of signs around the median."""
+    x = as_array(values, "values", min_length=10)
+    signs = x > np.median(x)
+    n1 = int(signs.sum())
+    n2 = int(len(signs) - n1)
+    require(n1 > 0 and n2 > 0, "runs test needs values on both sides of the median")
+    runs = 1 + int(np.sum(signs[1:] != signs[:-1]))
+    mean = 2 * n1 * n2 / (n1 + n2) + 1
+    var = 2 * n1 * n2 * (2 * n1 * n2 - n1 - n2) / ((n1 + n2) ** 2 * (n1 + n2 - 1))
+    z = (runs - mean) / math.sqrt(var)
+    p = 2 * sstats.norm.sf(abs(z))
+    return _decide("runs test", z, p, alpha, "the sequence is random",
+                   "the sequence is not random", "the sequence is consistent with randomness",
+                   runs=runs, expected_runs=mean)
+
+
+def variance_ratio_test(prices: ArrayLike, q: int = 2, alpha: float = 0.05) -> TestResult:
+    """Lo-MacKinlay variance ratio test of the random walk hypothesis (homoskedastic)."""
+    logp = np.log(as_array(prices, "prices", min_length=q * 10))
+    r = np.diff(logp)
+    n = len(r)
+    mu = r.mean()
+    var1 = np.sum((r - mu) ** 2) / (n - 1)
+    rq = logp[q:] - logp[:-q]
+    m = q * (n - q + 1) * (1 - q / n)
+    varq = np.sum((rq - q * mu) ** 2) / m
+    vr = varq / var1
+    se = math.sqrt(2 * (2 * q - 1) * (q - 1) / (3 * q * n))
+    z = (vr - 1) / se
+    p = 2 * sstats.norm.sf(abs(z))
+    return _decide("variance ratio", z, p, alpha, "prices follow a random walk",
+                   "the random walk is rejected" + (" (mean reversion)" if vr < 1 else " (momentum)"),
+                   "consistent with a random walk", variance_ratio=float(vr), q=q)
+
+
+def f_test_variances(a: ArrayLike, b: ArrayLike, alpha: float = 0.05) -> TestResult:
+    """F-test for equality of two variances."""
+    x = as_array(a, "a", min_length=3)
+    y = as_array(b, "b", min_length=3)
+    f = x.var(ddof=1) / y.var(ddof=1)
+    d1, d2 = len(x) - 1, len(y) - 1
+    p = 2 * min(sstats.f.cdf(f, d1, d2), sstats.f.sf(f, d1, d2))
+    return _decide("F-test", f, p, alpha, "variances are equal", "the variances differ",
+                   "no evidence the variances differ")
+
+
+def levene_test(*samples: ArrayLike, alpha: float = 0.05) -> TestResult:
+    """Levene test for equal variances across groups (robust to non-normality)."""
+    arrays = [as_array(s, "sample", min_length=3) for s in samples]
+    require(len(arrays) >= 2, "provide at least two samples")
+    res = sstats.levene(*arrays)
+    return _decide("Levene", res.statistic, res.pvalue, alpha, "variances are equal",
+                   "the variances differ", "no evidence the variances differ")
+
+
+def anova_oneway(*samples: ArrayLike, alpha: float = 0.05) -> TestResult:
+    """One-way ANOVA across groups."""
+    arrays = [as_array(s, "sample", min_length=2) for s in samples]
+    require(len(arrays) >= 2, "provide at least two samples")
+    res = sstats.f_oneway(*arrays)
+    return _decide("one-way ANOVA", res.statistic, res.pvalue, alpha, "all group means are equal",
+                   "at least one group mean differs", "no evidence that group means differ")
+
+
+def correlation_significance(x: ArrayLike, y: ArrayLike, alpha: float = 0.05, method: str = "pearson") -> TestResult:
+    """Test whether a correlation is significantly different from zero."""
+    a = as_array(x, "x", min_length=4)
+    b = as_array(y, "y", min_length=4)
+    ensure_same_length(a, b, names=["x", "y"])
+    funcs = {"pearson": sstats.pearsonr, "spearman": sstats.spearmanr, "kendall": sstats.kendalltau}
+    require(method in funcs, f"unknown correlation method '{method}'")
+    stat, p = funcs[method](a, b)
+    return _decide(f"{method} correlation", stat, p, alpha, "correlation = 0",
+                   "the correlation is statistically significant", "the correlation is not significant")
+
+
+def chi_square_independence(table: Any, alpha: float = 0.05) -> TestResult:
+    """Chi-square test of independence on a contingency table."""
+    mat = as_matrix(table, "table", min_rows=2)
+    chi2, p, dof, expected = sstats.chi2_contingency(mat)
+    return _decide("chi-square independence", chi2, p, alpha, "the variables are independent",
+                   "the variables are associated", "no evidence of association", dof=int(dof))
+
+
+def bootstrap_confidence_interval(
+    values: ArrayLike,
+    statistic: Callable[[np.ndarray], float] = np.mean,
+    *,
+    confidence: float = 0.95,
+    resamples: int = 5000,
+    block_size: int = 1,
+    seed: Optional[int] = None,
+) -> dict[str, float]:
+    """Percentile bootstrap CI; ``block_size`` > 1 uses a moving block bootstrap."""
+    x = as_array(values, "values", min_length=5)
+    rng = np.random.default_rng(seed)
+    n = len(x)
+    stats_out = np.empty(resamples)
+    if block_size <= 1:
+        for i in range(resamples):
+            stats_out[i] = statistic(x[rng.integers(0, n, n)])
+    else:
+        n_blocks = int(math.ceil(n / block_size))
+        for i in range(resamples):
+            starts = rng.integers(0, n - block_size + 1, n_blocks)
+            sample = np.concatenate([x[s : s + block_size] for s in starts])[:n]
+            stats_out[i] = statistic(sample)
+    lo, hi = np.quantile(stats_out, [(1 - confidence) / 2, 1 - (1 - confidence) / 2])
+    return {"estimate": float(statistic(x)), "ci_low": float(lo), "ci_high": float(hi),
+            "std_error": float(stats_out.std(ddof=1))}
+
+
+def sharpe_ratio_test(returns: ArrayLike, benchmark_sharpe: float = 0.0, alpha: float = 0.05) -> TestResult:
+    """Lo (2002) test of a per-period Sharpe ratio against a benchmark value."""
+    r = as_array(returns, "returns", min_length=10)
+    sr = r.mean() / r.std(ddof=1)
+    n = len(r)
+    skew = sstats.skew(r)
+    kurt = sstats.kurtosis(r, fisher=False)
+    se = math.sqrt((1 - skew * sr + (kurt - 1) / 4 * sr**2) / (n - 1))
+    z = (sr - benchmark_sharpe) / se
+    p = 2 * sstats.norm.sf(abs(z))
+    return _decide("Sharpe ratio test", z, p, alpha, f"Sharpe = {benchmark_sharpe}",
+                   "the Sharpe ratio differs from the benchmark",
+                   "the Sharpe ratio is not significantly different", sharpe=float(sr), std_error=se)
+
+
+def multiple_testing_adjust(p_values: Sequence[float], method: str = "holm") -> list[float]:
+    """Bonferroni, Holm or Benjamini-Hochberg adjusted p-values."""
+    p = np.asarray(p_values, dtype=float)
+    m = len(p)
+    require(m > 0, "no p-values supplied")
+    order = np.argsort(p)
+    adjusted = np.empty(m)
+    if method == "bonferroni":
+        adjusted = np.minimum(p * m, 1.0)
+    elif method == "holm":
+        running = 0.0
+        for rank, idx in enumerate(order):
+            running = max(running, min((m - rank) * p[idx], 1.0))
+            adjusted[idx] = running
+    elif method in {"bh", "fdr"}:
+        running = 1.0
+        for rank in range(m - 1, -1, -1):
+            idx = order[rank]
+            running = min(running, p[idx] * m / (rank + 1))
+            adjusted[idx] = min(running, 1.0)
+    else:
+        raise ValidationError(f"unknown adjustment method '{method}'")
+    return adjusted.tolist()
