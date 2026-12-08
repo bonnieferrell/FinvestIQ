@@ -3371,3 +3371,185 @@ def select_peers(
         return size + growth
 
     return sorted(candidates, key=distance)[:max_peers]
+
+
+# =============================================================================
+# SECTION 14. ENTERPRISE VALUE
+# =============================================================================
+
+
+@dataclass
+class EnterpriseValueBridge(ResultBase):
+    market_cap: float
+    plus_debt: float
+    plus_leases: float
+    plus_preferred: float
+    plus_minority_interest: float
+    plus_pension_deficit: float
+    less_cash: float
+    less_investments: float
+    less_associates: float
+    enterprise_value: float
+
+
+def enterprise_value_bridge(
+    share_price: float,
+    diluted_shares: float,
+    *,
+    total_debt: float = 0.0,
+    leases: float = 0.0,
+    preferred: float = 0.0,
+    minority_interest: float = 0.0,
+    pension_deficit: float = 0.0,
+    cash: float = 0.0,
+    investments: float = 0.0,
+    associates: float = 0.0,
+) -> EnterpriseValueBridge:
+    """Market capitalisation to enterprise value bridge."""
+    mcap = share_price * diluted_shares
+    ev = mcap + total_debt + leases + preferred + minority_interest + pension_deficit - cash - investments - associates
+    return EnterpriseValueBridge(
+        market_cap=mcap,
+        plus_debt=total_debt,
+        plus_leases=leases,
+        plus_preferred=preferred,
+        plus_minority_interest=minority_interest,
+        plus_pension_deficit=pension_deficit,
+        less_cash=cash,
+        less_investments=investments,
+        less_associates=associates,
+        enterprise_value=ev,
+    )
+
+
+def equity_value_from_ev(
+    enterprise_value: float,
+    *,
+    net_debt: float,
+    preferred: float = 0.0,
+    minority_interest: float = 0.0,
+    non_operating_assets: float = 0.0,
+) -> float:
+    """Reverse bridge from EV to equity value."""
+    return enterprise_value - net_debt - preferred - minority_interest + non_operating_assets
+
+
+def treasury_stock_method(
+    basic_shares: float,
+    share_price: float,
+    options: Sequence[tuple[float, float]],
+    *,
+    rsus: float = 0.0,
+) -> dict[str, float]:
+    """Diluted share count via the treasury stock method.
+
+    ``options`` is a list of ``(count, strike)`` tranches.  Only in-the-money
+    tranches dilute; exercise proceeds repurchase shares at market.
+    """
+    ensure_positive(share_price, "share_price")
+    new_shares = 0.0
+    repurchased = 0.0
+    for count, strike in options:
+        if strike < share_price:
+            new_shares += count
+            repurchased += count * strike / share_price
+    diluted = basic_shares + new_shares - repurchased + rsus
+    return {
+        "basic_shares": basic_shares,
+        "options_exercised": new_shares,
+        "shares_repurchased": repurchased,
+        "rsus": rsus,
+        "diluted_shares": diluted,
+        "dilution_pct": safe_divide(diluted - basic_shares, basic_shares),
+    }
+
+
+def convertible_dilution(
+    basic_shares: float,
+    net_income: float,
+    convertible_face: float,
+    conversion_price: float,
+    coupon_rate: float,
+    tax_rate: float,
+) -> dict[str, Any]:
+    """If-converted method: is the convertible dilutive to EPS?"""
+    ensure_positive(conversion_price, "conversion_price")
+    extra_shares = convertible_face / conversion_price
+    interest_saved = convertible_face * coupon_rate * (1 - tax_rate)
+    basic_eps = net_income / basic_shares
+    if_converted_eps = (net_income + interest_saved) / (basic_shares + extra_shares)
+    dilutive = if_converted_eps < basic_eps
+    return {
+        "basic_eps": basic_eps,
+        "if_converted_eps": if_converted_eps,
+        "dilutive": dilutive,
+        "diluted_eps": if_converted_eps if dilutive else basic_eps,
+        "additional_shares": extra_shares if dilutive else 0.0,
+    }
+
+
+def ev_multiples(enterprise_value: float, income: IncomeStatement, *, ufcf: Optional[float] = None) -> dict[str, float]:
+    """Core EV-based multiples for a company."""
+    out = {
+        "ev_revenue": safe_divide(enterprise_value, income.revenue),
+        "ev_gross_profit": safe_divide(enterprise_value, income.gross_profit),
+        "ev_ebitda": safe_divide(enterprise_value, income.ebitda),
+        "ev_ebit": safe_divide(enterprise_value, income.operating_income),
+    }
+    if ufcf is not None:
+        out["ev_ufcf"] = safe_divide(enterprise_value, ufcf)
+        out["ufcf_yield"] = safe_divide(ufcf, enterprise_value)
+    return out
+
+
+def implied_share_price_from_ev(
+    enterprise_value: float,
+    net_debt: float,
+    diluted_shares: float,
+    *,
+    other_claims: float = 0.0,
+) -> float:
+    """Value per share implied by an enterprise value."""
+    ensure_positive(diluted_shares, "diluted_shares")
+    return (enterprise_value - net_debt - other_claims) / diluted_shares
+
+
+def accretion_dilution(
+    acquirer_net_income: float,
+    acquirer_shares: float,
+    target_net_income: float,
+    purchase_price: float,
+    acquirer_share_price: float,
+    *,
+    stock_pct: float = 0.5,
+    debt_rate: float = 0.06,
+    cash_yield: float = 0.03,
+    cash_used: float = 0.0,
+    synergies: float = 0.0,
+    tax_rate: float = 0.25,
+) -> dict[str, float]:
+    """Pro forma EPS accretion / dilution for an acquisition."""
+    ensure_in_range(stock_pct, 0.0, 1.0, "stock_pct")
+    ensure_positive(acquirer_share_price, "acquirer_share_price")
+    new_shares = purchase_price * stock_pct / acquirer_share_price
+    debt_funded = max(purchase_price * (1 - stock_pct) - cash_used, 0.0)
+    after_tax_interest = debt_funded * debt_rate * (1 - tax_rate)
+    foregone_interest = cash_used * cash_yield * (1 - tax_rate)
+    pro_forma_ni = (
+        acquirer_net_income + target_net_income + synergies * (1 - tax_rate)
+        - after_tax_interest - foregone_interest
+    )
+    standalone = acquirer_net_income / acquirer_shares
+    pro_forma = pro_forma_ni / (acquirer_shares + new_shares)
+    return {
+        "standalone_eps": standalone,
+        "pro_forma_eps": pro_forma,
+        "accretion_pct": pro_forma / standalone - 1.0,
+        "new_shares_issued": new_shares,
+        "new_debt": debt_funded,
+        "breakeven_synergies": max(
+            0.0,
+            (standalone * (acquirer_shares + new_shares) - (pro_forma_ni - synergies * (1 - tax_rate)))
+            / (1 - tax_rate),
+        ),
+    }
