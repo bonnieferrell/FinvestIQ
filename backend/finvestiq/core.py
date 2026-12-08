@@ -19382,3 +19382,307 @@ class ReportScheduler:
             s.last_run = now.isoformat()
             results.append({"schedule_id": s.schedule_id, "status": status, "output": output})
         return results
+
+
+# =============================================================================
+# SECTION 114. BOND RELATIVE VALUE
+# =============================================================================
+
+
+@dataclass
+class BondQuote(ResultBase):
+    identifier: str
+    issuer: str
+    coupon_rate: float
+    years_to_maturity: float
+    price: float
+    rating: str = "BBB"
+    frequency: int = 2
+
+    @property
+    def ytm(self) -> float:
+        return bond_ytm(self.price, 100.0, self.coupon_rate, self.years_to_maturity, self.frequency)
+
+
+def spread_to_curve(bond: BondQuote, curve: Mapping[float, float]) -> float:
+    """Yield spread of a bond over an interpolated benchmark curve."""
+    tenors = sorted(curve)
+    bench = linear_interpolate(bond.years_to_maturity, tenors, [curve[t] for t in tenors])
+    return bond.ytm - bench
+
+
+def fit_spread_curve(bonds: Sequence[BondQuote], curve: Mapping[float, float]) -> dict[str, Any]:
+    """Fit spread = a + b*ln(maturity) across an issuer's or rating's bonds; flag rich/cheap residuals."""
+    require(len(bonds) >= 3, "need at least three bonds to fit a spread curve")
+    m = np.array([b.years_to_maturity for b in bonds])
+    s = np.array([spread_to_curve(b, curve) for b in bonds])
+    coef = np.polyfit(np.log(m), s, 1)
+    fitted = np.polyval(coef, np.log(m))
+    resid = s - fitted
+    sd = float(resid.std(ddof=1)) if len(resid) > 2 else float("nan")
+    rows = []
+    for b, spread, fit, r in zip(bonds, s, fitted, resid):
+        z = r / sd if sd and sd > 0 else 0.0
+        rows.append({"identifier": b.identifier, "maturity": b.years_to_maturity, "spread_bp": spread * 1e4,
+                     "fitted_bp": fit * 1e4, "residual_bp": r * 1e4, "zscore": z,
+                     "signal": "cheap" if z > 1 else "rich" if z < -1 else "fair"})
+    return {"slope_per_log_year_bp": coef[0] * 1e4, "intercept_bp": coef[1] * 1e4, "bonds": rows}
+
+
+def rating_spread_matrix(bonds: Sequence[BondQuote], curve: Mapping[float, float],
+                         buckets: Sequence[tuple[float, float]] = ((0, 3), (3, 7), (7, 12), (12, 40))) -> pd.DataFrame:
+    """Median spread (bp) by rating and maturity bucket."""
+    rows = []
+    for b in bonds:
+        for lo, hi in buckets:
+            if lo <= b.years_to_maturity < hi:
+                rows.append({"rating": b.rating, "bucket": f"{lo}-{hi}y", "spread_bp": spread_to_curve(b, curve) * 1e4})
+    require(bool(rows), "no bonds fell into the maturity buckets")
+    return pd.DataFrame(rows).pivot_table(index="rating", columns="bucket", values="spread_bp", aggfunc="median")
+
+
+def breakeven_spread_widening(bond: BondQuote, horizon_years: float = 1.0) -> float:
+    """Spread widening (bp) that wipes out one horizon of carry."""
+    dur = modified_duration(100.0, bond.coupon_rate, bond.ytm, bond.years_to_maturity, bond.frequency)
+    return bond.ytm * horizon_years / max(dur - horizon_years, 1e-6) * 1e4
+
+
+def switch_analysis(sell: BondQuote, buy: BondQuote, curve: Mapping[float, float]) -> dict[str, float]:
+    """Yield pickup, duration change and spread comparison of a bond swap."""
+    ds = modified_duration(100.0, sell.coupon_rate, sell.ytm, sell.years_to_maturity, sell.frequency)
+    db = modified_duration(100.0, buy.coupon_rate, buy.ytm, buy.years_to_maturity, buy.frequency)
+    return {"yield_pickup_bp": (buy.ytm - sell.ytm) * 1e4, "duration_change": db - ds,
+            "spread_pickup_bp": (spread_to_curve(buy, curve) - spread_to_curve(sell, curve)) * 1e4,
+            "pickup_per_duration_bp": (buy.ytm - sell.ytm) * 1e4 / max(abs(db - ds), 0.25)}
+
+
+# =============================================================================
+# SECTION 115. SECTOR REFERENCE DATA AND PEER STATISTICS
+# =============================================================================
+
+
+# Indicative median ratios by sector used when no peer set is available.
+SECTOR_BENCHMARKS: dict[str, dict[str, float]] = {
+    "Technology": {"gross_margin": 0.58, "operating_margin": 0.22, "net_margin": 0.17, "roe": 0.22, "current_ratio": 2.2,
+                   "debt_to_equity": 0.45, "pe_ratio": 27.0, "ev_to_ebitda": 18.0, "revenue_growth": 0.10},
+    "Health Care": {"gross_margin": 0.62, "operating_margin": 0.16, "net_margin": 0.11, "roe": 0.16, "current_ratio": 1.8,
+                    "debt_to_equity": 0.65, "pe_ratio": 22.0, "ev_to_ebitda": 14.0, "revenue_growth": 0.06},
+    "Financials": {"net_margin": 0.20, "roe": 0.11, "debt_to_equity": 2.5, "pe_ratio": 12.5, "pb_ratio": 1.3,
+                   "revenue_growth": 0.05},
+    "Consumer Staples": {"gross_margin": 0.36, "operating_margin": 0.13, "net_margin": 0.08, "roe": 0.20, "current_ratio": 1.0,
+                         "debt_to_equity": 1.0, "pe_ratio": 21.0, "ev_to_ebitda": 14.0, "revenue_growth": 0.04},
+    "Consumer Discretionary": {"gross_margin": 0.38, "operating_margin": 0.10, "net_margin": 0.06, "roe": 0.18,
+                               "current_ratio": 1.4, "debt_to_equity": 1.1, "pe_ratio": 20.0, "ev_to_ebitda": 12.0,
+                               "revenue_growth": 0.06},
+    "Energy": {"gross_margin": 0.30, "operating_margin": 0.12, "net_margin": 0.08, "roe": 0.14, "current_ratio": 1.3,
+               "debt_to_equity": 0.5, "pe_ratio": 11.0, "ev_to_ebitda": 6.0, "revenue_growth": 0.03},
+    "Industrials": {"gross_margin": 0.30, "operating_margin": 0.12, "net_margin": 0.08, "roe": 0.17, "current_ratio": 1.4,
+                    "debt_to_equity": 0.9, "pe_ratio": 19.0, "ev_to_ebitda": 12.5, "revenue_growth": 0.05},
+    "Utilities": {"gross_margin": 0.40, "operating_margin": 0.20, "net_margin": 0.11, "roe": 0.10, "current_ratio": 0.8,
+                  "debt_to_equity": 1.6, "pe_ratio": 17.0, "ev_to_ebitda": 11.0, "revenue_growth": 0.03},
+    "Materials": {"gross_margin": 0.28, "operating_margin": 0.13, "net_margin": 0.08, "roe": 0.13, "current_ratio": 1.7,
+                  "debt_to_equity": 0.6, "pe_ratio": 16.0, "ev_to_ebitda": 9.0, "revenue_growth": 0.04},
+    "Real Estate": {"operating_margin": 0.30, "net_margin": 0.20, "roe": 0.07, "debt_to_equity": 1.2, "pe_ratio": 30.0,
+                    "ev_to_ebitda": 18.0, "revenue_growth": 0.05},
+    "Communication Services": {"gross_margin": 0.55, "operating_margin": 0.20, "net_margin": 0.13, "roe": 0.15,
+                               "current_ratio": 1.3, "debt_to_equity": 0.8, "pe_ratio": 18.0, "ev_to_ebitda": 10.0,
+                               "revenue_growth": 0.06},
+}
+
+
+def sector_relative_ratios(ratios: Mapping[str, float], sector: str) -> list[dict[str, Any]]:
+    """Company ratios relative to indicative sector medians."""
+    bench = SECTOR_BENCHMARKS.get(sector)
+    require(bench is not None, f"no benchmarks for sector '{sector}'", available=sorted(SECTOR_BENCHMARKS))
+    hib = {m: h for dim in COMPARISON_DIMENSIONS.values() for m, h in dim}
+    rows = []
+    for k, ref in bench.items():
+        v = ratios.get(k)
+        if v is None or not math.isfinite(v):
+            continue
+        rel = v / ref - 1 if ref else float("nan")
+        better = (v >= ref) if hib.get(k, True) else (v <= ref)
+        rows.append({"ratio": k, "company": v, "sector_median": ref, "relative": rel,
+                     "assessment": "above sector" if better else "below sector"})
+    return rows
+
+
+def peer_statistics(values: Mapping[str, float]) -> dict[str, Any]:
+    """Distribution summary of one metric across a peer group (with outlier-robust stats)."""
+    arr = np.array([v for v in values.values() if v is not None and math.isfinite(v)], dtype=float)
+    require(len(arr) >= 3, "need at least three peer values")
+    med = float(np.median(arr))
+    return {"count": int(len(arr)), "mean": float(arr.mean()), "median": med, "trimmed_mean": float(sstats.trim_mean(arr, 0.1)),
+            "std": float(arr.std(ddof=1)), "mad": float(np.median(np.abs(arr - med))),
+            "q1": float(np.quantile(arr, 0.25)), "q3": float(np.quantile(arr, 0.75)),
+            "best": max(values, key=lambda k: values[k] if math.isfinite(values[k]) else -np.inf),
+            "worst": min(values, key=lambda k: values[k] if math.isfinite(values[k]) else np.inf)}
+
+
+# =============================================================================
+# SECTION 116. ADVANCED PORTFOLIO OPTIMISATION
+# =============================================================================
+
+
+def tracking_error_minimization(asset_returns: Any, benchmark_returns: ArrayLike, *, max_assets: Optional[int] = None,
+                                names: Optional[Sequence[str]] = None, max_weight: float = 1.0) -> dict[str, Any]:
+    """Index replication: minimise tracking error to a benchmark (optional cardinality by greedy pruning)."""
+    x = as_matrix(asset_returns, "asset_returns", min_rows=20)
+    b = as_array(benchmark_returns, "benchmark_returns")
+    require(len(b) == x.shape[0], "benchmark must align with asset returns")
+    n = x.shape[1]
+    labels = list(names) if names else [f"asset_{i + 1}" for i in range(n)]
+    active = list(range(n))
+
+    def solve(idx: list[int]) -> np.ndarray:
+        sub = x[:, idx]
+        k = len(idx)
+        res = sopt.minimize(lambda w: float(np.var(sub @ w - b, ddof=1)), np.full(k, 1 / k), method="SLSQP",
+                            bounds=[(0, max_weight)] * k, constraints=[{"type": "eq", "fun": lambda w: w.sum() - 1}],
+                            options={"ftol": 1e-14, "maxiter": 1000})
+        return res.x
+
+    w = solve(active)
+    while max_assets is not None and len(active) > max_assets:
+        drop = int(np.argmin(w))
+        active.pop(drop)
+        w = solve(active)
+    full = np.zeros(n)
+    full[active] = w
+    te = float(np.std(x @ full - b, ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR))
+    return {"weights": {labels[i]: float(full[i]) for i in range(n) if full[i] > 1e-6}, "tracking_error": te,
+            "holdings": len(active), "r_squared": float(np.corrcoef(x @ full, b)[0, 1] ** 2)}
+
+
+def turnover_constrained_rebalance(current: ArrayLike, expected_returns: ArrayLike, cov: Any, *, max_turnover: float = 0.2,
+                                   risk_aversion: float = 3.0, cost_bps: float = 10.0) -> dict[str, Any]:
+    """Mean-variance step from current weights with a turnover budget and linear costs."""
+    w0 = ensure_weights(current)
+    cons = OptimizationConstraints(max_turnover=max_turnover, current_weights=w0.tolist())
+    res = mean_variance_optimize(expected_returns, cov, risk_aversion=risk_aversion, constraints=cons,
+                                 transaction_cost=cost_bps / 1e4)
+    w1 = np.array(list(res.weights.values()))
+    return {"result": res, "turnover": float(np.abs(w1 - w0).sum()),
+            "estimated_cost": float(np.abs(w1 - w0).sum() * cost_bps / 1e4)}
+
+
+def multi_period_glide_optimization(expected_returns: ArrayLike, cov: Any, horizons: Sequence[int],
+                                    risk_aversion_start: float = 2.0, risk_aversion_end: float = 8.0) -> list[dict[str, Any]]:
+    """Sequence of optimal portfolios as risk aversion rises towards a target date."""
+    out = []
+    n = len(horizons)
+    for i, h in enumerate(horizons):
+        lam = risk_aversion_start + (risk_aversion_end - risk_aversion_start) * (i / max(n - 1, 1))
+        r = mean_variance_optimize(expected_returns, cov, risk_aversion=lam)
+        out.append({"years_to_target": h, "risk_aversion": lam, "weights": r.weights, "volatility": r.volatility,
+                    "expected_return": r.expected_return})
+    return out
+
+
+def risk_budget_allocation(cov: Any, budgets: Mapping[str, float], names: Sequence[str]) -> OptimizationResult:
+    """Risk budgeting with named budgets (e.g. 50% equity risk, 30% rates, 20% commodities)."""
+    b = np.array([budgets.get(n, 0.0) for n in names], dtype=float)
+    require(bool(np.all(b > 0)), "every asset needs a positive risk budget")
+    return risk_parity_portfolio(cov, risk_budget=b, names=names)
+
+
+def portfolio_tilts_from_signals(base_weights: Mapping[str, float], signals: Mapping[str, float], *,
+                                 max_tilt: float = 0.05, scale: float = 0.02) -> dict[str, float]:
+    """Tactical tilts: shift weight towards positive z-score signals within limits, re-normalised."""
+    w = dict(base_weights)
+    for k, z in signals.items():
+        if k in w:
+            w[k] = max(0.0, w[k] + clamp(z * scale, -max_tilt, max_tilt))
+    total = sum(w.values())
+    require(total > 0, "tilted weights sum to zero")
+    return {k: v / total for k, v in w.items()}
+
+
+def cardinality_heuristic(expected_returns: ArrayLike, cov: Any, k: int, *, names: Optional[Sequence[str]] = None,
+                          risk_free: float = DEFAULT_RISK_FREE_RATE) -> OptimizationResult:
+    """Maximum-Sharpe portfolio restricted to at most k assets (greedy backward elimination)."""
+    mu = as_array(expected_returns, "expected_returns")
+    c = as_matrix(cov, "cov", square=True)
+    labels = list(names) if names else [f"asset_{i + 1}" for i in range(len(mu))]
+    keep = list(range(len(mu)))
+    while len(keep) > k:
+        best_sr, drop = -np.inf, None
+        for j in keep:
+            trial = [i for i in keep if i != j]
+            try:
+                r = maximum_sharpe_portfolio(mu[trial], c[np.ix_(trial, trial)], risk_free=risk_free)
+            except (ValidationError, OptimizationError):
+                continue
+            if r.sharpe_ratio > best_sr:
+                best_sr, drop = r.sharpe_ratio, j
+        require(drop is not None, "no feasible subset found")
+        keep.remove(drop)
+    res = maximum_sharpe_portfolio(mu[keep], c[np.ix_(keep, keep)], names=[labels[i] for i in keep], risk_free=risk_free)
+    res.method = f"max_sharpe_cardinality_{k}"
+    return res
+
+
+# =============================================================================
+# SECTION 117. DATA QUALITY MONITORING
+# =============================================================================
+
+
+@dataclass
+class DataQualityIssue(ResultBase):
+    dataset: str
+    check: str
+    severity: str
+    message: str
+    affected: int
+
+
+def stale_data_check(frame: pd.DataFrame, as_of: Union[str, _dt.date], max_age_days: int = 3, dataset: str = "prices") -> list[DataQualityIssue]:
+    """Flag datasets whose last observation is older than allowed (business days)."""
+    require(isinstance(frame.index, pd.DatetimeIndex) and len(frame) > 0, "frame needs a non-empty DatetimeIndex")
+    last = frame.index[-1].date()
+    age = business_days_between(last, parse_date(as_of))
+    if age > max_age_days:
+        return [DataQualityIssue(dataset, "staleness", "high" if age > 2 * max_age_days else "medium",
+                                 f"last observation {last} is {age} business days old", age)]
+    return []
+
+
+def cross_source_reconciliation(primary: pd.Series, secondary: pd.Series, tolerance: float = 0.005,
+                                dataset: str = "prices") -> list[DataQualityIssue]:
+    """Compare two vendors' series and flag dates that disagree beyond a tolerance."""
+    joined = pd.concat([primary.rename("a"), secondary.rename("b")], axis=1).dropna()
+    diff = (joined["a"] / joined["b"] - 1).abs()
+    bad = diff[diff > tolerance]
+    missing = len(primary.index.symmetric_difference(secondary.index))
+    issues = []
+    if len(bad):
+        issues.append(DataQualityIssue(dataset, "reconciliation", "high" if diff.max() > 5 * tolerance else "medium",
+                                       f"{len(bad)} observations differ by more than {tolerance:.2%} (max {diff.max():.2%})",
+                                       int(len(bad))))
+    if missing:
+        issues.append(DataQualityIssue(dataset, "coverage", "low", f"{missing} dates present in only one source", missing))
+    return issues
+
+
+def statement_quality_checks(company: CompanyFinancials) -> list[DataQualityIssue]:
+    """Accounting identity and plausibility checks on uploaded statements."""
+    issues = []
+    for p in company.periods:
+        for w in validate_statements(p):
+            issues.append(DataQualityIssue(company.ticker, "statement_integrity", "medium", f"{p.period}: {w}", 1))
+        if p.income.shares_basic <= 0:
+            issues.append(DataQualityIssue(company.ticker, "missing_shares", "low", f"{p.period}: share count missing", 1))
+    periods = [p.period for p in company.periods]
+    if len(set(periods)) != len(periods):
+        issues.append(DataQualityIssue(company.ticker, "duplicates", "high", "duplicate reporting periods", len(periods) - len(set(periods))))
+    return issues
+
+
+def data_quality_report(issues: Sequence[DataQualityIssue]) -> dict[str, Any]:
+    """Aggregate issues into a score and severity counts."""
+    weights = {"high": 15, "medium": 5, "low": 1}
+    counts = Counter(i.severity for i in issues)
+    score = max(0, 100 - sum(weights.get(i.severity, 1) for i in issues))
+    return {"score": score, "issues": len(issues), "by_severity": dict(counts),
+            "status": "healthy" if score >= 90 else "degraded" if score >= 60 else "poor",
+            "details": [i.to_dict() for i in issues]}
