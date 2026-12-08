@@ -107,3 +107,11 @@ def test_research_report_rendering():
     rep = c.company_research_report(company, wacc_rate=0.09)
     md, html = rep.to_markdown(), rep.to_html()
     assert md.startswith("# ") and "<article" in html and "<script" not in html
+
+
+def test_extract_metrics_prefers_level_over_growth_rate():
+    from finvestiq.core import extract_metrics
+    items = {m.metric: m for m in extract_metrics("Revenue grew 12% to $4.2 billion while operating margin expanded to 21%.")}
+    assert items["revenue"].value == pytest.approx(4.2e9)
+    assert items["revenue"].change == pytest.approx(0.12)
+    assert items["operating_margin"].value == pytest.approx(0.21)

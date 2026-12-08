@@ -12506,6 +12506,12 @@ def _change_near(sentence: str, start: int) -> Optional[float]:
     return -val if m.group(1).lower().startswith(("down", "decreas", "declin", "fell", "lower", "drop")) else val
 
 
+_RATIO_METRICS = frozenset({"gross_margin", "operating_margin"})
+_METRIC_VALUE_RE = re.compile(r"(?:of|was|were|at|to|reached|totaled|totalled|came in at|:|is|=)?\s*"
+                              r"((?:\(|-)?(?:US\$|\$|€|£)?\s?\d[\d,]*(?:\.\d+)?\s?"
+                              r"(?:thousand|million|billion|trillion|mn|bn|[kmb](?![a-z]))?\s?(?:%|percent|bps)?)", re.I)
+
+
 def extract_metrics(text: str, metrics: Optional[Sequence[str]] = None) -> list[ExtractedMetric]:
     """Find financial metrics with their values, YoY change and period in free text."""
     wanted = list(metrics) if metrics else list(METRIC_PATTERNS)
@@ -12519,17 +12525,20 @@ def extract_metrics(text: str, metrics: Optional[Sequence[str]] = None) -> list[
             for pattern in METRIC_PATTERNS.get(metric, []):
                 for m in re.finditer(pattern, sentence, re.I):
                     window = sentence[m.end() : m.end() + 80]
-                    num_match = re.search(r"(?:of|was|were|at|to|reached|totaled|totalled|came in at|:|is|=)?\s*"
-                                          r"((?:\(|-)?(?:US\$|\$|€|£)?\s?\d[\d,]*(?:\.\d+)?\s?"
-                                          r"(?:thousand|million|billion|trillion|mn|bn|[kmb](?![a-z]))?\s?(?:%|percent|bps)?)", window, re.I)
-                    if not num_match:
-                        continue
-                    parsed = parse_number(num_match.group(1))
-                    if not parsed:
+                    num_match, parsed = None, None
+                    # A level metric ("revenue grew 12% to $4.2 billion") takes the first non-percentage figure;
+                    # the percentage is the change and is picked up by _change_near instead.
+                    for candidate in _METRIC_VALUE_RE.finditer(window):
+                        cand = parse_number(candidate.group(1))
+                        if cand is None:
+                            continue
+                        is_ratio = cand[1] == "ratio"
+                        if is_ratio == (metric in _RATIO_METRICS):
+                            num_match, parsed = candidate, cand
+                            break
+                    if num_match is None or parsed is None:
                         continue
                     value, unit = parsed
-                    if metric.endswith("margin") and unit != "ratio":
-                        continue
                     confidence = 0.6 + (0.2 if unit in ("currency", "ratio") else 0.0) + (0.1 if period else 0.0)
                     found.append(ExtractedMetric(metric=metric, value=value, unit=unit,
                                                  raw=num_match.group(1).strip(), sentence=sentence,
