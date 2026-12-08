@@ -8546,3 +8546,212 @@ def view_consistency_check(cov: Any, market_weights: ArrayLike, views: Sequence[
                     "equilibrium_return": implied, "z_score": z,
                     "assessment": "aggressive" if abs(z) > 2 else "moderate" if abs(z) > 1 else "consistent"})
     return out
+
+
+# =============================================================================
+# SECTION 39. ASSET ALLOCATION AND REBALANCING
+# =============================================================================
+
+
+STRATEGIC_ALLOCATION_TEMPLATES: dict[str, dict[str, float]] = {
+    "conservative": {"equity": 0.30, "fixed_income": 0.55, "real_assets": 0.05, "cash": 0.10},
+    "moderate": {"equity": 0.50, "fixed_income": 0.35, "real_assets": 0.10, "cash": 0.05},
+    "balanced": {"equity": 0.60, "fixed_income": 0.30, "real_assets": 0.07, "cash": 0.03},
+    "growth": {"equity": 0.75, "fixed_income": 0.15, "real_assets": 0.08, "cash": 0.02},
+    "aggressive": {"equity": 0.90, "fixed_income": 0.05, "real_assets": 0.05, "cash": 0.00},
+}
+
+
+def risk_profile_score(answers: Mapping[str, int]) -> dict[str, Any]:
+    """Score a risk questionnaire (answers 1-5) and map it to an allocation template.
+
+    Expected keys: horizon, loss_tolerance, income_stability, experience,
+    liquidity_needs (higher liquidity need lowers the score).
+    """
+    keys = ["horizon", "loss_tolerance", "income_stability", "experience", "liquidity_needs"]
+    missing = [k for k in keys if k not in answers]
+    require(not missing, "questionnaire is incomplete", missing=missing)
+    for k in keys:
+        ensure_in_range(answers[k], 1, 5, k)
+    score = (answers["horizon"] * 3 + answers["loss_tolerance"] * 3 + answers["income_stability"] * 2
+             + answers["experience"] + (6 - answers["liquidity_needs"]) * 2)
+    normalised = (score - 11) / (55 - 11)
+    bands = [(0.2, "conservative"), (0.4, "moderate"), (0.6, "balanced"), (0.8, "growth"), (1.01, "aggressive")]
+    profile = next(name for cut, name in bands if normalised < cut)
+    return {"score": score, "normalised": normalised, "profile": profile,
+            "allocation": STRATEGIC_ALLOCATION_TEMPLATES[profile]}
+
+
+def glide_path(start_equity: float, end_equity: float, years: int, *, shape: str = "linear") -> list[float]:
+    """Target-date equity glide path."""
+    ensure_int(years, "years", minimum=1)
+    out = []
+    for t in range(years + 1):
+        x = t / years
+        if shape == "linear":
+            frac = x
+        elif shape == "convex":
+            frac = x**2
+        elif shape == "concave":
+            frac = math.sqrt(x)
+        else:
+            raise ValidationError(f"unknown glide path shape '{shape}'")
+        out.append(start_equity + (end_equity - start_equity) * frac)
+    return out
+
+
+@dataclass
+class RebalanceOrder(ResultBase):
+    symbol: str
+    current_weight: float
+    target_weight: float
+    drift: float
+    trade_value: float
+    quantity: float
+    side: str
+
+
+def rebalance_orders(
+    portfolio: Portfolio,
+    targets: Mapping[str, float],
+    *,
+    threshold: float = 0.0,
+    min_trade_value: float = 0.0,
+    include_cash: bool = True,
+    lot_size: float = 1.0,
+) -> list[RebalanceOrder]:
+    """Orders needed to move a portfolio to target weights.
+
+    Positions whose absolute drift is below ``threshold`` are left alone.
+    Quantities are rounded towards zero to the lot size.
+    """
+    total = portfolio.total_value if include_cash else portfolio.invested_value
+    require(total > 0, "portfolio value must be positive")
+    tsum = sum(targets.values())
+    require(tsum <= 1.0 + 1e-6, "target weights must not sum to more than one", total=tsum)
+    current = {h.symbol: h.market_value / total for h in portfolio.holdings}
+    prices = {h.symbol: h.price for h in portfolio.holdings}
+    orders = []
+    for symbol in sorted(set(current) | set(targets)):
+        tgt = float(targets.get(symbol, 0.0))
+        cur = current.get(symbol, 0.0)
+        drift = cur - tgt
+        if abs(drift) < threshold:
+            continue
+        require(symbol in prices, f"no price for '{symbol}'; add the holding with a price first")
+        value = (tgt - cur) * total
+        qty = math.trunc(value / prices[symbol] / lot_size) * lot_size
+        if abs(qty * prices[symbol]) < max(min_trade_value, EPSILON):
+            continue
+        orders.append(RebalanceOrder(symbol, cur, tgt, drift, qty * prices[symbol], qty,
+                                     "buy" if qty > 0 else "sell"))
+    return orders
+
+
+def apply_orders(portfolio: Portfolio, orders: Sequence[RebalanceOrder], cost_model: Optional[TransactionCostModel] = None) -> float:
+    """Execute orders against a portfolio in place; returns total costs."""
+    cm = cost_model or TransactionCostModel(commission_bps=0, spread_bps=0)
+    costs = 0.0
+    for order in orders:
+        holding = portfolio.get(order.symbol)
+        fee = cm.cost(order.trade_value)
+        holding.quantity += order.quantity
+        portfolio.cash -= order.trade_value + fee
+        costs += fee
+    portfolio.holdings = [h for h in portfolio.holdings if abs(h.quantity) > 1e-12]
+    return costs
+
+
+def simulate_rebalancing_policy(
+    returns: pd.DataFrame,
+    target_weights: ArrayLike,
+    *,
+    policy: str = "calendar",
+    frequency: int = 21,
+    band: float = 0.05,
+    cost_bps: float = 5.0,
+) -> dict[str, Any]:
+    """Compare calendar, threshold and buy-and-hold rebalancing on historical returns."""
+    r = as_matrix(returns, "returns", min_rows=2)
+    w_t = ensure_weights(target_weights, n_assets=r.shape[1])
+    require(policy in {"calendar", "threshold", "none"}, "policy must be calendar, threshold or none")
+    w = w_t.copy()
+    value = 1.0
+    path = [value]
+    turnover = 0.0
+    rebalances = 0
+    for t in range(r.shape[0]):
+        growth = w * (1 + r[t])
+        port_ret = growth.sum() - 1
+        value *= 1 + port_ret
+        w = growth / growth.sum()
+        trigger = (policy == "calendar" and (t + 1) % frequency == 0) or (
+            policy == "threshold" and np.max(np.abs(w - w_t)) > band)
+        if trigger:
+            trade = np.abs(w - w_t).sum()
+            value *= 1 - trade * cost_bps / 1e4
+            turnover += trade
+            rebalances += 1
+            w = w_t.copy()
+        path.append(value)
+    rets = np.diff(path) / np.array(path[:-1])
+    return {"policy": policy, "final_value": value, "rebalances": rebalances, "turnover": turnover,
+            "annual_volatility": float(rets.std(ddof=1) * math.sqrt(TRADING_DAYS_PER_YEAR)),
+            "tracking_error_to_target": float(np.sqrt(np.mean((w - w_t) ** 2))), "path": path}
+
+
+def tax_aware_sell_selection(lots: Sequence[Mapping[str, Any]], quantity_to_sell: float, current_price: float,
+                             *, method: str = "hifo") -> dict[str, Any]:
+    """Choose tax lots to sell (FIFO, LIFO, HIFO or loss-first) and report the gain."""
+    require(method in {"fifo", "lifo", "hifo", "loss_first"}, "unknown lot selection method")
+    pool = [dict(l) for l in lots]
+    if method == "fifo":
+        pool.sort(key=lambda l: l["date"])
+    elif method == "lifo":
+        pool.sort(key=lambda l: l["date"], reverse=True)
+    elif method == "hifo":
+        pool.sort(key=lambda l: l["cost"], reverse=True)
+    else:
+        pool.sort(key=lambda l: current_price - l["cost"])
+    remaining = quantity_to_sell
+    chosen = []
+    gain = 0.0
+    for lot in pool:
+        if remaining <= 0:
+            break
+        q = min(lot["quantity"], remaining)
+        chosen.append({"date": lot["date"], "quantity": q, "cost": lot["cost"],
+                       "gain": q * (current_price - lot["cost"])})
+        gain += q * (current_price - lot["cost"])
+        remaining -= q
+    require(remaining <= 1e-9, "not enough shares in the lots to sell")
+    return {"method": method, "lots": chosen, "realized_gain": gain}
+
+
+def cash_flow_rebalance(current_values: Mapping[str, float], targets: Mapping[str, float], cash_flow: float) -> dict[str, float]:
+    """Direct a contribution (or withdrawal) to reduce drift without selling."""
+    total_after = sum(current_values.values()) + cash_flow
+    require(total_after > 0, "portfolio value after the cash flow must be positive")
+    gaps = {k: targets.get(k, 0.0) * total_after - current_values.get(k, 0.0) for k in set(targets) | set(current_values)}
+    if cash_flow >= 0:
+        positive = {k: g for k, g in gaps.items() if g > 0}
+        total_gap = sum(positive.values())
+        if total_gap <= 0:
+            return {k: cash_flow * targets.get(k, 0.0) for k in gaps}
+        scale = min(1.0, cash_flow / total_gap)
+        alloc = {k: g * scale for k, g in positive.items()}
+        leftover = cash_flow - sum(alloc.values())
+        for k in gaps:
+            alloc[k] = alloc.get(k, 0.0) + leftover * targets.get(k, 0.0)
+        return alloc
+    negative = {k: -g for k, g in gaps.items() if g < 0}
+    total_excess = sum(negative.values())
+    need = -cash_flow
+    if total_excess <= 0:
+        return {k: cash_flow * targets.get(k, 0.0) for k in gaps}
+    scale = min(1.0, need / total_excess)
+    alloc = {k: -e * scale for k, e in negative.items()}
+    shortfall = need - sum(-v for v in alloc.values())
+    for k in gaps:
+        alloc[k] = alloc.get(k, 0.0) - shortfall * targets.get(k, 0.0)
+    return alloc
