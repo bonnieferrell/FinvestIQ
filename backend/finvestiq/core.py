@@ -21803,3 +21803,583 @@ def net_revenue_retention(starting_mrr: float, expansion: float, contraction: fl
     ensure_positive(starting_mrr, "starting_mrr")
     return {"net_revenue_retention": (starting_mrr + expansion - contraction - churned) / starting_mrr,
             "gross_revenue_retention": (starting_mrr - contraction - churned) / starting_mrr}
+
+
+# =============================================================================
+# SECTION 149. SYNTHETIC FINANCIAL STATEMENTS
+# =============================================================================
+
+
+SECTOR_PROFILES: dict[str, dict[str, float]] = {
+    "Technology": {
+        "growth": 0.12,
+        "gross_margin": 0.60,
+        "sga": 0.18,
+        "rd": 0.14,
+        "da": 0.04,
+        "capex": 0.05,
+        "dso": 55.0,
+        "dio": 25.0,
+        "dpo": 45.0,
+        "leverage": 0.4,
+        "payout": 0.15,
+    },
+    "Consumer Staples": {
+        "growth": 0.04,
+        "gross_margin": 0.38,
+        "sga": 0.20,
+        "rd": 0.01,
+        "da": 0.03,
+        "capex": 0.04,
+        "dso": 30.0,
+        "dio": 55.0,
+        "dpo": 60.0,
+        "leverage": 1.0,
+        "payout": 0.6,
+    },
+    "Industrials": {
+        "growth": 0.05,
+        "gross_margin": 0.30,
+        "sga": 0.13,
+        "rd": 0.03,
+        "da": 0.04,
+        "capex": 0.05,
+        "dso": 65.0,
+        "dio": 80.0,
+        "dpo": 55.0,
+        "leverage": 0.9,
+        "payout": 0.35,
+    },
+    "Energy": {
+        "growth": 0.03,
+        "gross_margin": 0.32,
+        "sga": 0.05,
+        "rd": 0.0,
+        "da": 0.09,
+        "capex": 0.12,
+        "dso": 40.0,
+        "dio": 20.0,
+        "dpo": 50.0,
+        "leverage": 0.5,
+        "payout": 0.45,
+    },
+    "Health Care": {
+        "growth": 0.07,
+        "gross_margin": 0.65,
+        "sga": 0.28,
+        "rd": 0.15,
+        "da": 0.04,
+        "capex": 0.04,
+        "dso": 60.0,
+        "dio": 90.0,
+        "dpo": 50.0,
+        "leverage": 0.7,
+        "payout": 0.40,
+    },
+}
+
+
+def generate_company_financials(
+    ticker: str,
+    sector: str = "Technology",
+    *,
+    years: int = 5,
+    base_revenue: float = 1_000.0,
+    seed: Optional[int] = None,
+    share_price: Optional[float] = None,
+    shares: float = 100.0,
+) -> CompanyFinancials:
+    """Generate an internally consistent multi-year company for demos and tests.
+
+    Balance sheets balance exactly (cash is the plug), and the cash flow
+    statement reconciles to the change in cash each year.
+    """
+    require(sector in SECTOR_PROFILES, f"unknown sector '{sector}'", available=sorted(SECTOR_PROFILES))
+    ensure_int(years, "years", minimum=2)
+    prof = SECTOR_PROFILES[sector]
+    rng = np.random.default_rng(seed if seed is not None else int(hashlib.md5(ticker.encode()).hexdigest()[:8], 16))
+    company = CompanyFinancials(ticker=ticker.upper(), name=f"{ticker.upper()} Holdings", sector=sector)
+    revenue = base_revenue
+    ppe = base_revenue * prof["capex"] / prof["da"] * 0.9 if prof["da"] else base_revenue * 0.5
+    equity = base_revenue * 0.6
+    debt = equity * prof["leverage"]
+    goodwill = base_revenue * 0.1
+    receivables = revenue * prof["dso"] / 365
+    cogs = revenue * (1 - prof["gross_margin"])
+    inventory = cogs * prof["dio"] / 365
+    payables = cogs * prof["dpo"] / 365
+    cash = equity + debt + payables - receivables - inventory - ppe - goodwill
+    if cash < base_revenue * 0.05:
+        equity += base_revenue * 0.05 - cash
+        cash = base_revenue * 0.05
+    price = share_price if share_price is not None else 0.0
+    for y in range(years):
+        growth = prof["growth"] + rng.normal(0, 0.03)
+        margin_noise = rng.normal(0, 0.015)
+        revenue = revenue * (1 + growth) if y > 0 else revenue
+        gm = clamp(prof["gross_margin"] + margin_noise, 0.05, 0.95)
+        cogs = revenue * (1 - gm)
+        sga = revenue * prof["sga"]
+        rd = revenue * prof["rd"]
+        dep = ppe * (prof["da"] / max(prof["capex"], 1e-6)) * 0.12 if prof["capex"] else revenue * prof["da"]
+        interest = debt * 0.05
+        pretax = revenue - cogs - sga - rd - dep - interest
+        tax = max(pretax, 0.0) * 0.23
+        ni = pretax - tax
+        new_rec = revenue * prof["dso"] / 365
+        new_inv = cogs * prof["dio"] / 365
+        new_pay = cogs * prof["dpo"] / 365
+        delta_wc = (new_rec - receivables) + (new_inv - inventory) - (new_pay - payables)
+        capex = revenue * prof["capex"]
+        dividends = max(ni, 0.0) * prof["payout"]
+        cfo = ni + dep - delta_wc
+        cash = cash + cfo - capex - dividends
+        receivables, inventory, payables = new_rec, new_inv, new_pay
+        ppe = ppe + capex - dep
+        equity = equity + ni - dividends
+        if y > 0 and share_price is None:
+            price = max(ni / shares, 0.1) * (14 + 10 * prof["growth"] / 0.1)
+        elif y == 0 and share_price is None:
+            price = max(ni / shares, 0.1) * 15
+        period = f"{2020 + y}"
+        company.add_period(FinancialPeriod(
+            period=period,
+            income=IncomeStatement(period=period, revenue=revenue, cost_of_revenue=cogs, selling_general_admin=sga,
+                                   research_development=rd, depreciation_amortization=dep, interest_expense=interest,
+                                   income_tax=tax, shares_basic=shares, shares_diluted=shares,
+                                   dividends_per_share=dividends / shares),
+            balance=BalanceSheet(period=period, cash=cash, receivables=receivables, inventory=inventory, ppe_net=ppe,
+                                 goodwill=goodwill, accounts_payable=payables, long_term_debt=debt, common_equity=equity),
+            cash_flow=CashFlowStatement(period=period, net_income=ni, depreciation_amortization=dep,
+                                        change_in_working_capital=-delta_wc, capital_expenditure=capex,
+                                        dividends_paid=dividends),
+            share_price=price,
+        ))
+    return company
+
+
+def generate_peer_universe(sector: str, count: int = 8, seed: int = 7) -> list[CompanyFinancials]:
+    """A set of synthetic peers in one sector with varied size."""
+    rng = np.random.default_rng(seed)
+    return [generate_company_financials(f"{sector[:3].upper()}{i}", sector, base_revenue=float(rng.uniform(300, 5000)),
+                                        seed=seed + i) for i in range(count)]
+
+
+# =============================================================================
+# SECTION 150. CUSTOM METRIC EXPRESSIONS
+# =============================================================================
+
+
+_TOKEN_SPEC = [
+    ("NUMBER", r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"),
+    ("NAME", r"[A-Za-z_][A-Za-z0-9_\.]*"),
+    ("OP", r"\*\*|[+\-*/^(),<>]=?|=="),
+    ("SKIP", r"\s+"),
+]
+_TOKEN_RE_EXPR = re.compile("|".join(f"(?P<{n}>{p})" for n, p in _TOKEN_SPEC))
+
+EXPRESSION_FUNCTIONS: dict[str, Callable[..., float]] = {
+    "abs": abs,
+    "min": min,
+    "max": max,
+    "sqrt": math.sqrt,
+    "log": math.log,
+    "exp": math.exp,
+    "round": round,
+    "safe_div": lambda a, b: safe_divide(a, b, float("nan")),
+    "avg": lambda *xs: float(np.mean(xs)),
+    "clamp": clamp,
+    "if_else": lambda cond, a, b: a if cond else b,
+}
+
+
+class ExpressionError(ValidationError):
+    code = "expression_error"
+
+
+def tokenize_expression(text: str) -> list[tuple[str, str]]:
+    """Lexical analysis of a custom metric expression."""
+    require(len(text) <= 500, "expression is too long (max 500 characters)")
+    pos = 0
+    out: list[tuple[str, str]] = []
+    while pos < len(text):
+        m = _TOKEN_RE_EXPR.match(text, pos)
+        if not m:
+            raise ExpressionError(f"unexpected character '{text[pos]}' at position {pos}")
+        kind = m.lastgroup
+        if kind != "SKIP":
+            out.append((kind, m.group()))
+        pos = m.end()
+    return out
+
+
+class _ExpressionParser:
+    """Recursive-descent parser producing a small AST (no eval, so it is safe for user input).
+
+    Grammar::
+
+        comparison := sum (("<" | ">" | "<=" | ">=" | "==") sum)?
+        sum        := product (("+" | "-") product)*
+        product    := power (("*" | "/") power)*
+        power      := unary (("^" | "**") power)?
+        unary      := "-" unary | atom
+        atom       := NUMBER | NAME | NAME "(" args ")" | "(" comparison ")"
+    """
+
+    def __init__(self, tokens: list[tuple[str, str]]) -> None:
+        self.tokens = tokens
+        self.i = 0
+
+    def peek(self) -> Optional[tuple[str, str]]:
+        return self.tokens[self.i] if self.i < len(self.tokens) else None
+
+    def take(self, value: Optional[str] = None) -> tuple[str, str]:
+        tok = self.peek()
+        if tok is None or (value is not None and tok[1] != value):
+            raise ExpressionError(f"expected '{value}'" if value else "unexpected end of expression")
+        self.i += 1
+        return tok
+
+    def parse(self) -> tuple:
+        node = self.comparison()
+        if self.peek() is not None:
+            raise ExpressionError(f"unexpected token '{self.peek()[1]}'")
+        return node
+
+    def comparison(self) -> tuple:
+        left = self.sum()
+        tok = self.peek()
+        if tok and tok[1] in {"<", ">", "<=", ">=", "=="}:
+            self.take()
+            return ("cmp", tok[1], left, self.sum())
+        return left
+
+    def sum(self) -> tuple:
+        node = self.product()
+        while self.peek() and self.peek()[1] in {"+", "-"}:
+            op = self.take()[1]
+            node = ("bin", op, node, self.product())
+        return node
+
+    def product(self) -> tuple:
+        node = self.power()
+        while self.peek() and self.peek()[1] in {"*", "/"}:
+            op = self.take()[1]
+            node = ("bin", op, node, self.power())
+        return node
+
+    def power(self) -> tuple:
+        node = self.unary()
+        if self.peek() and self.peek()[1] in {"^", "**"}:
+            self.take()
+            node = ("bin", "^", node, self.power())
+        return node
+
+    def unary(self) -> tuple:
+        if self.peek() and self.peek()[1] == "-":
+            self.take()
+            return ("neg", self.unary())
+        return self.atom()
+
+    def atom(self) -> tuple:
+        tok = self.peek()
+        if tok is None:
+            raise ExpressionError("unexpected end of expression")
+        if tok[0] == "NUMBER":
+            self.take()
+            return ("num", float(tok[1]))
+        if tok[0] == "NAME":
+            self.take()
+            if self.peek() and self.peek()[1] == "(":
+                self.take("(")
+                args = []
+                if self.peek() and self.peek()[1] != ")":
+                    args.append(self.comparison())
+                    while self.peek() and self.peek()[1] == ",":
+                        self.take(",")
+                        args.append(self.comparison())
+                self.take(")")
+                if tok[1] not in EXPRESSION_FUNCTIONS:
+                    raise ExpressionError(f"unknown function '{tok[1]}'")
+                return ("call", tok[1], args)
+            return ("var", tok[1])
+        if tok[1] == "(":
+            self.take("(")
+            node = self.comparison()
+            self.take(")")
+            return node
+        raise ExpressionError(f"unexpected token '{tok[1]}'")
+
+
+def parse_expression(text: str) -> tuple:
+    """Parse a custom metric expression into an AST."""
+    return _ExpressionParser(tokenize_expression(text)).parse()
+
+
+def expression_variables(ast: tuple) -> set[str]:
+    """Variable names referenced by an expression AST."""
+    kind = ast[0]
+    if kind == "var":
+        return {ast[1]}
+    if kind == "num":
+        return set()
+    if kind == "neg":
+        return expression_variables(ast[1])
+    if kind in ("bin", "cmp"):
+        return expression_variables(ast[2]) | expression_variables(ast[3])
+    if kind == "call":
+        out: set[str] = set()
+        for a in ast[2]:
+            out |= expression_variables(a)
+        return out
+    raise ExpressionError(f"unknown node '{kind}'")
+
+
+def evaluate_expression(ast: tuple, variables: Mapping[str, float]) -> float:
+    """Evaluate an AST against a variable mapping (dotted names supported)."""
+    kind = ast[0]
+    if kind == "num":
+        return ast[1]
+    if kind == "var":
+        if ast[1] not in variables:
+            raise ExpressionError(f"unknown variable '{ast[1]}'")
+        return float(variables[ast[1]])
+    if kind == "neg":
+        return -evaluate_expression(ast[1], variables)
+    if kind == "call":
+        args = [evaluate_expression(a, variables) for a in ast[2]]
+        try:
+            return float(EXPRESSION_FUNCTIONS[ast[1]](*args))
+        except (TypeError, ValueError) as exc:
+            raise ExpressionError(f"error in {ast[1]}(): {exc}") from exc
+    left = evaluate_expression(ast[2], variables)
+    right = evaluate_expression(ast[3], variables)
+    if kind == "cmp":
+        return float({"<": left < right, ">": left > right, "<=": left <= right, ">=": left >= right,
+                      "==": math.isclose(left, right)}[ast[1]])
+    op = ast[1]
+    if op == "+":
+        return left + right
+    if op == "-":
+        return left - right
+    if op == "*":
+        return left * right
+    if op == "/":
+        return safe_divide(left, right)
+    if op == "^":
+        if abs(right) > 100:
+            raise ExpressionError("exponent too large")
+        return left**right
+    raise ExpressionError(f"unknown operator '{op}'")
+
+
+def statement_variables(period: FinancialPeriod) -> dict[str, float]:
+    """Flatten statements and ratios into ``income.revenue``, ``ratio.roe`` style variables."""
+    out: dict[str, float] = {}
+    for prefix, stmt in (("income", period.income), ("balance", period.balance), ("cash_flow", period.cash_flow)):
+        for k, v in _statement_items(stmt).items():
+            out[f"{prefix}.{k}"] = v
+    for r in compute_ratios(period):
+        out[f"ratio.{r.name}"] = r.value
+    out["market.price"] = period.share_price
+    out["market.market_cap"] = period.market_cap
+    return out
+
+
+def evaluate_custom_metric(expression: str, period: FinancialPeriod) -> dict[str, Any]:
+    """Evaluate a user-defined metric (e.g. ``safe_div(cash_flow.free_cash_flow, income.revenue)``) on a period."""
+    ast = parse_expression(expression)
+    vars_ = statement_variables(period)
+    used = expression_variables(ast)
+    missing = sorted(used - set(vars_))
+    if missing:
+        raise ExpressionError("unknown variables in expression", details={"unknown": missing,
+                                                                          "examples": sorted(vars_)[:15]})
+    return {"expression": expression, "value": evaluate_expression(ast, vars_), "variables": sorted(used)}
+
+
+# =============================================================================
+# SECTION 151. INSURANCE LOSS RESERVING
+# =============================================================================
+
+
+def chain_ladder(triangle: Any) -> dict[str, Any]:
+    """Chain-ladder reserve estimate from a cumulative loss development triangle.
+
+    ``triangle`` rows are accident years and columns development periods;
+    unknown future cells are NaN.
+    """
+    tri = np.array(triangle, dtype=float)
+    require(tri.ndim == 2 and tri.shape[0] >= 2, "triangle must be two-dimensional with at least two rows")
+    n_dev = tri.shape[1]
+    factors = []
+    for j in range(n_dev - 1):
+        mask = ~np.isnan(tri[:, j]) & ~np.isnan(tri[:, j + 1])
+        require(mask.any(), f"no data to estimate development factor {j + 1}")
+        factors.append(float(tri[mask, j + 1].sum() / tri[mask, j].sum()))
+    full = tri.copy()
+    for i in range(full.shape[0]):
+        for j in range(1, n_dev):
+            if np.isnan(full[i, j]):
+                full[i, j] = full[i, j - 1] * factors[j - 1]
+    latest = np.array([row[~np.isnan(row)][-1] for row in tri])
+    ultimate = full[:, -1]
+    reserves = ultimate - latest
+    cdf = np.cumprod(factors[::-1])[::-1].tolist() + [1.0]
+    return {"development_factors": factors, "cumulative_factors": cdf, "ultimate": ultimate.tolist(),
+            "latest_diagonal": latest.tolist(), "reserves": reserves.tolist(), "total_reserve": float(reserves.sum()),
+            "completed_triangle": full.tolist()}
+
+
+def bornhuetter_ferguson(premiums: ArrayLike, expected_loss_ratio: float, latest_losses: ArrayLike,
+                         cumulative_factors: ArrayLike) -> dict[str, Any]:
+    """Bornhuetter-Ferguson reserves blending an a-priori loss ratio with development."""
+    p = as_array(premiums, "premiums")
+    l = as_array(latest_losses, "latest_losses")
+    cdf = as_array(cumulative_factors, "cumulative_factors")
+    ensure_same_length(p, l, cdf, names=["premiums", "latest_losses", "cumulative_factors"])
+    unreported = 1 - 1 / cdf
+    reserve = p * expected_loss_ratio * unreported
+    return {"reserves": reserve.tolist(), "ultimate": (l + reserve).tolist(), "total_reserve": float(reserve.sum())}
+
+
+def combined_ratio(losses: float, loss_adjustment_expenses: float, underwriting_expenses: float,
+                   earned_premium: float, written_premium: Optional[float] = None) -> dict[str, float]:
+    """Insurance underwriting profitability ratios."""
+    ensure_positive(earned_premium, "earned_premium")
+    loss_ratio = (losses + loss_adjustment_expenses) / earned_premium
+    expense_ratio = underwriting_expenses / (written_premium or earned_premium)
+    return {"loss_ratio": loss_ratio, "expense_ratio": expense_ratio, "combined_ratio": loss_ratio + expense_ratio,
+            "underwriting_margin": 1 - loss_ratio - expense_ratio}
+
+
+# =============================================================================
+# SECTION 152. LENDING PRODUCTS
+# =============================================================================
+
+
+def apr_with_fees(principal: float, monthly_payment: float, months: int, upfront_fees: float) -> float:
+    """Annual percentage rate: the rate equating net proceeds with the payment stream."""
+    net = principal - upfront_fees
+    require(net > 0, "fees exceed the principal")
+    func = lambda r: pv_annuity(monthly_payment, r, months) - net  # noqa: E731
+    return float(sopt.brentq(func, 1e-9, 1.0) * 12)
+
+
+def interest_only_schedule(principal: float, annual_rate: float, io_months: int, amortizing_months: int) -> list[dict[str, float]]:
+    """Interest-only period followed by full amortisation."""
+    rows = []
+    r = annual_rate / 12
+    for m in range(1, io_months + 1):
+        rows.append({"month": m, "payment": principal * r, "interest": principal * r, "principal": 0.0, "balance": principal})
+    pmt = annuity_payment(principal, r, amortizing_months)
+    bal = principal
+    for m in range(1, amortizing_months + 1):
+        interest = bal * r
+        prin = pmt - interest
+        bal = max(bal - prin, 0.0)
+        rows.append({"month": io_months + m, "payment": pmt, "interest": interest, "principal": prin, "balance": bal})
+    return rows
+
+
+def balloon_loan(principal: float, annual_rate: float, amortization_months: int, term_months: int) -> dict[str, float]:
+    """Payment based on a long amortisation with a balloon at maturity."""
+    require(term_months <= amortization_months, "term cannot exceed amortisation")
+    r = annual_rate / 12
+    pmt = annuity_payment(principal, r, amortization_months)
+    balloon = principal * (1 + r) ** term_months - fv_annuity(pmt, r, term_months)
+    return {"monthly_payment": pmt, "balloon_payment": balloon, "total_paid": pmt * term_months + balloon}
+
+
+def adjustable_rate_simulation(principal: float, initial_rate: float, margin: float, index_path: Sequence[float],
+                               *, months: int = 360, fixed_months: int = 60, reset_every: int = 12,
+                               periodic_cap: float = 0.02, lifetime_cap: float = 0.05) -> dict[str, Any]:
+    """ARM payment path with initial fixed period, periodic and lifetime caps."""
+    r = initial_rate
+    bal = principal
+    rows = []
+    payment = annuity_payment(bal, r / 12, months)
+    idx_iter = iter(index_path)
+    for m in range(1, months + 1):
+        if m > fixed_months and (m - fixed_months - 1) % reset_every == 0:
+            index = next(idx_iter, index_path[-1] if index_path else initial_rate)
+            target = index + margin
+            target = clamp(target, r - periodic_cap, r + periodic_cap)
+            r = clamp(target, 0.0, initial_rate + lifetime_cap)
+            payment = annuity_payment(bal, r / 12, months - m + 1)
+        interest = bal * r / 12
+        bal = max(bal - (payment - interest), 0.0)
+        rows.append({"month": m, "rate": r, "payment": payment, "balance": bal})
+        if bal <= 0:
+            break
+    return {"schedule": rows, "max_payment": max(r_["payment"] for r_ in rows), "max_rate": max(r_["rate"] for r_ in rows),
+            "total_interest": sum(r_["payment"] for r_ in rows) - principal}
+
+
+def prepayment_savings(principal: float, annual_rate: float, months: int, extra_monthly: float) -> dict[str, float]:
+    """Interest saved and term shortened by extra principal payments."""
+    base = amortization_schedule(principal, annual_rate, months / 12)
+    fast = amortization_schedule(principal, annual_rate, months / 12, extra_payment=extra_monthly)
+    base_interest = sum(r.interest for r in base)
+    fast_interest = sum(r.interest for r in fast)
+    return {"interest_saved": base_interest - fast_interest, "months_saved": len(base) - len(fast),
+            "new_term_months": len(fast)}
+
+
+# =============================================================================
+# SECTION 153. MORTGAGE-BACKED SECURITIES
+# =============================================================================
+
+
+def psa_cpr(month: int, psa_speed: float = 100.0) -> float:
+    """Annual conditional prepayment rate under the PSA benchmark."""
+    base = 0.06 * min(month, 30) / 30
+    return base * psa_speed / 100
+
+
+def smm_from_cpr(cpr: float) -> float:
+    """Single monthly mortality from an annual CPR."""
+    return 1 - (1 - cpr) ** (1 / 12)
+
+
+def mbs_cash_flows(balance: float, wac: float, pass_through_rate: float, months: int = 360, *, psa_speed: float = 100.0,
+                   age: int = 0) -> dict[str, Any]:
+    """Pass-through MBS cash flows with PSA prepayments, servicing spread and weighted average life."""
+    r = wac / 12
+    bal = balance
+    rows = []
+    for m in range(1, months + 1):
+        if bal <= 1e-6:
+            break
+        remaining = months - m + 1
+        pmt = annuity_payment(bal, r, remaining)
+        interest = bal * r
+        sched_prin = pmt - interest
+        smm = smm_from_cpr(psa_cpr(m + age, psa_speed))
+        prepay = (bal - sched_prin) * smm
+        prin = sched_prin + prepay
+        investor_interest = bal * pass_through_rate / 12
+        rows.append({"month": m, "balance": bal, "scheduled_principal": sched_prin, "prepayment": prepay,
+                     "investor_interest": investor_interest, "cash_flow": prin + investor_interest})
+        bal -= prin
+    principal_flows = np.array([r_["scheduled_principal"] + r_["prepayment"] for r_ in rows])
+    times = np.arange(1, len(rows) + 1) / 12
+    wal = float(np.sum(times * principal_flows) / principal_flows.sum())
+    return {"cash_flows": rows, "weighted_average_life": wal, "months_to_payoff": len(rows)}
+
+
+def mbs_price(cash_flows: Sequence[Mapping[str, float]], annual_yield: float) -> float:
+    """Price of MBS cash flows at a monthly-compounded yield."""
+    y = annual_yield / 12
+    return float(sum(cf["cash_flow"] / (1 + y) ** cf["month"] for cf in cash_flows))
+
+
+def mbs_effective_duration(balance: float, wac: float, pass_through_rate: float, annual_yield: float, *,
+                           psa_base: float = 150.0, psa_up: float = 100.0, psa_down: float = 250.0, shock_bp: float = 50.0) -> dict[str, float]:
+    """Effective duration and convexity with rate-dependent prepayment speeds (negative convexity)."""
+    dy = shock_bp / 1e4
+    p0 = mbs_price(mbs_cash_flows(balance, wac, pass_through_rate, psa_speed=psa_base)["cash_flows"], annual_yield)
+    p_up = mbs_price(mbs_cash_flows(balance, wac, pass_through_rate, psa_speed=psa_up)["cash_flows"], annual_yield + dy)
+    p_down = mbs_price(mbs_cash_flows(balance, wac, pass_through_rate, psa_speed=psa_down)["cash_flows"], annual_yield - dy)
+    return {"price": p0, "effective_duration": (p_down - p_up) / (2 * p0 * dy),
+            "effective_convexity": (p_down + p_up - 2 * p0) / (p0 * dy**2)}
