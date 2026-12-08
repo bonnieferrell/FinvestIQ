@@ -14953,3 +14953,311 @@ def swap_curve_risk(curve: DiscountCurve, notional: float, fixed_rate: float, ma
         bumped = DiscountCurve(times, [r + (1e-4 if t == b else 0.0) for t, r in zip(times, rates)])
         out[float(b)] = swap_value(bumped, notional, fixed_rate, maturity, frequency)["value"] - base
     return out
+
+
+# =============================================================================
+# SECTION 75. FIXED INCOME PORTFOLIO MANAGEMENT
+# =============================================================================
+
+
+@dataclass
+class BondPosition(ResultBase):
+    identifier: str
+    face: float
+    coupon_rate: float
+    years_to_maturity: float
+    ytm: float
+    frequency: int = 2
+    rating: str = "BBB"
+    sector: str = "corporate"
+
+    @property
+    def price(self) -> float:
+        return bond_price(100.0, self.coupon_rate, self.ytm, self.years_to_maturity, self.frequency)
+
+    @property
+    def market_value(self) -> float:
+        return self.face * self.price / 100.0
+
+    @property
+    def modified_duration(self) -> float:
+        return modified_duration(100.0, self.coupon_rate, self.ytm, self.years_to_maturity, self.frequency)
+
+    @property
+    def convexity(self) -> float:
+        return bond_convexity(100.0, self.coupon_rate, self.ytm, self.years_to_maturity, self.frequency)
+
+
+def bond_portfolio_analytics(positions: Sequence[BondPosition]) -> dict[str, Any]:
+    """Market value weighted duration, convexity, yield and rating mix."""
+    require(len(positions) >= 1, "portfolio has no bonds")
+    mv = np.array([p.market_value for p in positions])
+    w = mv / mv.sum()
+    dur = np.array([p.modified_duration for p in positions])
+    conv = np.array([p.convexity for p in positions])
+    ytm = np.array([p.ytm for p in positions])
+    mats = np.array([p.years_to_maturity for p in positions])
+    ratings: dict[str, float] = defaultdict(float)
+    sectors: dict[str, float] = defaultdict(float)
+    for p, wi in zip(positions, w):
+        ratings[p.rating] += wi
+        sectors[p.sector] += wi
+    return {"market_value": float(mv.sum()), "modified_duration": float(w @ dur), "convexity": float(w @ conv),
+            "yield": float(w @ ytm), "average_maturity": float(w @ mats),
+            "dv01": float(mv.sum() * (w @ dur) * 1e-4), "rating_mix": dict(ratings), "sector_mix": dict(sectors)}
+
+
+def immunization_weights(target_duration: float, duration_short: float, duration_long: float) -> dict[str, float]:
+    """Two-bond barbell weights matching a target duration."""
+    require(duration_short < target_duration < duration_long, "target must lie between the two bond durations")
+    w_long = (target_duration - duration_short) / (duration_long - duration_short)
+    return {"short_weight": 1 - w_long, "long_weight": w_long}
+
+
+def redington_immunization_check(asset_pv: float, asset_duration: float, asset_convexity: float,
+                                 liability_pv: float, liability_duration: float, liability_convexity: float) -> dict[str, Any]:
+    """Redington conditions: PV_A >= PV_L, matched durations, convexity_A >= convexity_L."""
+    dollar_gap = asset_pv * asset_duration - liability_pv * liability_duration
+    return {"pv_condition": asset_pv >= liability_pv,
+            "duration_gap": asset_duration - liability_duration,
+            "dollar_duration_gap": dollar_gap,
+            "convexity_condition": asset_convexity >= liability_convexity,
+            "immunized": asset_pv >= liability_pv and abs(asset_duration - liability_duration) < 0.05
+            and asset_convexity >= liability_convexity}
+
+
+def cash_flow_matching(liabilities: Mapping[float, float], bonds: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Cheapest bond portfolio whose cash flows cover each liability (LP).
+
+    ``bonds``: each with ``price``, ``coupon`` (per 100 face, annual) and
+    ``maturity`` (whole years).  Surplus cash is carried forward at 0%.
+    """
+    years = sorted(liabilities)
+    require(bool(years), "no liabilities supplied")
+    n = len(bonds)
+    horizon = int(max(years))
+    cf = np.zeros((horizon, n))
+    for j, b in enumerate(bonds):
+        m = int(b["maturity"])
+        for t in range(1, min(m, horizon) + 1):
+            cf[t - 1, j] = b["coupon"] + (100.0 if t == m else 0.0)
+    prices = np.array([b["price"] for b in bonds], dtype=float)
+    # Variables: x_j (units) and surplus s_t; cumulative cover constraints.
+    cost = np.concatenate([prices, np.zeros(horizon)])
+    a_eq = np.zeros((horizon, n + horizon))
+    b_eq = np.zeros(horizon)
+    for t in range(horizon):
+        a_eq[t, :n] = cf[t]
+        a_eq[t, n + t] = -1.0
+        if t > 0:
+            a_eq[t, n + t - 1] = 1.0
+        b_eq[t] = liabilities.get(float(t + 1), liabilities.get(t + 1, 0.0))
+    res = sopt.linprog(cost, A_eq=a_eq, b_eq=b_eq, bounds=[(0, None)] * (n + horizon), method="highs")
+    if not res.success:
+        raise OptimizationError(f"cash flow matching infeasible: {res.message}")
+    units = res.x[:n]
+    return {"units": units.tolist(), "cost": float(res.fun), "surplus": res.x[n:].tolist(),
+            "bonds_used": [bonds[j].get("id", j) for j in range(n) if units[j] > 1e-9]}
+
+
+def bond_ladder(total: float, start_year: int, end_year: int, yields: Mapping[int, float]) -> list[dict[str, float]]:
+    """Equal-weighted ladder of zero-coupon rungs with maturity values."""
+    require(end_year >= start_year >= 1, "invalid ladder range")
+    rungs = list(range(start_year, end_year + 1))
+    each = total / len(rungs)
+    return [{"maturity": y, "investment": each, "yield": yields.get(y, float("nan")),
+             "maturity_value": each * (1 + yields.get(y, 0.0)) ** y} for y in rungs]
+
+
+def horizon_return(price_now: float, coupon: float, years: float, price_at_horizon: float,
+                   reinvestment_rate: float, frequency: int = 2) -> float:
+    """Total annualised return over a holding period including reinvested coupons."""
+    n = int(round(years * frequency))
+    c = coupon / frequency
+    fv_coupons = fv_annuity(c, reinvestment_rate / frequency, n)
+    total = price_at_horizon + fv_coupons
+    return (total / price_now) ** (1 / years) - 1
+
+
+def roll_down_return(curve: Mapping[float, float], maturity: float, horizon: float = 1.0) -> dict[str, float]:
+    """Carry plus roll-down of a zero-coupon bond on an unchanged curve."""
+    tenors = sorted(curve)
+    y_now = linear_interpolate(maturity, tenors, [curve[t] for t in tenors])
+    y_later = linear_interpolate(maturity - horizon, tenors, [curve[t] for t in tenors])
+    p_now = (1 + y_now) ** -maturity
+    p_later = (1 + y_later) ** -(maturity - horizon)
+    total = p_later / p_now - 1
+    return {"yield_now": y_now, "yield_at_horizon": y_later, "total_return": total,
+            "carry": (1 + y_now) ** horizon - 1, "roll_down": total - ((1 + y_now) ** horizon - 1)}
+
+
+def liability_driven_hedge_ratio(asset_dv01: float, liability_dv01: float) -> dict[str, float]:
+    """Interest rate hedge ratio of an LDI programme."""
+    ensure_positive(liability_dv01, "liability_dv01")
+    ratio = asset_dv01 / liability_dv01
+    return {"hedge_ratio": ratio, "unhedged_dv01": liability_dv01 - asset_dv01,
+            "status": "over-hedged" if ratio > 1.05 else "under-hedged" if ratio < 0.95 else "matched"}
+
+
+def funded_status(assets: float, liability_cash_flows: ArrayLike, discount_rate: float) -> dict[str, float]:
+    """Pension funded status from projected benefit payments."""
+    cfs = as_array(liability_cash_flows, "liability_cash_flows")
+    pv = float(np.sum(cfs / (1 + discount_rate) ** np.arange(1, len(cfs) + 1)))
+    times = np.arange(1, len(cfs) + 1)
+    disc = cfs / (1 + discount_rate) ** times
+    duration = float(np.sum(times * disc) / disc.sum()) if disc.sum() else 0.0
+    return {"liability_pv": pv, "funded_ratio": assets / pv, "surplus": assets - pv,
+            "liability_duration": duration / (1 + discount_rate)}
+
+
+# =============================================================================
+# SECTION 76. FACTOR INVESTING RESEARCH
+# =============================================================================
+
+
+def cross_sectional_zscore(frame: pd.DataFrame, winsor: float = 0.025) -> pd.DataFrame:
+    """Winsorised z-scores of each row (date) across assets (columns)."""
+    lo = frame.quantile(winsor, axis=1)
+    hi = frame.quantile(1 - winsor, axis=1)
+    clipped = frame.clip(lower=lo, upper=hi, axis=0)
+    mean = clipped.mean(axis=1)
+    std = clipped.std(axis=1).replace(0, np.nan)
+    return clipped.sub(mean, axis=0).div(std, axis=0)
+
+
+def momentum_factor(prices: pd.DataFrame, lookback: int = 252, skip: int = 21) -> pd.DataFrame:
+    """12-1 style momentum signal."""
+    return prices.shift(skip) / prices.shift(lookback) - 1
+
+
+def low_volatility_factor(prices: pd.DataFrame, window: int = 126) -> pd.DataFrame:
+    """Negative trailing volatility (higher = less volatile)."""
+    return -prices.pct_change().rolling(window).std()
+
+
+def short_term_reversal_factor(prices: pd.DataFrame, window: int = 21) -> pd.DataFrame:
+    """Negative one-month return."""
+    return -(prices / prices.shift(window) - 1)
+
+
+def information_coefficient(signal: pd.DataFrame, forward_returns: pd.DataFrame, method: str = "spearman") -> pd.Series:
+    """Per-date rank (or Pearson) correlation between signal and forward returns."""
+    common = signal.index.intersection(forward_returns.index)
+    out = {}
+    for d in common:
+        s = signal.loc[d]
+        r = forward_returns.loc[d]
+        mask = s.notna() & r.notna()
+        if mask.sum() >= 3:
+            out[d] = float(s[mask].corr(r[mask], method=method))
+    return pd.Series(out, dtype=float)
+
+
+def ic_summary(ic: pd.Series) -> dict[str, float]:
+    """Mean IC, IC volatility, ICIR and t-statistic."""
+    v = ic.dropna()
+    require(len(v) >= 3, "not enough IC observations")
+    mean, sd = float(v.mean()), float(v.std(ddof=1))
+    return {"mean_ic": mean, "ic_std": sd, "icir": safe_divide(mean, sd), "t_stat": safe_divide(mean, sd / math.sqrt(len(v))),
+            "hit_rate": float((v > 0).mean()), "observations": int(len(v))}
+
+
+def forward_returns(prices: pd.DataFrame, horizon: int = 21) -> pd.DataFrame:
+    """Forward simple returns aligned to the signal date."""
+    return prices.shift(-horizon) / prices - 1
+
+
+def quantile_returns(signal: pd.DataFrame, fwd: pd.DataFrame, quantiles: int = 5) -> pd.DataFrame:
+    """Average forward return by signal quantile for each date (rows) and quantile (cols)."""
+    rows = {}
+    for d in signal.index.intersection(fwd.index):
+        s, r = signal.loc[d], fwd.loc[d]
+        mask = s.notna() & r.notna()
+        if mask.sum() < quantiles:
+            continue
+        labels = pd.qcut(s[mask].rank(method="first"), quantiles, labels=False) + 1
+        rows[d] = r[mask].groupby(labels).mean()
+    return pd.DataFrame(rows).T.sort_index()
+
+
+def factor_report(signal: pd.DataFrame, prices: pd.DataFrame, horizon: int = 21, quantiles: int = 5) -> dict[str, Any]:
+    """Alphalens-style tear sheet: IC statistics, quantile spread and turnover."""
+    fwd = forward_returns(prices, horizon)
+    ic = information_coefficient(signal, fwd)
+    q = quantile_returns(signal, fwd, quantiles)
+    spread = (q[quantiles] - q[1]) if not q.empty else pd.Series(dtype=float)
+    ranks = signal.rank(axis=1, pct=True)
+    top = ranks >= 1 - 1 / quantiles
+    turnover = float((top != top.shift(1)).sum(axis=1).iloc[1:].mean() / max(top.sum(axis=1).mean(), 1))
+    monotonic = bool(np.all(np.diff(q.mean().to_numpy()) > 0)) if not q.empty else False
+    return {"ic": ic_summary(ic) if len(ic.dropna()) >= 3 else None,
+            "quantile_mean_returns": q.mean().to_dict() if not q.empty else {},
+            "long_short_spread": float(spread.mean()) if len(spread) else float("nan"),
+            "spread_t_stat": float(spread.mean() / (spread.std(ddof=1) / math.sqrt(len(spread)))) if len(spread) > 2 else float("nan"),
+            "monotonic": monotonic, "top_quantile_turnover": turnover, "horizon": horizon}
+
+
+def ic_decay(signal: pd.DataFrame, prices: pd.DataFrame, horizons: Sequence[int] = (1, 5, 10, 21, 63)) -> dict[int, float]:
+    """Mean IC as the forecast horizon lengthens (signal half-life)."""
+    out = {}
+    for h in horizons:
+        ic = information_coefficient(signal, forward_returns(prices, h)).dropna()
+        out[h] = float(ic.mean()) if len(ic) else float("nan")
+    return out
+
+
+def combine_factors(signals: Mapping[str, pd.DataFrame], weights: Optional[Mapping[str, float]] = None) -> pd.DataFrame:
+    """Weighted sum of cross-sectionally standardised factor signals."""
+    require(bool(signals), "no signals supplied")
+    w = weights or {k: 1.0 for k in signals}
+    total = None
+    for name, sig in signals.items():
+        z = cross_sectional_zscore(sig) * w.get(name, 0.0)
+        total = z if total is None else total.add(z, fill_value=0.0)
+    return total / sum(abs(v) for v in w.values())
+
+
+def factor_portfolio_returns(signal: pd.DataFrame, prices: pd.DataFrame, *, quantile: float = 0.2,
+                             rebalance: int = 21, long_short: bool = True) -> pd.Series:
+    """Daily returns of a periodically rebalanced quantile factor portfolio."""
+    rets = prices.pct_change()
+    weights = pd.DataFrame(0.0, index=prices.index, columns=prices.columns)
+    current = pd.Series(0.0, index=prices.columns)
+    for i, d in enumerate(prices.index):
+        if i % rebalance == 0:
+            s = signal.loc[d].dropna() if d in signal.index else pd.Series(dtype=float)
+            current = pd.Series(0.0, index=prices.columns)
+            if len(s) >= 5:
+                k = max(1, int(len(s) * quantile))
+                ordered = s.sort_values()
+                current[ordered.index[-k:]] = (0.5 if long_short else 1.0) / k
+                if long_short:
+                    current[ordered.index[:k]] = -0.5 / k
+        weights.loc[d] = current
+    return (weights.shift(1) * rets).sum(axis=1).iloc[1:]
+
+
+def fama_macbeth(returns: pd.DataFrame, exposures: Mapping[str, pd.DataFrame]) -> dict[str, Any]:
+    """Fama-MacBeth two-pass regression of returns on characteristics.
+
+    For each date the cross-section of next-period returns is regressed on
+    current exposures; the time-series of slopes gives premia and t-stats.
+    """
+    names = list(exposures)
+    slopes = []
+    dates = returns.index[:-1]
+    for i, d in enumerate(dates):
+        nxt = returns.index[i + 1]
+        y = returns.loc[nxt]
+        x = pd.DataFrame({n: exposures[n].loc[d] if d in exposures[n].index else np.nan for n in names})
+        mask = y.notna() & x.notna().all(axis=1)
+        if mask.sum() <= len(names) + 2:
+            continue
+        reg = ols(y[mask].to_numpy(), x[mask].to_numpy(), names=names, keep_residuals=False)
+        slopes.append([reg.coefficients[n] for n in names])
+    require(len(slopes) >= 3, "not enough cross-sections for Fama-MacBeth")
+    arr = np.array(slopes)
+    mean = arr.mean(axis=0)
+    se = arr.std(axis=0, ddof=1) / math.sqrt(len(arr))
+    return {"premia": dict(zip(names, mean.tolist())), "t_stats": dict(zip(names, (mean / se).tolist())),
+            "periods": len(arr)}
