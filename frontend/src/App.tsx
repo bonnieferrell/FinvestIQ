@@ -13,6 +13,7 @@ import PlanningPage from "./pages/PlanningPage";
 import PortfolioPage from "./pages/PortfolioPage";
 import PortfoliosPage from "./pages/PortfoliosPage";
 import QuantPage from "./pages/QuantPage";
+import SettingsPage from "./pages/SettingsPage";
 import ValuationPage from "./pages/ValuationPage";
 import WorkspacePage from "./pages/WorkspacePage";
 
@@ -41,6 +42,7 @@ export default function App() {
         <Route path="explorer" element={<ExplorerPage />} />
         <Route path="assistant" element={<AssistantPage />} />
         <Route path="admin" element={<AdminPage />} />
+        <Route path="settings" element={<SettingsPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>

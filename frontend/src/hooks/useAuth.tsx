@@ -7,6 +7,8 @@ export interface User {
   full_name: string;
   role: string;
   organization_id: string | null;
+  title?: string;
+  preferences?: Record<string, unknown>;
 }
 
 interface AuthState {
@@ -15,6 +17,7 @@ interface AuthState {
   login: (email: string, password: string) => Promise<void>;
   register: (email: string, fullName: string, password: string, organization?: string) => Promise<void>;
   logout: () => void;
+  refresh: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthState | null>(null);
@@ -61,6 +64,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         tokenStore.set(null);
         setUser(null);
       },
+      refresh: loadMe,
     }),
     [user, loading, loadMe],
   );

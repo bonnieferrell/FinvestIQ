@@ -32,7 +32,7 @@ export default function Layout() {
       </aside>
       <div className="flex flex-1 flex-col">
         <header className="flex items-center justify-end gap-3 border-b border-ink-100 bg-white px-6 py-3 text-sm">
-          <span className="text-ink-600">{user?.full_name}</span>
+          <NavLink to="/settings" className="text-ink-600 hover:text-ink-900">{user?.full_name}</NavLink>
           <span className="rounded bg-ink-100 px-2 py-0.5 text-xs text-ink-600">{user?.role.replace("_", " ")}</span>
           <button className="btn-ghost" onClick={logout}>Sign out</button>
         </header>
