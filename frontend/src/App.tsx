@@ -4,6 +4,7 @@ import { Spinner } from "./components/ui";
 import { useAuth } from "./hooks/useAuth";
 import AdminPage from "./pages/AdminPage";
 import AssistantPage from "./pages/AssistantPage";
+import BusinessPage from "./pages/BusinessPage";
 import ExplorerPage from "./pages/ExplorerPage";
 import LoginPage from "./pages/LoginPage";
 import MarketsPage from "./pages/MarketsPage";
@@ -34,6 +35,7 @@ export default function App() {
         <Route path="quant" element={<QuantPage />} />
         <Route path="optimizer" element={<OptimizerPage />} />
         <Route path="planning" element={<PlanningPage />} />
+        <Route path="business" element={<BusinessPage />} />
         <Route path="explorer" element={<ExplorerPage />} />
         <Route path="assistant" element={<AssistantPage />} />
         <Route path="admin" element={<AdminPage />} />
