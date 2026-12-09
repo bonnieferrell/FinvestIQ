@@ -490,14 +490,27 @@ def binary_segmentation(values: ArrayLike, max_changepoints: int = 5, min_size: 
 
 
 def hampel_filter(values: ArrayLike, window: int = 7, n_sigmas: float = 3.0) -> dict[str, Any]:
-    """Hampel identifier: replace points far from the rolling median."""
+    """Hampel identifier: replace points far from the rolling median.
+
+    For each point the window is the ``window`` neighbours on each side; the scale is the
+    window's median absolute deviation about its own median (times 1.4826, so it estimates
+    a normal standard deviation).  When that scale is zero the window is flat, and any point
+    that differs from the median is an outlier.
+    """
     x = as_array(values, "values", min_length=2 * window + 1)
-    s = pd.Series(x)
-    med = s.rolling(2 * window + 1, center=True, min_periods=1).median()
-    mad = (s - med).abs().rolling(2 * window + 1, center=True, min_periods=1).median() * 1.4826
-    outliers = (s - med).abs() > n_sigmas * mad.replace(0, np.nan)
-    cleaned = s.where(~outliers.fillna(False), med)
-    return {"cleaned": cleaned.tolist(), "outlier_indices": [int(i) for i in np.where(outliers.fillna(False))[0]]}
+    n = len(x)
+    med = np.empty(n)
+    scale = np.empty(n)
+    for i in range(n):
+        seg = x[max(0, i - window): i + window + 1]
+        m = float(np.median(seg))
+        med[i] = m
+        scale[i] = 1.4826 * float(np.median(np.abs(seg - m)))
+    dev = np.abs(x - med)
+    tolerance = 1e-12 * np.maximum(1.0, np.abs(med))
+    outliers = np.where(scale > 0, dev > n_sigmas * scale, dev > tolerance)
+    cleaned = np.where(outliers, med, x)
+    return {"cleaned": cleaned.tolist(), "outlier_indices": [int(i) for i in np.flatnonzero(outliers)]}
 
 
 def volatility_breaks(returns: ArrayLike, min_size: int = 30) -> list[dict[str, Any]]:
