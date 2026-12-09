@@ -14,6 +14,7 @@ import PortfolioPage from "./pages/PortfolioPage";
 import PortfoliosPage from "./pages/PortfoliosPage";
 import QuantPage from "./pages/QuantPage";
 import ValuationPage from "./pages/ValuationPage";
+import WorkspacePage from "./pages/WorkspacePage";
 
 export default function App() {
   const { user, loading } = useAuth();
@@ -36,6 +37,7 @@ export default function App() {
         <Route path="optimizer" element={<OptimizerPage />} />
         <Route path="planning" element={<PlanningPage />} />
         <Route path="business" element={<BusinessPage />} />
+        <Route path="workspace" element={<WorkspacePage />} />
         <Route path="explorer" element={<ExplorerPage />} />
         <Route path="assistant" element={<AssistantPage />} />
         <Route path="admin" element={<AdminPage />} />

@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, post, runOperation } from "../api/client";
-import type { AdminDashboard, AuditEvent, HealthCheck, Holding, MarketOverview, Member, OperationSpec, Portfolio, PortfolioDashboard,
-  PriceHistory,
+import type { AdminDashboard, AlertRuleRecord, AuditEvent, HealthCheck, Holding, MarketOverview, Member, NotificationItem, OperationSpec,
+  Portfolio, PortfolioDashboard, PriceHistory, ReportSchedule, Watchlist, WatchlistRow,
   StressResult } from "../api/types";
 
 export const keys = {
@@ -84,3 +84,68 @@ export function useChangeRole() {
 
 export const useOperationCatalogue = () =>
   useQuery({ queryKey: ["operations"], queryFn: () => api<OperationSpec[]>("/operations"), staleTime: 10 * 60_000 });
+
+export const useWatchlists = () => useQuery({ queryKey: ["watchlists"], queryFn: () => api<Watchlist[]>("/watchlists") });
+
+export const useWatchlistOverview = (id: string | null) =>
+  useQuery({ queryKey: ["watchlists", id, "overview"], queryFn: () => api<WatchlistRow[]>(`/watchlists/${id}/overview`), enabled: !!id });
+
+export function useCreateWatchlist() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { name: string; symbols: string[] }) => post<Watchlist>("/watchlists", body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["watchlists"] }),
+  });
+}
+
+export const useAlerts = () => useQuery({ queryKey: ["alerts"], queryFn: () => api<AlertRuleRecord[]>("/alerts") });
+
+export function useCreateAlert() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { symbol: string; metric: string; operator: string; threshold: number; note?: string }) =>
+      post<AlertRuleRecord>("/alerts", body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["alerts"] }),
+  });
+}
+
+export function useDeleteAlert() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api<void>(`/alerts/${id}`, { method: "DELETE" }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["alerts"] }),
+  });
+}
+
+export function useEvaluateAlerts() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => post<{ rule_id: string; description: string; value: number }[]>("/alerts/evaluate", {}),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["alerts"] });
+      void qc.invalidateQueries({ queryKey: ["notifications"] });
+    },
+  });
+}
+
+export const useNotifications = () =>
+  useQuery({ queryKey: ["notifications"], queryFn: () => api<NotificationItem[]>("/notifications"), refetchInterval: 60_000 });
+
+export function useMarkAllRead() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api<void>("/notifications/read-all", { method: "POST" }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["notifications"] }),
+  });
+}
+
+export const useSchedules = () => useQuery({ queryKey: ["schedules"], queryFn: () => api<ReportSchedule[]>("/schedules") });
+
+export function useCreateSchedule() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { report_type: string; cron: string; parameters: Record<string, unknown>; recipients: string[]; format: string }) =>
+      post<ReportSchedule>("/schedules", body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["schedules"] }),
+  });
+}

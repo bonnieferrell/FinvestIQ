@@ -191,3 +191,37 @@ export interface OperationSpec {
 }
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
+export interface Watchlist { id: string; name: string; symbols: string[]; created_at: string }
+export interface WatchlistRow {
+  symbol: string;
+  price?: number;
+  change_1d?: number;
+  change_1m?: number;
+  rsi_14?: number;
+  trend?: string;
+  volatility_30d?: number;
+  signals?: string[];
+  error?: string;
+}
+export interface AlertRuleRecord {
+  id: string;
+  symbol: string;
+  metric: string;
+  operator: string;
+  threshold: number;
+  reference_metric: string | null;
+  active: boolean;
+  note: string;
+  last_triggered: string | null;
+}
+export interface NotificationItem {
+  id: string;
+  title: string;
+  message: string;
+  category: string;
+  priority: string;
+  read: boolean;
+  created_at: string;
+}
+export interface ReportSchedule { id: string; report_type: string; cron: string; format: string; active: boolean; next_run?: string | null }
