@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, post, runOperation } from "../api/client";
-import type { AdminDashboard, AuditEvent, HealthCheck, Holding, MarketOverview, Member, Portfolio, PortfolioDashboard, PriceHistory,
+import type { AdminDashboard, AuditEvent, HealthCheck, Holding, MarketOverview, Member, OperationSpec, Portfolio, PortfolioDashboard,
+  PriceHistory,
   StressResult } from "../api/types";
 
 export const keys = {
@@ -80,3 +81,6 @@ export function useChangeRole() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["org", "members"] }),
   });
 }
+
+export const useOperationCatalogue = () =>
+  useQuery({ queryKey: ["operations"], queryFn: () => api<OperationSpec[]>("/operations"), staleTime: 10 * 60_000 });

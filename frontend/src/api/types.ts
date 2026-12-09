@@ -178,3 +178,16 @@ export interface Member {
   is_active: boolean;
   title: string;
 }
+
+export interface OperationSpec {
+  name: string;
+  category: string;
+  permission: string;
+  description: string;
+  required: string[];
+  optional: string[];
+  heavy: boolean;
+  cacheable?: boolean;
+}
+
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
