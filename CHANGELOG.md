@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-09
+
+### Changed
+
+- The engine is now the `finvestiq.engine` package of 26 domain modules instead of one
+  1.4 MB file. Each module imports exactly what it uses from the modules before it, and
+  `finvestiq.core` re-exports everything, so existing imports keep working.
+
+### Added
+
+- Operations explorer: every engine operation is runnable from the dashboard with a
+  generated form, a generic result viewer and the equivalent API call.
+- Personal planning workspace: budgeting from bank exports, income tax with editable
+  brackets, retirement Monte Carlo, insurance needs and net worth.
+- Business finance workspace: break-even, startup runway, priced rounds with exit
+  waterfalls, receivables aging with expected credit loss, inventory policy and solar
+  appraisal.
+- Workspace for watchlists, alerts, notifications and scheduled reports.
+- Settings page for profile, preferences and password changes, with live policy checks.
+- An end-to-end smoke test that runs all 121 operations, plus reference tests for
+  instruments, accounting, DeFi, rates, credit, statistics, macro, banking, actuarial
+  and index modules.
+
+### Fixed
+
+- `quant.scenario` returned a server error for misspelled model inputs; it now returns a
+  validation error naming them.
+- The Hampel filter never flagged outliers inside perfectly flat windows.
+
 ## [1.0.0] - 2026-12-08
 
 First public release.
