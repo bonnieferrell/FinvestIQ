@@ -1,8 +1,8 @@
 # Architecture
 
 FinvestIQ is a three-tier application: a React single-page app, a FastAPI service with Celery
-workers, and PostgreSQL plus Redis for state. Almost all domain logic lives in one engine
-module, `backend/finvestiq/core.py`; the HTTP layer, persistence and workers are thin adapters
+workers, and PostgreSQL plus Redis for state. Almost all domain logic lives in the engine
+package, `backend/finvestiq/engine/`; the HTTP layer, persistence and workers are thin adapters
 around it.
 
 ```
@@ -19,7 +19,7 @@ around it.
                                 |  get_platform().run(op, payload, principal)
                  +--------------v--------------+        +------------------+
                  |  FinvestIQPlatform facade   | <----> |  Celery worker   |
-                 |  (core.py, section 224)     |        |  and beat        |
+                 |  (engine/platform.py)       |        |  and beat        |
                  +--------------+--------------+        +--------+---------+
                                 |                                |
                  +--------------v--------------+        +--------v---------+
@@ -27,24 +27,42 @@ around it.
                  +-----------------------------+        +------------------+
 ```
 
-## The engine (`core.py`)
+## The engine (`finvestiq/engine/`)
 
-The engine is organised into 224 numbered sections. Each section depends only on sections
-before it, so the dependency graph is acyclic and the file reads top to bottom. The module
-docstring lists every section. Broad groups:
+The engine is organised into 224 numbered sections grouped into 26 domain modules. Each
+module depends only on modules listed above it, so the import graph is acyclic, and each
+module imports exactly the names it uses from earlier ones. `finvestiq/engine/__init__.py`
+lists every section. `finvestiq/core.py` is a small facade that re-exports the whole engine,
+so application code imports from one place (`from finvestiq.core import get_platform`).
 
-| Sections | Area |
-| --- | --- |
-| 1-3 | Foundations: exceptions, validation helpers, numeric utilities, time value of money |
-| 4-20 | Financial statements, ratios, DuPont, cash flow, earnings quality, cost of capital, DCF, DDM, comparables, bonds, options |
-| 21-40 | Returns, statistics, hypothesis tests, covariance estimation, volatility, simulation, regression, ARIMA, GARCH, backtesting |
-| 41-55 | Portfolio model, optimisation methods, efficient frontier, Black-Litterman, rebalancing, performance and attribution, VaR, drawdowns, stress tests, liquidity and concentration risk |
-| 56-73 | Market data providers, technical indicators, cross-asset analytics, the NLP assistant, enterprise services (RBAC, audit, notifications, reports, jobs) |
-| 74-184 | Extended analytics: alternative risk models, fixed income and credit, structured products, factor models, ML forecasting, planning, banking and insurance, scenario engines |
-| 185-221 | Planning and corporate finance: budgeting, receivables and ECL, insurance, education, estate, household simulation, subscription cohorts, venture financing, scorecards, journal entry testing, CVP, inventory, CLV, tax schedules, ABC costing, Islamic finance, microfinance, savings groups, reconciliation, loss models, project risk and more |
-| 222 | Extended reference checks |
-| 223 | Operation registry |
-| 224 | Platform facade |
+| Module | Sections | Contents |
+| --- | --- | --- |
+| `foundations` | 1-3 | Exceptions, validation helpers, numeric utilities, day counts and time value of money. |
+| `statements` | 4-9 | Financial statement model, horizontal and vertical analysis, ratios, DuPont, cash flow and earnings quality. |
+| `valuation` | 10-18 | Cost of capital, DCF, dividend discount, comparables, enterprise value, FCF, residual income, bonds and options. |
+| `statistics` | 19-23 | Returns, descriptive statistics, distributions, hypothesis tests, covariance and volatility estimation. |
+| `simulation` | 24-30 | Monte Carlo, stochastic processes, regression, ARIMA, GARCH, smoothing, scenario and sensitivity analysis. |
+| `backtesting` | 31-33 | Event-driven backtester, strategy library and walk-forward optimisation. |
+| `portfolio` | 34-42 | Portfolio model, optimisation, efficient frontier, Black-Litterman, rebalancing, performance and attribution. |
+| `risk` | 43-51 | Value at risk, expected shortfall, VaR backtests, drawdowns, stress, liquidity, market and concentration risk. |
+| `market` | 52-60 | Technical indicators, trend and regime detection, cross-asset analysis and market data providers. |
+| `assistant` | 61-68 | Financial NLP, metric extraction, summarisation, anomalies, comparisons, queries and research reports. |
+| `enterprise` | 69-72 | Access control, audit, notifications, report generation, workflow orchestration and caching. |
+| `credit_rates` | 73-77 | Credit risk, interest rate derivatives, fixed income portfolios, factor research and ML forecasting. |
+| `wealth_alternatives` | 78-89 | Wealth planning, private equity, real estate, banking, ESG, corporate finance, FP&A and data import. |
+| `quant_extensions` | 90-101 | Copulas, volatility surfaces, macro, indices, screening, tax-loss harvesting, scenarios and option strategies. |
+| `research_extensions` | 102-117 | Reference validation, sentiment, hedging, stat-arb, changepoints, forecasting, lineage and data quality. |
+| `specialised` | 118-133 | Exotic options, accounting schedules, DeFi, state-space models, treasury, manager selection and numerics. |
+| `operations` | 134-150 | Ledgers, suitability, fund NAV, microstructure, climate scenarios, advice workflows and custom metrics. |
+| `instruments` | 151-172 | Loss reserving, lending, MBS, convertibles, calendars, ratings, credit term structures and position sizing. |
+| `infrastructure` | 173-184 | Event bus, configuration, correlation regimes, economic calendar, entropy pooling, margin and basis. |
+| `personal_finance` | 185-190 | Budgeting, receivables and ECL, insurance needs, education, estate and household simulation. |
+| `corporate_finance` | 191-198 | Subscription cohorts, venture financing, scorecards, journal testing, CVP, inventory, CLV and refinancing. |
+| `tax_inclusive_finance` | 199-205 | Tax schedules, activity costing, forecast evaluation, Islamic finance, microfinance and savings groups. |
+| `corporate_operations` | 206-217 | Reconciliation, supply chain finance, loss models, fees, payroll, project risk, crop finance and covenants. |
+| `niche_analytics` | 218-222 | Gig income, mobile money float, energy appraisal, subscriber survival and extended reference checks. |
+| `registry` | 223 | Operation registry: every engine capability exposed as a validated, permissioned operation. |
+| `platform` | 224 | FinvestIQPlatform facade: authorisation, rate limiting, caching, lineage, audit and events. |
 
 ### Conventions
 
@@ -58,7 +76,7 @@ docstring lists every section. Broad groups:
 - **Reference checks.** `run_all_reference_checks()` compares 30 results with closed
   forms, statutory tables and textbook examples. `GET /api/v1/health?deep=true` runs them.
 
-### Operation registry (section 223)
+### Operation registry (`engine/registry.py`)
 
 Handlers are registered with the `@operation` decorator:
 
@@ -74,7 +92,7 @@ whether results are cacheable, and whether the job is heavy (heavier rate-limit 
 for background execution). `validate_payload` rejects missing and unknown keys, so a typo in a
 parameter name fails loudly instead of silently using a default.
 
-### Platform facade (section 224)
+### Platform facade (`engine/platform.py`)
 
 `FinvestIQPlatform.run(name, payload, principal)` is the single entry point used by the API,
 the Celery tasks and the tests. For every call it:

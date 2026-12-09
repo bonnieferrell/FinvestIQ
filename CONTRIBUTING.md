@@ -27,12 +27,13 @@ cd frontend && npm run lint && npm test && npm run build
   `feat(risk): ...`.
 - Keep commits focused; explain *why* in the body when the change is not obvious.
 
-## Working in the engine (`backend/finvestiq/core.py`)
+## Working in the engine (`backend/finvestiq/engine/`)
 
-The engine is one module organised into numbered sections. To add functionality:
+The engine is a package of domain modules made of numbered sections. To add functionality:
 
-1. Put new code in the section it belongs to, or add a new section **before** the operation
-   registry. A section may only depend on sections above it.
+1. Put new code in the module and section it belongs to, or add a new section to the last
+   domain module before `registry.py`. A module may only import from modules listed before it
+   in `engine.MODULES`; import the names you need explicitly.
 2. Validate inputs with the helpers from section 1 (`require`, `as_array`, `ensure_positive`,
    `ensure_probability`, `ensure_same_length`) and raise `ValidationError` for bad input.
 3. Return a `ResultBase` dataclass or plain JSON-friendly types; never leak NumPy scalars in
@@ -41,7 +42,7 @@ The engine is one module organised into numbered sections. To add functionality:
 5. Expose it with an `@operation` in the registry: pick a category from
    `OPERATION_CATEGORIES`, the narrowest permission that fits, and list required and optional
    payload keys. Mark long-running work `heavy=True`.
-6. Regenerate the section list in the module docstring if you add a section.
+6. Add any new section to the list in `engine/__init__.py`.
 
 ## Tests
 

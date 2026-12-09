@@ -1,0 +1,992 @@
+"""Exceptions, validation helpers, numeric utilities, day counts and time value of money.
+
+Part of the FinvestIQ engine; see ``finvestiq.engine`` for the module map.
+"""
+
+from __future__ import annotations
+
+import bisect
+import calendar
+import dataclasses
+import datetime as _dt
+import enum
+import logging
+import math
+from collections import deque
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping, Optional, Sequence, Union
+
+import numpy as np
+import pandas as pd
+from scipy import optimize as sopt
+from scipy import stats as sstats
+
+logger = logging.getLogger("finvestiq.engine")
+ArrayLike = Union[Sequence[float], np.ndarray, pd.Series]
+Number = Union[int, float]
+
+
+# =============================================================================
+# SECTION 1. FOUNDATIONS: EXCEPTIONS, CONSTANTS AND VALIDATION
+# =============================================================================
+
+
+class FinvestIQError(Exception):
+    """Base class for every error raised by the FinvestIQ engine."""
+
+    code: str = "finvestiq_error"
+
+    def __init__(self, message: str, *, details: Optional[dict] = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.details = details or {}
+
+    def to_dict(self) -> dict:
+        """Serialise the error for API responses."""
+        return {
+            "code": self.code,
+            "message": self.message,
+            "details": self.details,
+        }
+
+
+class ValidationError(FinvestIQError):
+    """Raised when an input fails validation."""
+
+    code = "validation_error"
+
+
+class InsufficientDataError(FinvestIQError):
+    """Raised when there is not enough data to compute a result."""
+
+    code = "insufficient_data"
+
+
+class ConvergenceError(FinvestIQError):
+    """Raised when an iterative solver fails to converge."""
+
+    code = "convergence_error"
+
+
+class OptimizationError(FinvestIQError):
+    """Raised when a portfolio optimisation problem cannot be solved."""
+
+    code = "optimization_error"
+
+
+class PermissionDenied(FinvestIQError):
+    """Raised when an actor lacks the permission for an action."""
+
+    code = "permission_denied"
+
+
+class NotFoundError(FinvestIQError):
+    """Raised when a requested entity does not exist."""
+
+    code = "not_found"
+
+
+class QueryParseError(FinvestIQError):
+    """Raised when a natural language query cannot be understood."""
+
+    code = "query_parse_error"
+
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+TRADING_DAYS_PER_YEAR = 252
+CALENDAR_DAYS_PER_YEAR = 365
+WEEKS_PER_YEAR = 52
+MONTHS_PER_YEAR = 12
+QUARTERS_PER_YEAR = 4
+CRYPTO_DAYS_PER_YEAR = 365
+EPSILON = 1e-12
+DEFAULT_RISK_FREE_RATE = 0.04
+DEFAULT_CONFIDENCE = 0.95
+MAX_ITERATIONS = 10_000
+
+PERIODS_PER_YEAR: dict[str, int] = {
+    "daily": TRADING_DAYS_PER_YEAR,
+    "weekly": WEEKS_PER_YEAR,
+    "monthly": MONTHS_PER_YEAR,
+    "quarterly": QUARTERS_PER_YEAR,
+    "annual": 1,
+    "crypto_daily": CRYPTO_DAYS_PER_YEAR,
+}
+
+
+def periods_per_year(frequency: Union[str, int]) -> int:
+    """Translate a frequency label (or integer) into periods per year.
+
+    >>> periods_per_year("monthly")
+    12
+    """
+    if isinstance(frequency, (int, np.integer)):
+        if frequency <= 0:
+            raise ValidationError("frequency must be positive")
+        return int(frequency)
+    key = str(frequency).strip().lower()
+    if key not in PERIODS_PER_YEAR:
+        raise ValidationError(
+            f"unknown frequency '{frequency}'",
+            details={"allowed": sorted(PERIODS_PER_YEAR)},
+        )
+    return PERIODS_PER_YEAR[key]
+
+
+# ---------------------------------------------------------------------------
+# Validation helpers
+# ---------------------------------------------------------------------------
+
+
+def require(condition: bool, message: str, **details: Any) -> None:
+    """Raise :class:`ValidationError` when ``condition`` is false."""
+    if not condition:
+        raise ValidationError(message, details=details or None)
+
+
+def ensure_finite(value: float, name: str = "value") -> float:
+    """Return ``value`` as float, rejecting NaN and infinities."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{name} must be numeric") from exc
+    if not math.isfinite(out):
+        raise ValidationError(f"{name} must be finite", details={"value": str(value)})
+    return out
+
+
+def ensure_positive(value: float, name: str = "value", *, allow_zero: bool = False) -> float:
+    """Validate that ``value`` is positive (or non-negative)."""
+    out = ensure_finite(value, name)
+    if allow_zero:
+        require(out >= 0, f"{name} must be non-negative", value=out)
+    else:
+        require(out > 0, f"{name} must be positive", value=out)
+    return out
+
+
+def ensure_probability(value: float, name: str = "probability") -> float:
+    """Validate that ``value`` lies strictly between 0 and 1."""
+    out = ensure_finite(value, name)
+    require(0.0 < out < 1.0, f"{name} must lie strictly between 0 and 1", value=out)
+    return out
+
+
+def ensure_in_range(
+    value: float,
+    low: float,
+    high: float,
+    name: str = "value",
+) -> float:
+    """Validate that ``low <= value <= high``."""
+    out = ensure_finite(value, name)
+    require(low <= out <= high, f"{name} must lie in [{low}, {high}]", value=out)
+    return out
+
+
+def ensure_int(value: Any, name: str = "value", *, minimum: Optional[int] = None) -> int:
+    """Coerce ``value`` to int and enforce an optional minimum."""
+    try:
+        out = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{name} must be an integer") from exc
+    if out != value and not isinstance(value, (str, np.integer)):
+        if isinstance(value, float) and not value.is_integer():
+            raise ValidationError(f"{name} must be a whole number")
+    if minimum is not None:
+        require(out >= minimum, f"{name} must be at least {minimum}", value=out)
+    return out
+
+
+def as_array(
+    values: ArrayLike,
+    name: str = "values",
+    *,
+    min_length: int = 1,
+    allow_nan: bool = False,
+) -> np.ndarray:
+    """Convert a sequence into a 1-D float array with validation."""
+    if isinstance(values, pd.Series):
+        arr = values.to_numpy(dtype=float)
+    else:
+        try:
+            arr = np.asarray(values, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"{name} must contain only numbers") from exc
+    if arr.ndim == 0:
+        arr = arr.reshape(1)
+    require(arr.ndim == 1, f"{name} must be one-dimensional", ndim=int(arr.ndim))
+    if not allow_nan:
+        require(bool(np.all(np.isfinite(arr))), f"{name} contains NaN or infinite values")
+    if arr.size < min_length:
+        raise InsufficientDataError(
+            f"{name} needs at least {min_length} observations",
+            details={"received": int(arr.size)},
+        )
+    return arr
+
+
+def as_matrix(
+    values: Any,
+    name: str = "matrix",
+    *,
+    square: bool = False,
+    min_rows: int = 1,
+) -> np.ndarray:
+    """Convert input into a 2-D float array with validation."""
+    if isinstance(values, pd.DataFrame):
+        mat = values.to_numpy(dtype=float)
+    else:
+        try:
+            mat = np.asarray(values, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError(f"{name} must contain only numbers") from exc
+    if mat.ndim == 1:
+        mat = mat.reshape(-1, 1)
+    require(mat.ndim == 2, f"{name} must be two-dimensional")
+    require(bool(np.all(np.isfinite(mat))), f"{name} contains NaN or infinite values")
+    if mat.shape[0] < min_rows:
+        raise InsufficientDataError(
+            f"{name} needs at least {min_rows} rows",
+            details={"received": int(mat.shape[0])},
+        )
+    if square:
+        require(mat.shape[0] == mat.shape[1], f"{name} must be square", shape=list(mat.shape))
+    return mat
+
+
+def ensure_same_length(*arrays: np.ndarray, names: Optional[Sequence[str]] = None) -> int:
+    """Validate that all arrays share the same length and return it."""
+    lengths = [len(a) for a in arrays]
+    if len(set(lengths)) > 1:
+        raise ValidationError(
+            "inputs must have the same length",
+            details={"lengths": dict(zip(names or range(len(lengths)), lengths))},
+        )
+    return lengths[0] if lengths else 0
+
+
+def ensure_symmetric_psd(matrix: np.ndarray, name: str = "covariance", tol: float = 1e-8) -> np.ndarray:
+    """Validate that a matrix is symmetric positive semi-definite."""
+    mat = as_matrix(matrix, name, square=True)
+    require(np.allclose(mat, mat.T, atol=1e-8), f"{name} must be symmetric")
+    eigvals = np.linalg.eigvalsh((mat + mat.T) / 2.0)
+    require(
+        float(eigvals.min()) >= -tol * max(1.0, float(abs(eigvals).max())),
+        f"{name} must be positive semi-definite",
+        min_eigenvalue=float(eigvals.min()),
+    )
+    return mat
+
+
+def ensure_weights(
+    weights: ArrayLike,
+    *,
+    n_assets: Optional[int] = None,
+    sum_to_one: bool = True,
+    long_only: bool = False,
+    tol: float = 1e-6,
+) -> np.ndarray:
+    """Validate a portfolio weight vector."""
+    w = as_array(weights, "weights")
+    if n_assets is not None:
+        require(len(w) == n_assets, "weights length must match number of assets",
+                expected=n_assets, received=len(w))
+    if sum_to_one:
+        require(abs(w.sum() - 1.0) <= tol, "weights must sum to 1", total=float(w.sum()))
+    if long_only:
+        require(bool(np.all(w >= -tol)), "weights must be non-negative for long-only portfolios")
+    return w
+
+
+def clean_series(values: ArrayLike, *, method: str = "drop") -> np.ndarray:
+    """Remove or fill missing values in a numeric series.
+
+    ``method`` may be ``drop`` (remove NaNs), ``ffill`` (carry forward),
+    ``zero`` (replace with 0) or ``mean`` (replace with the mean).
+    """
+    arr = np.asarray(values, dtype=float)
+    mask = np.isfinite(arr)
+    if method == "drop":
+        return arr[mask]
+    if method == "zero":
+        out = arr.copy()
+        out[~mask] = 0.0
+        return out
+    if method == "mean":
+        out = arr.copy()
+        out[~mask] = float(arr[mask].mean()) if mask.any() else 0.0
+        return out
+    if method == "ffill":
+        out = arr.copy()
+        last = np.nan
+        for i, v in enumerate(out):
+            if math.isfinite(v):
+                last = v
+            else:
+                out[i] = last
+        return out[np.isfinite(out)] if not math.isfinite(out[0]) else out
+    raise ValidationError(f"unknown cleaning method '{method}'")
+
+
+def to_jsonable(obj: Any) -> Any:
+    """Recursively convert numpy / pandas / dataclass objects to JSON types."""
+    if obj is None or isinstance(obj, (bool, str)):
+        return obj
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        val = float(obj)
+        return val if math.isfinite(val) else None
+    if isinstance(obj, enum.Enum):
+        return obj.value
+    if isinstance(obj, (_dt.date, _dt.datetime)):
+        return obj.isoformat()
+    if isinstance(obj, np.ndarray):
+        return [to_jsonable(x) for x in obj.tolist()]
+    if isinstance(obj, pd.Series):
+        return {str(k): to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, pd.DataFrame):
+        return [
+            {str(k): to_jsonable(v) for k, v in row.items()}
+            for row in obj.reset_index().to_dict(orient="records")
+        ]
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return {f.name: to_jsonable(getattr(obj, f.name)) for f in dataclasses.fields(obj)}
+    if isinstance(obj, Mapping):
+        return {str(k): to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set, frozenset, deque)):
+        return [to_jsonable(x) for x in obj]
+    if hasattr(obj, "to_dict"):
+        return to_jsonable(obj.to_dict())
+    return str(obj)
+
+
+@dataclass
+class ResultBase:
+    """Mixin giving result dataclasses a uniform ``to_dict``."""
+
+    def to_dict(self) -> dict:
+        return {f.name: to_jsonable(getattr(self, f.name)) for f in dataclasses.fields(self)}
+
+
+# =============================================================================
+# SECTION 2. NUMERIC UTILITIES AND DAY-COUNT CONVENTIONS
+# =============================================================================
+
+
+def safe_divide(numerator: float, denominator: float, default: float = float("nan")) -> float:
+    """Divide two numbers, returning ``default`` when the denominator is ~0."""
+    try:
+        num = float(numerator)
+        den = float(denominator)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num) or not math.isfinite(den) or abs(den) < EPSILON:
+        return default
+    return num / den
+
+
+def pct_change(current: float, previous: float) -> float:
+    """Percentage change from ``previous`` to ``current``.
+
+    Uses the absolute value of the base so that a move from -100 to -50
+    is reported as an improvement (+50%).
+    """
+    if previous is None or current is None:
+        return float("nan")
+    return safe_divide(float(current) - float(previous), abs(float(previous)))
+
+
+def cagr(begin_value: float, end_value: float, years: float) -> float:
+    """Compound annual growth rate between two values."""
+    ensure_positive(years, "years")
+    if begin_value <= 0 or end_value <= 0:
+        raise ValidationError("CAGR requires positive begin and end values")
+    return (end_value / begin_value) ** (1.0 / years) - 1.0
+
+
+def round_to(value: float, digits: int = 4) -> float:
+    """Round a value while passing NaN through untouched."""
+    if value is None or not math.isfinite(value):
+        return value
+    return round(float(value), digits)
+
+
+def clamp(value: float, low: float, high: float) -> float:
+    """Clamp ``value`` into ``[low, high]``."""
+    return max(low, min(high, value))
+
+
+def is_close(a: float, b: float, rel: float = 1e-9, abs_tol: float = 1e-12) -> bool:
+    """Float comparison helper used by the test suite and validators."""
+    return math.isclose(a, b, rel_tol=rel, abs_tol=abs_tol)
+
+
+def annualize_return(periodic_return: float, periods: int) -> float:
+    """Geometrically annualise a periodic return."""
+    return (1.0 + periodic_return) ** periods - 1.0
+
+
+def deannualize_return(annual_return: float, periods: int) -> float:
+    """Convert an annual return into an equivalent periodic return."""
+    return (1.0 + annual_return) ** (1.0 / periods) - 1.0
+
+
+def annualize_volatility(periodic_vol: float, periods: int) -> float:
+    """Scale periodic volatility to annual using the square-root-of-time rule."""
+    return periodic_vol * math.sqrt(periods)
+
+
+def effective_annual_rate(nominal_rate: float, compounding: int) -> float:
+    """Effective annual rate from a nominal rate compounded ``m`` times."""
+    ensure_int(compounding, "compounding", minimum=1)
+    return (1.0 + nominal_rate / compounding) ** compounding - 1.0
+
+
+def nominal_rate_from_effective(effective_rate: float, compounding: int) -> float:
+    """Nominal annual rate that produces ``effective_rate``."""
+    ensure_int(compounding, "compounding", minimum=1)
+    return compounding * ((1.0 + effective_rate) ** (1.0 / compounding) - 1.0)
+
+
+def continuous_to_discrete(rate: float) -> float:
+    """Convert a continuously compounded rate into an annual effective rate."""
+    return math.exp(rate) - 1.0
+
+
+def discrete_to_continuous(rate: float) -> float:
+    """Convert an annual effective rate into a continuously compounded rate."""
+    require(rate > -1.0, "rate must be greater than -100%")
+    return math.log1p(rate)
+
+
+def real_rate(nominal: float, inflation: float) -> float:
+    """Fisher equation: exact real rate from nominal rate and inflation."""
+    return (1.0 + nominal) / (1.0 + inflation) - 1.0
+
+
+def weighted_average(values: ArrayLike, weights: ArrayLike) -> float:
+    """Weighted arithmetic mean."""
+    v = as_array(values, "values")
+    w = as_array(weights, "weights")
+    ensure_same_length(v, w, names=["values", "weights"])
+    total = w.sum()
+    require(abs(total) > EPSILON, "weights must not sum to zero")
+    return float(np.dot(v, w) / total)
+
+
+def geometric_mean(values: ArrayLike) -> float:
+    """Geometric mean of strictly positive values."""
+    arr = as_array(values)
+    require(bool(np.all(arr > 0)), "geometric mean requires positive values")
+    return float(np.exp(np.mean(np.log(arr))))
+
+
+def harmonic_mean(values: ArrayLike) -> float:
+    """Harmonic mean of strictly positive values (used for P/E averages)."""
+    arr = as_array(values)
+    require(bool(np.all(arr > 0)), "harmonic mean requires positive values")
+    return float(len(arr) / np.sum(1.0 / arr))
+
+
+def winsorize(values: ArrayLike, lower: float = 0.01, upper: float = 0.99) -> np.ndarray:
+    """Clip a series at its lower / upper quantiles."""
+    arr = as_array(values)
+    require(0 <= lower < upper <= 1, "quantiles must satisfy 0 <= lower < upper <= 1")
+    lo, hi = np.quantile(arr, [lower, upper])
+    return np.clip(arr, lo, hi)
+
+
+def zscore(values: ArrayLike, ddof: int = 1) -> np.ndarray:
+    """Standardise a series to zero mean and unit variance."""
+    arr = as_array(values, min_length=2)
+    sd = arr.std(ddof=ddof)
+    if sd < EPSILON:
+        return np.zeros_like(arr)
+    return (arr - arr.mean()) / sd
+
+
+def rank_percentile(values: ArrayLike) -> np.ndarray:
+    """Percentile rank (0-1) of each element using average ranks."""
+    arr = as_array(values)
+    if arr.size == 1:
+        return np.array([0.5])
+    ranks = sstats.rankdata(arr, method="average")
+    return (ranks - 1) / (arr.size - 1)
+
+
+def rolling_apply(values: ArrayLike, window: int, func: Callable[[np.ndarray], float]) -> np.ndarray:
+    """Apply ``func`` over a trailing window; leading values are NaN."""
+    arr = np.asarray(values, dtype=float)
+    ensure_int(window, "window", minimum=1)
+    out = np.full(arr.shape, np.nan)
+    for i in range(window - 1, len(arr)):
+        out[i] = func(arr[i - window + 1 : i + 1])
+    return out
+
+
+def linear_interpolate(x: float, xs: Sequence[float], ys: Sequence[float]) -> float:
+    """Piecewise linear interpolation with flat extrapolation."""
+    require(len(xs) == len(ys) and len(xs) > 0, "xs and ys must be non-empty and equal length")
+    if x <= xs[0]:
+        return float(ys[0])
+    if x >= xs[-1]:
+        return float(ys[-1])
+    idx = bisect.bisect_right(xs, x)
+    x0, x1 = xs[idx - 1], xs[idx]
+    y0, y1 = ys[idx - 1], ys[idx]
+    return float(y0 + (y1 - y0) * (x - x0) / (x1 - x0))
+
+
+def nearest_psd(matrix: np.ndarray, epsilon: float = 1e-10) -> np.ndarray:
+    """Project a symmetric matrix onto the PSD cone by clipping eigenvalues."""
+    mat = as_matrix(matrix, square=True)
+    sym = (mat + mat.T) / 2.0
+    vals, vecs = np.linalg.eigh(sym)
+    vals = np.clip(vals, epsilon, None)
+    out = vecs @ np.diag(vals) @ vecs.T
+    return (out + out.T) / 2.0
+
+
+def bisection(
+    func: Callable[[float], float],
+    low: float,
+    high: float,
+    *,
+    tol: float = 1e-10,
+    max_iter: int = 500,
+) -> float:
+    """Robust root finder used when Newton-type methods may fail."""
+    f_low = func(low)
+    f_high = func(high)
+    if f_low == 0:
+        return low
+    if f_high == 0:
+        return high
+    if f_low * f_high > 0:
+        raise ConvergenceError("root is not bracketed", details={"low": low, "high": high})
+    for _ in range(max_iter):
+        mid = 0.5 * (low + high)
+        f_mid = func(mid)
+        if abs(f_mid) < tol or (high - low) / 2 < tol:
+            return mid
+        if f_low * f_mid < 0:
+            high, f_high = mid, f_mid
+        else:
+            low, f_low = mid, f_mid
+    raise ConvergenceError("bisection did not converge")
+
+
+def newton_raphson(
+    func: Callable[[float], float],
+    derivative: Callable[[float], float],
+    x0: float,
+    *,
+    tol: float = 1e-10,
+    max_iter: int = 100,
+) -> float:
+    """Newton-Raphson iteration raising :class:`ConvergenceError` on failure."""
+    x = x0
+    for _ in range(max_iter):
+        fx = func(x)
+        dfx = derivative(x)
+        if abs(dfx) < EPSILON:
+            raise ConvergenceError("zero derivative encountered", details={"x": x})
+        step = fx / dfx
+        x -= step
+        if abs(step) < tol:
+            return x
+    raise ConvergenceError("Newton-Raphson did not converge", details={"last": x})
+
+
+# ---------------------------------------------------------------------------
+# Dates and day counts
+# ---------------------------------------------------------------------------
+
+
+class DayCount(str, enum.Enum):
+    """Supported day-count conventions."""
+
+    ACT_360 = "ACT/360"
+    ACT_365 = "ACT/365F"
+    ACT_ACT = "ACT/ACT"
+    THIRTY_360 = "30/360"
+
+
+def parse_date(value: Union[str, _dt.date, _dt.datetime]) -> _dt.date:
+    """Parse ISO formatted strings into :class:`datetime.date`."""
+    if isinstance(value, _dt.datetime):
+        return value.date()
+    if isinstance(value, _dt.date):
+        return value
+    try:
+        return _dt.date.fromisoformat(str(value)[:10])
+    except ValueError as exc:
+        raise ValidationError(f"invalid date '{value}'") from exc
+
+
+def year_fraction(
+    start: Union[str, _dt.date],
+    end: Union[str, _dt.date],
+    convention: Union[DayCount, str] = DayCount.ACT_365,
+) -> float:
+    """Year fraction between two dates under a day-count convention."""
+    d1, d2 = parse_date(start), parse_date(end)
+    conv = DayCount(convention)
+    if conv is DayCount.ACT_360:
+        return (d2 - d1).days / 360.0
+    if conv is DayCount.ACT_365:
+        return (d2 - d1).days / 365.0
+    if conv is DayCount.THIRTY_360:
+        day1 = min(d1.day, 30)
+        day2 = d2.day
+        if day1 == 30 and day2 == 31:
+            day2 = 30
+        return (360 * (d2.year - d1.year) + 30 * (d2.month - d1.month) + (day2 - day1)) / 360.0
+    # ACT/ACT ISDA: split by calendar year
+    if d1 == d2:
+        return 0.0
+    sign = 1.0
+    if d2 < d1:
+        d1, d2, sign = d2, d1, -1.0
+    total = 0.0
+    current = d1
+    while current.year < d2.year:
+        year_end = _dt.date(current.year + 1, 1, 1)
+        days_in_year = 366 if calendar.isleap(current.year) else 365
+        total += (year_end - current).days / days_in_year
+        current = year_end
+    days_in_year = 366 if calendar.isleap(d2.year) else 365
+    total += (d2 - current).days / days_in_year
+    return sign * total
+
+
+def add_months(date: _dt.date, months: int) -> _dt.date:
+    """Add calendar months, clamping the day to the month length."""
+    month_index = date.month - 1 + months
+    year = date.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(date.day, calendar.monthrange(year, month)[1])
+    return _dt.date(year, month, day)
+
+
+def is_business_day(date: _dt.date, holidays: Optional[set] = None) -> bool:
+    """True for weekdays that are not in ``holidays``."""
+    return date.weekday() < 5 and (not holidays or date not in holidays)
+
+
+def business_days_between(start: _dt.date, end: _dt.date, holidays: Optional[set] = None) -> int:
+    """Count business days in ``[start, end)``."""
+    count = 0
+    current = start
+    step = _dt.timedelta(days=1)
+    while current < end:
+        if is_business_day(current, holidays):
+            count += 1
+        current += step
+    return count
+
+
+def business_day_range(start: _dt.date, periods: int, holidays: Optional[set] = None) -> list[_dt.date]:
+    """Generate ``periods`` consecutive business days starting at ``start``."""
+    out: list[_dt.date] = []
+    current = start
+    while len(out) < periods:
+        if is_business_day(current, holidays):
+            out.append(current)
+        current += _dt.timedelta(days=1)
+    return out
+
+
+def coupon_schedule(
+    issue: _dt.date,
+    maturity: _dt.date,
+    frequency: int = 2,
+) -> list[_dt.date]:
+    """Generate coupon dates backwards from maturity."""
+    ensure_int(frequency, "frequency", minimum=1)
+    require(maturity > issue, "maturity must be after issue")
+    months = 12 // frequency
+    dates = []
+    current = maturity
+    while current > issue:
+        dates.append(current)
+        current = add_months(current, -months)
+    return sorted(dates)
+
+
+# =============================================================================
+# SECTION 3. TIME VALUE OF MONEY
+# =============================================================================
+
+
+def future_value(present_value: float, rate: float, periods: float) -> float:
+    """Future value of a lump sum."""
+    return present_value * (1.0 + rate) ** periods
+
+
+def present_value(future_value_: float, rate: float, periods: float) -> float:
+    """Present value of a lump sum."""
+    require(rate > -1.0, "rate must be greater than -100%")
+    return future_value_ / (1.0 + rate) ** periods
+
+
+def discount_factor(rate: float, periods: float, *, continuous: bool = False) -> float:
+    """Discount factor for a given rate and horizon."""
+    if continuous:
+        return math.exp(-rate * periods)
+    return 1.0 / (1.0 + rate) ** periods
+
+
+def pv_annuity(payment: float, rate: float, periods: int, *, due: bool = False) -> float:
+    """Present value of an ordinary annuity (or annuity due)."""
+    ensure_int(periods, "periods", minimum=0)
+    if abs(rate) < EPSILON:
+        value = payment * periods
+    else:
+        value = payment * (1.0 - (1.0 + rate) ** (-periods)) / rate
+    return value * (1.0 + rate) if due else value
+
+
+def fv_annuity(payment: float, rate: float, periods: int, *, due: bool = False) -> float:
+    """Future value of an ordinary annuity (or annuity due)."""
+    ensure_int(periods, "periods", minimum=0)
+    if abs(rate) < EPSILON:
+        value = payment * periods
+    else:
+        value = payment * ((1.0 + rate) ** periods - 1.0) / rate
+    return value * (1.0 + rate) if due else value
+
+
+def pv_growing_annuity(payment: float, rate: float, growth: float, periods: int) -> float:
+    """Present value of an annuity growing at ``growth`` per period."""
+    ensure_int(periods, "periods", minimum=0)
+    if abs(rate - growth) < EPSILON:
+        return payment * periods / (1.0 + rate)
+    return payment / (rate - growth) * (1.0 - ((1.0 + growth) / (1.0 + rate)) ** periods)
+
+
+def pv_perpetuity(payment: float, rate: float, growth: float = 0.0) -> float:
+    """Present value of a (growing) perpetuity paid at the end of period one."""
+    require(rate > growth, "rate must exceed growth for a perpetuity", rate=rate, growth=growth)
+    return payment / (rate - growth)
+
+
+def annuity_payment(principal: float, rate: float, periods: int) -> float:
+    """Level payment that amortises ``principal`` over ``periods``."""
+    ensure_int(periods, "periods", minimum=1)
+    if abs(rate) < EPSILON:
+        return principal / periods
+    return principal * rate / (1.0 - (1.0 + rate) ** (-periods))
+
+
+def npv(rate: float, cash_flows: ArrayLike, *, t0: bool = True) -> float:
+    """Net present value.
+
+    When ``t0`` is true (the default) the first cash flow occurs today and is
+    not discounted, matching the convention used in corporate finance
+    textbooks (and differing from spreadsheet NPV which discounts it).
+    """
+    cfs = as_array(cash_flows, "cash_flows")
+    require(rate > -1.0, "rate must be greater than -100%")
+    start = 0 if t0 else 1
+    periods = np.arange(start, start + len(cfs))
+    return float(np.sum(cfs / (1.0 + rate) ** periods))
+
+
+def _npv_derivative(rate: float, cfs: np.ndarray) -> float:
+    periods = np.arange(len(cfs))
+    return float(np.sum(-periods * cfs / (1.0 + rate) ** (periods + 1)))
+
+
+def irr(cash_flows: ArrayLike, guess: float = 0.1) -> float:
+    """Internal rate of return.
+
+    Tries Newton-Raphson from ``guess`` first and falls back to a bracketing
+    search over a wide interval.  Requires at least one sign change.
+    """
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    signs = np.sign(cfs[cfs != 0])
+    require(bool(np.any(signs > 0)) and bool(np.any(signs < 0)),
+            "IRR requires at least one positive and one negative cash flow")
+    try:
+        result = newton_raphson(lambda r: npv(r, cfs), lambda r: _npv_derivative(r, cfs), guess)
+        if result > -1.0 and math.isfinite(result):
+            return result
+    except ConvergenceError:
+        pass
+    grid = np.concatenate([np.linspace(-0.99, 1.0, 400), np.linspace(1.0, 100.0, 400)])
+    values = [npv(r, cfs) for r in grid]
+    for i in range(len(grid) - 1):
+        if values[i] == 0:
+            return float(grid[i])
+        if values[i] * values[i + 1] < 0:
+            return bisection(lambda r: npv(r, cfs), float(grid[i]), float(grid[i + 1]))
+    raise ConvergenceError("IRR could not be determined")
+
+
+def multiple_irrs(cash_flows: ArrayLike) -> list[float]:
+    """Return every IRR found on a dense grid (non-conventional cash flows)."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    grid = np.linspace(-0.99, 5.0, 3000)
+    values = np.array([npv(r, cfs) for r in grid])
+    roots: list[float] = []
+    for i in range(len(grid) - 1):
+        if values[i] * values[i + 1] < 0:
+            roots.append(round(bisection(lambda r: npv(r, cfs), float(grid[i]), float(grid[i + 1])), 10))
+    return roots
+
+
+def mirr(cash_flows: ArrayLike, finance_rate: float, reinvest_rate: float) -> float:
+    """Modified internal rate of return."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    n = len(cfs) - 1
+    negatives = np.where(cfs < 0, cfs, 0.0)
+    positives = np.where(cfs > 0, cfs, 0.0)
+    pv_neg = abs(sum(negatives[t] / (1.0 + finance_rate) ** t for t in range(n + 1)))
+    fv_pos = sum(positives[t] * (1.0 + reinvest_rate) ** (n - t) for t in range(n + 1))
+    require(pv_neg > 0 and fv_pos > 0, "MIRR requires both inflows and outflows")
+    return (fv_pos / pv_neg) ** (1.0 / n) - 1.0
+
+
+def xnpv(rate: float, cash_flows: ArrayLike, dates: Sequence[Union[str, _dt.date]]) -> float:
+    """NPV for irregularly spaced cash flows (ACT/365)."""
+    cfs = as_array(cash_flows, "cash_flows")
+    require(len(dates) == len(cfs), "dates and cash_flows must have equal length")
+    parsed = [parse_date(d) for d in dates]
+    t0 = parsed[0]
+    return float(sum(cf / (1.0 + rate) ** ((d - t0).days / 365.0) for cf, d in zip(cfs, parsed)))
+
+
+def xirr(cash_flows: ArrayLike, dates: Sequence[Union[str, _dt.date]], guess: float = 0.1) -> float:
+    """IRR for irregularly spaced cash flows."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    require(bool(np.any(cfs > 0)) and bool(np.any(cfs < 0)), "XIRR needs inflows and outflows")
+    func = lambda r: xnpv(r, cfs, dates)  # noqa: E731
+    try:
+        root = sopt.newton(func, guess, maxiter=200)
+        if root > -1.0 and math.isfinite(root):
+            return float(root)
+    except (RuntimeError, OverflowError):
+        pass
+    return float(sopt.brentq(func, -0.9999, 100.0))
+
+
+def payback_period(cash_flows: ArrayLike) -> float:
+    """Simple payback period with linear interpolation within the year."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    cumulative = np.cumsum(cfs)
+    if cumulative[-1] < 0:
+        return float("inf")
+    for t in range(1, len(cfs)):
+        if cumulative[t] >= 0 > cumulative[t - 1]:
+            return (t - 1) + (-cumulative[t - 1]) / cfs[t]
+    return 0.0
+
+
+def discounted_payback_period(cash_flows: ArrayLike, rate: float) -> float:
+    """Payback period computed on discounted cash flows."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    discounted = cfs / (1.0 + rate) ** np.arange(len(cfs))
+    return payback_period(discounted)
+
+
+def profitability_index(rate: float, cash_flows: ArrayLike) -> float:
+    """PV of future cash flows divided by the initial investment."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    require(cfs[0] < 0, "first cash flow must be the (negative) investment")
+    return npv(rate, np.concatenate([[0.0], cfs[1:]])) / abs(cfs[0])
+
+
+def equivalent_annual_annuity(rate: float, cash_flows: ArrayLike) -> float:
+    """Convert a project NPV into a level annual amount (EAA)."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    n = len(cfs) - 1
+    return npv(rate, cfs) * rate / (1.0 - (1.0 + rate) ** (-n)) if rate else npv(rate, cfs) / n
+
+
+@dataclass
+class AmortizationRow(ResultBase):
+    period: int
+    payment: float
+    interest: float
+    principal: float
+    balance: float
+
+
+def amortization_schedule(
+    principal: float,
+    annual_rate: float,
+    years: float,
+    payments_per_year: int = 12,
+    extra_payment: float = 0.0,
+) -> list[AmortizationRow]:
+    """Loan amortisation schedule with optional extra principal payments."""
+    ensure_positive(principal, "principal")
+    ensure_positive(years, "years")
+    ensure_int(payments_per_year, "payments_per_year", minimum=1)
+    n = int(round(years * payments_per_year))
+    r = annual_rate / payments_per_year
+    payment = annuity_payment(principal, r, n)
+    balance = principal
+    rows: list[AmortizationRow] = []
+    period = 0
+    while balance > 1e-8 and period < n:
+        period += 1
+        interest = balance * r
+        principal_paid = min(payment - interest + extra_payment, balance)
+        balance -= principal_paid
+        rows.append(
+            AmortizationRow(
+                period=period,
+                payment=interest + principal_paid,
+                interest=interest,
+                principal=principal_paid,
+                balance=max(balance, 0.0),
+            )
+        )
+    return rows
+
+
+@dataclass
+class CapitalBudgetingResult(ResultBase):
+    npv: float
+    irr: Optional[float]
+    mirr: Optional[float]
+    payback: float
+    discounted_payback: float
+    profitability_index: float
+    eaa: float
+    decision: str
+
+
+def evaluate_project(
+    cash_flows: ArrayLike,
+    discount_rate: float,
+    reinvest_rate: Optional[float] = None,
+) -> CapitalBudgetingResult:
+    """Run the full capital budgeting toolkit on a project."""
+    cfs = as_array(cash_flows, "cash_flows", min_length=2)
+    value = npv(discount_rate, cfs)
+    try:
+        project_irr: Optional[float] = irr(cfs)
+    except (ConvergenceError, ValidationError):
+        project_irr = None
+    try:
+        project_mirr: Optional[float] = mirr(cfs, discount_rate, reinvest_rate or discount_rate)
+    except ValidationError:
+        project_mirr = None
+    return CapitalBudgetingResult(
+        npv=value,
+        irr=project_irr,
+        mirr=project_mirr,
+        payback=payback_period(cfs),
+        discounted_payback=discounted_payback_period(cfs, discount_rate),
+        profitability_index=profitability_index(discount_rate, cfs) if cfs[0] < 0 else float("nan"),
+        eaa=equivalent_annual_annuity(discount_rate, cfs),
+        decision="accept" if value > 0 else "reject",
+    )

@@ -37,7 +37,7 @@ frontend/ (React, TypeScript, Vite, Tailwind, Recharts, TanStack Query)
 backend/finvestiq/main.py  FastAPI app: routers, security headers, error mapping
         |                  api/ auth, users, portfolios, analytics, platform
         |
-backend/finvestiq/core.py  The engine: 224 numbered sections, about 30,000 lines
+backend/finvestiq/engine/   The engine: 26 domain modules, 224 numbered sections
         |                  FinvestIQPlatform facade: RBAC, rate limits, cache, audit, lineage
         |
 PostgreSQL (SQLAlchemy 2 + Alembic)   Redis   Celery worker and beat
@@ -97,7 +97,7 @@ published textbook examples.
 The default provider generates deterministic synthetic OHLCV histories so the platform runs
 offline and tests are reproducible. A CSV provider (`CSVMarketDataProvider`) loads your own
 price files, and a live feed plugs in by implementing the `MarketDataProvider` interface in
-`core.py`; see [docs/architecture.md](docs/architecture.md).
+`engine/market.py`; see [docs/architecture.md](docs/architecture.md).
 
 ## Documentation
 
