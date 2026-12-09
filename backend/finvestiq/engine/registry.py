@@ -5,6 +5,7 @@ Part of the FinvestIQ engine; see ``finvestiq.engine`` for the module map.
 
 from __future__ import annotations
 
+import inspect
 import math
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -758,8 +759,21 @@ def _op_scenario(p: Mapping[str, Any]) -> Any:
     models = {"gordon": gordon_growth_value, "pv_perpetuity": pv_perpetuity, "future_value": future_value,
               "annuity_payment": annuity_payment}
     require(p["model"] in models, "unknown model", available=sorted(models))
-    scs = [Scenario(s["name"], s.get("overrides", {}), s.get("probability")) for s in p["scenarios"]]
-    return run_scenarios(models[p["model"]], p["base_inputs"], scs)
+    model = models[p["model"]]
+    params = inspect.signature(model).parameters
+    accepted = set(params)
+    needed = {n for n, prm in params.items() if prm.default is inspect.Parameter.empty and prm.kind is prm.POSITIONAL_OR_KEYWORD}
+    base = dict(p["base_inputs"])
+    require(not set(base) - accepted, f"unknown inputs for model '{p['model']}'", unknown=sorted(set(base) - accepted),
+            accepted=sorted(accepted))
+    require(needed <= set(base), f"missing inputs for model '{p['model']}'", missing=sorted(needed - set(base)))
+    scs = []
+    for s in p["scenarios"]:
+        overrides = dict(s.get("overrides", {}))
+        require(not set(overrides) - accepted, f"scenario '{s.get('name')}' overrides unknown inputs",
+                unknown=sorted(set(overrides) - accepted))
+        scs.append(Scenario(s["name"], overrides, s.get("probability")))
+    return run_scenarios(model, base, scs)
 
 
 @operation("quant.backtest", "quant", required=("strategy",), optional=("symbols", "parameters", "benchmark", "cost_bps"),
