@@ -109,3 +109,42 @@ export function FrontierChart({ points, assets, tangency }: {
     </ResponsiveContainer>
   );
 }
+
+export function BandChart({ data, height = 280, money = true }: {
+  data: { x: number | string; band: [number, number]; median: number }[]; height?: number; money?: boolean;
+}) {
+  const fmt = (v: number) => (money ? v.toLocaleString("en-US", { notation: "compact", maximumFractionDigits: 1 }) : String(v));
+  return (
+    <ResponsiveContainer width="100%" height={height}>
+      <AreaChart data={data} margin={{ left: 8, right: 8 }}>
+        <CartesianGrid stroke="#eef1f5" vertical={false} />
+        <XAxis dataKey="x" tick={{ fontSize: 11 }} />
+        <YAxis tick={{ fontSize: 11 }} tickFormatter={fmt} width={64} />
+        <Tooltip formatter={(v: number | number[]) => (Array.isArray(v) ? v.map(fmt).join(" to ") : fmt(v))} />
+        <Area dataKey="band" name="10th to 90th percentile" stroke="none" fill="#93c5fd" fillOpacity={0.5} isAnimationActive={false} />
+        <Area dataKey="median" name="Median" stroke="#1d4ed8" fill="none" strokeWidth={2} isAnimationActive={false} />
+        <Legend />
+      </AreaChart>
+    </ResponsiveContainer>
+  );
+}
+
+export function MultiBarChart({ data, bars, height = 260, stacked = false }: {
+  data: Record<string, unknown>[]; bars: { key: string; label: string }[]; height?: number; stacked?: boolean;
+}) {
+  const fmt = (v: number) => v.toLocaleString("en-US", { notation: "compact", maximumFractionDigits: 1 });
+  return (
+    <ResponsiveContainer width="100%" height={height}>
+      <BarChart data={data} margin={{ left: 8, right: 8 }}>
+        <CartesianGrid stroke="#eef1f5" vertical={false} />
+        <XAxis dataKey="x" tick={{ fontSize: 11 }} tickFormatter={(v) => (typeof v === "number" ? fmt(v) : String(v))} />
+        <YAxis tick={{ fontSize: 11 }} tickFormatter={fmt} width={64} />
+        <Tooltip formatter={(v: number) => fmt(v)} />
+        <Legend />
+        {bars.map((b, i) => (
+          <Bar key={b.key} dataKey={b.key} name={b.label} fill={PALETTE[i % PALETTE.length]} stackId={stacked ? "s" : undefined} isAnimationActive={false} />
+        ))}
+      </BarChart>
+    </ResponsiveContainer>
+  );
+}

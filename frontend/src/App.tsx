@@ -8,6 +8,7 @@ import ExplorerPage from "./pages/ExplorerPage";
 import LoginPage from "./pages/LoginPage";
 import MarketsPage from "./pages/MarketsPage";
 import OptimizerPage from "./pages/OptimizerPage";
+import PlanningPage from "./pages/PlanningPage";
 import PortfolioPage from "./pages/PortfolioPage";
 import PortfoliosPage from "./pages/PortfoliosPage";
 import QuantPage from "./pages/QuantPage";
@@ -32,6 +33,7 @@ export default function App() {
         <Route path="valuation" element={<ValuationPage />} />
         <Route path="quant" element={<QuantPage />} />
         <Route path="optimizer" element={<OptimizerPage />} />
+        <Route path="planning" element={<PlanningPage />} />
         <Route path="explorer" element={<ExplorerPage />} />
         <Route path="assistant" element={<AssistantPage />} />
         <Route path="admin" element={<AdminPage />} />
